@@ -13,11 +13,302 @@ use oriel_proto::xfer_fuse::XferMount;
 use oriel_proto::{read_bidi_stream_header, BidiStreamHeader};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
-fn scratch(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("oriel-xfer-it-{tag}-{}", std::process::id()));
+const SCRATCH_PREFIX: &str = "oriel-xfer-it-";
+
+/// A test's scratch directory, removed when dropped: also when its test fails, since a
+/// panic unwinds through it. Declare it before the mount inside it, so the mount is
+/// dropped (unmounted) first.
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        // The mount may still be up: the test failed with it handed to another task to
+        // unmount, say, or its unmount failed. Detach it rather than walk into it, and
+        // leave the directory to a later run's sweep if it will not go.
+        if detach_if_mounted(&self.0.join("xfer")) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+fn scratch(tag: &str) -> Scratch {
+    static OWN_LOCK: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+    OWN_LOCK.get_or_init(|| {
+        let lock = hold_lock(std::process::id());
+        sweep_dead_scratch();
+        lock
+    });
+    let dir = tmp().join(format!("{SCRATCH_PREFIX}{tag}-{}", std::process::id()));
+    // Left by an earlier run that had this pid, perhaps with its mount.
+    detach_if_mounted(&dir.join("xfer"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    Scratch(dir)
+}
+
+/// The temp dir, resolved: mountinfo lists mounts by their real path.
+fn tmp() -> &'static Path {
+    static TMP: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    TMP.get_or_init(|| {
+        let tmp = std::env::temp_dir();
+        std::fs::canonicalize(&tmp).unwrap_or(tmp)
+    })
+}
+
+/// The lock file a test process holds while its scratch directories may be in use.
+fn lock_path(pid: u32) -> PathBuf {
+    tmp().join(format!("{SCRATCH_PREFIX}{pid}.lock"))
+}
+
+/// Lock this process's lock file for its lifetime (the lock goes when the process does).
+/// The empty file itself stays until a later run's sweep removes it. `None` when it cannot
+/// be locked (not ours, or no file locking in the temp dir): the tests run regardless, only
+/// their directories are not protected from other runs' sweeps should this run be killed.
+fn hold_lock(pid: u32) -> Option<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let path = lock_path(pid);
+    let give_up = |why: &dyn std::fmt::Display| {
+        eprintln!("not locking {}: {why}", path.display());
+        None
+    };
+    loop {
+        let file = match std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(err) => return give_up(&err),
+        };
+        if file.metadata().map_or(true, |m| m.uid() != uid) {
+            return give_up(&"it belongs to another user");
+        }
+        // Only a sweep holds it, and only briefly.
+        match lock_within(&file, Duration::from_secs(30)) {
+            Ok(true) => {}
+            Ok(false) => return give_up(&"still locked after 30s"),
+            Err(err) => return give_up(&err),
+        }
+        // That sweep may have removed the file while we waited: retry on a new one.
+        if is_at(&file, &path) {
+            return Some(file);
+        }
+    }
+}
+
+/// Whether `file` is still the one at `path` (not removed, or replaced, since it was opened).
+fn is_at(file: &std::fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let held = file.metadata().unwrap();
+    std::fs::metadata(path).is_ok_and(|m| m.ino() == held.ino() && m.dev() == held.dev())
+}
+
+/// Detach a mount at `path`, if there is one, found without touching the path (a stat
+/// could hang on a stuck mount). Returns whether nothing is known to be mounted there now.
+fn detach_if_mounted(path: &Path) -> bool {
+    match mount_dev(path) {
+        Some(None) => true,
+        None => false,
+        Some(Some(_)) => {
+            oriel_proto::xfer_fuse::detach(path);
+            mount_dev(path) == Some(None)
+        }
+    }
+}
+
+/// The device number (`0:N`) of the mount at `path`, if there is one; `None` when the
+/// mount table cannot be read.
+fn mount_dev(path: &Path) -> Option<Option<String>> {
+    use std::os::unix::ffi::OsStrExt;
+    let info = std::fs::read("/proc/self/mountinfo").ok()?;
+    // Spelled as mountinfo spells it, with these bytes octal-escaped.
+    let mut target = Vec::new();
+    for &b in path.as_os_str().as_bytes() {
+        match b {
+            b' ' | b'\t' | b'\n' | b'\\' => target.extend(format!("\\{b:03o}").bytes()),
+            b => target.push(b),
+        }
+    }
+    // The last match: the topmost of mounts stacked there, which a detach takes away.
+    Some(info.split(|&b| b == b'\n').rev().find_map(|l| {
+        let mut fields = l.split(|&b| b == b' ');
+        let dev = fields.nth(2)?;
+        (fields.nth(1)? == target.as_slice()).then(|| String::from_utf8_lossy(dev).into_owned())
+    }))
+}
+
+/// A test process killed while one of its threads waited on its own mount cannot finish
+/// exiting: it stays dying (a zombie, or its last thread still waiting, SIGKILL pending),
+/// its lock held, until that request is answered, which it was itself to do. Abort its
+/// mounts' FUSE connections so it can go. Returns whether `pid` was such a process and any
+/// connection was aborted.
+fn free_stuck_run(pid: u32, dirs: &[PathBuf]) -> bool {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return false;
+    };
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
+            .map(str::trim)
+            .unwrap_or("")
+    };
+    const SIGKILL_BIT: u64 = 1 << (libc::SIGKILL - 1);
+    let killed = ["SigPnd", "ShdPnd"]
+        .iter()
+        .any(|f| u64::from_str_radix(field(f), 16).is_ok_and(|m| m & SIGKILL_BIT != 0));
+    if !(field("State").starts_with('Z') || killed) || !field("Name").starts_with("xfer_fuse") {
+        return false;
+    }
+    let mut aborted = false;
+    for dir in dirs {
+        if let Some(minor) = mount_dev(&dir.join("xfer"))
+            .flatten()
+            .and_then(|d| d.strip_prefix("0:").map(str::to_owned))
+        {
+            aborted |=
+                std::fs::write(format!("/sys/fs/fuse/connections/{minor}/abort"), "1").is_ok();
+        }
+    }
+    aborted
+}
+
+/// Take `file`'s lock, waiting at most `timeout`: whether it was taken in time, or the
+/// error when it cannot be locked at all.
+fn lock_within(file: &std::fs::File, timeout: Duration) -> std::io::Result<bool> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(err)) => return Err(err),
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Whether `pid` is a running test process (of this or another test binary's build).
+fn is_test_process(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|status| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("Name:"))
+            .is_some_and(|name| name.trim().starts_with("xfer_fuse"))
+    })
+}
+
+/// Remove what test runs that were killed (so never dropped their scratch directories)
+/// left behind: the directories and lock file of each pid whose lock nobody holds.
+fn sweep_dead_scratch() {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let Ok(entries) = std::fs::read_dir(tmp()) else {
+        return;
+    };
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let mut dirs: std::collections::BTreeMap<u32, Vec<PathBuf>> = Default::default();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(SCRATCH_PREFIX)) else {
+            continue;
+        };
+        // Only this user's own files: not a symlink or another user's planted entry.
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.uid() != uid {
+            continue;
+        }
+        if meta.is_dir() {
+            if let Some(pid) = rest.rsplit('-').next().and_then(|p| p.parse::<u32>().ok()) {
+                dirs.entry(pid).or_default().push(entry.path());
+            }
+        } else if meta.is_file() {
+            if let Some(pid) = rest
+                .strip_suffix(".lock")
+                .and_then(|p| p.parse::<u32>().ok())
+            {
+                dirs.entry(pid).or_default();
+            }
+        }
+    }
+    for (pid, dirs) in dirs {
+        if pid == std::process::id() {
+            continue;
+        }
+        let path = lock_path(pid);
+        let lock = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            // No lock file: the run was built before there were locks, or its lock was
+            // swept already. Hold one while checking, so that a new process given this pid
+            // waits for the sweep before making directories.
+            Ok(file) => {
+                if file.try_lock().is_err() {
+                    // A new process with this pid took it first: it is running.
+                    continue;
+                }
+                if is_test_process(pid) {
+                    // A run from before there were locks, still going. A new process
+                    // waiting for this lock sees it gone and makes its own.
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                file
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let Ok(file) = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&path)
+                else {
+                    continue;
+                };
+                if file.metadata().map_or(true, |m| m.uid() != uid) {
+                    continue;
+                }
+                match file.try_lock() {
+                    Ok(()) => {}
+                    // Still running, or killed but stuck exiting: see `free_stuck_run`.
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        if !free_stuck_run(pid, &dirs)
+                            || !matches!(lock_within(&file, Duration::from_secs(5)), Ok(true))
+                        {
+                            continue;
+                        }
+                    }
+                    Err(std::fs::TryLockError::Error(_)) => continue,
+                }
+                file
+            }
+            Err(_) => continue,
+        };
+        for dir in dirs {
+            if detach_if_mounted(&dir.join("xfer")) {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+        // Unless another sweep removed it already, and a new process with the pid made
+        // its own.
+        if is_at(&lock, &path) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 /// Connected (owner-side, reader-side) QUIC connections over loopback.
@@ -178,8 +469,6 @@ async fn files_stream_through_fuse() {
     assert!(res.is_err(), "read after disconnect should fail: {res:?}");
 
     drop(mount);
-    let _ = std::fs::remove_dir_all(&mnt_dir);
-    let _ = std::fs::remove_dir_all(&src);
 }
 
 /// The one transfer listed for `conn`, once it has run long enough to be listed.
@@ -302,8 +591,6 @@ async fn transfers_are_listed_and_can_be_cancelled() {
     );
 
     drop(mount);
-    let _ = std::fs::remove_dir_all(&mnt_dir);
-    let _ = std::fs::remove_dir_all(&src);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -372,8 +659,6 @@ async fn paused_transfers_hold_reads_and_stop_the_sender() {
     assert!(got == expect, "wrong data after resuming");
 
     drop(mount);
-    let _ = std::fs::remove_dir_all(&mnt_dir);
-    let _ = std::fs::remove_dir_all(&src);
 }
 
 /// The owner cancels a transfer that its peer holds paused (what the launcher does for an
@@ -450,8 +735,6 @@ async fn cancelling_a_transfer_paused_by_the_reader_ends_its_reads() {
     assert!(reread.is_err(), "a reopened cancelled file must not read");
 
     drop(mount);
-    let _ = std::fs::remove_dir_all(&mnt_dir);
-    let _ = std::fs::remove_dir_all(&src);
 }
 
 /// A reader held by a paused transfer can be killed, and its held request then ends with
@@ -541,8 +824,6 @@ async fn paused_readers_can_be_killed() {
         .await
         .expect("the unmount must finish")
         .unwrap();
-    let _ = std::fs::remove_dir_all(&mnt_dir);
-    let _ = std::fs::remove_dir_all(&src);
 }
 
 /// A read held by a pause is let go when the connection closes: nobody is left to resume it.
@@ -589,8 +870,6 @@ async fn paused_reads_end_when_the_connection_closes() {
         .unwrap();
     assert!(failed);
     drop(mount);
-    let _ = std::fs::remove_dir_all(&mnt_dir);
-    let _ = std::fs::remove_dir_all(&src);
 }
 
 /// Reads held by paused transfers must not hold up other transfers on the same mount (the
@@ -657,6 +936,4 @@ async fn paused_files_do_not_stall_other_reads() {
         let _ = r.wait();
     }
     drop(mount);
-    let _ = std::fs::remove_dir_all(&mnt_dir);
-    let _ = std::fs::remove_dir_all(&src);
 }
