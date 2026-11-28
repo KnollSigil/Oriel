@@ -604,15 +604,40 @@ fn reap_stale_sessions(host_runtime_dir: &Path) {
 const SYSTEM_SESSION_BUS_CONFIGS: [&str; 2] =
     ["/usr/share/dbus-1/session.conf", "/etc/dbus-1/session.conf"];
 
-/// D-Bus services the private bus must never activate from the host's service files: their
-/// activation waits for a host desktop component that never joins the isolated bus, so
-/// every call to them would hang for the D-Bus timeout (25 s) instead of failing.
+/// D-Bus services the private bus must never activate from the host's service files.
+/// Activating one fails at once, and apps treat the service as absent.
+///
+/// Services whose activation waits for a host desktop component that never joins the
+/// isolated bus, so every call to them would hang for the D-Bus timeout (25 s):
 ///
 /// - `org.freedesktop.Notifications`: Oriel serves it itself (see `notifications`); this
 ///   only applies if that failed to start. Plasma activates it with
 ///   `plasma_waitforname`, which waits for plasmashell.
 /// - `org.kde.KSplash`: also `plasma_waitforname`.
-const BLOCKED_DBUS_SERVICES: [&str; 2] = ["org.freedesktop.Notifications", "org.kde.KSplash"];
+///
+/// Per-user background daemons that keep state in the home directory and expect to be the
+/// user's only instance. A remote session has no use for them, and a second copy next to
+/// the one on the user's own session bus would fight it over that state:
+///
+/// - File indexers: Baloo (`~/.local/share/baloo`) and LocalSearch, formerly Tracker
+///   (`~/.cache/tracker3`), under both its current and its older names. Without them the
+///   GTK file chooser falls back to plain search.
+/// - `org.kde.kdeconnect`: would compete for ports 1714–1764 and the pairing state.
+/// - `org.kde.ActivityManager`: activities and recent-file database in
+///   `~/.local/share/kactivitymanagerd`.
+const BLOCKED_DBUS_SERVICES: &[&str] = &[
+    "org.freedesktop.Notifications",
+    "org.kde.KSplash",
+    "org.kde.baloo",
+    "org.freedesktop.LocalSearch3",
+    "org.freedesktop.LocalSearch3.Control",
+    "org.freedesktop.LocalSearch3.Writeback",
+    "org.freedesktop.Tracker3.Miner.Files",
+    "org.freedesktop.Tracker3.Miner.Files.Control",
+    "org.freedesktop.Tracker3.Writeback",
+    "org.kde.kdeconnect",
+    "org.kde.ActivityManager",
+];
 
 /// The `dbus-daemon` configuration for the private bus: the system session bus
 /// configuration (policy, limits, the standard service directories), with an Oriel
@@ -2628,6 +2653,37 @@ mod tests {
             blocked_dbus_service_file("org.kde.KSplash"),
             "[D-BUS Service]\nName=org.kde.KSplash\nExec=/bin/false\n"
         );
+    }
+
+    #[test]
+    fn private_dbus_config_writes_a_blocking_file_for_each_blocked_service() {
+        let dir = std::env::temp_dir().join(format!("oriel-dbus-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let written = write_private_dbus_config(&dir);
+        let services = dir.join("oriel-dbus/services");
+        let result = || {
+            // Hosts without a system session bus configuration write nothing.
+            if written.unwrap().is_none() {
+                return;
+            }
+            for name in BLOCKED_DBUS_SERVICES {
+                assert_eq!(
+                    fs::read_to_string(services.join(format!("{name}.service"))).unwrap(),
+                    blocked_dbus_service_file(name),
+                );
+            }
+            assert_eq!(
+                fs::read_dir(&services).unwrap().count(),
+                BLOCKED_DBUS_SERVICES.len(),
+                "a blocked service is listed twice"
+            );
+        };
+        let outcome = std::panic::catch_unwind(result);
+        let _ = fs::remove_dir_all(&dir);
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     #[test]
