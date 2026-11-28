@@ -9,6 +9,7 @@ pub mod hosts;
 pub mod icon;
 pub mod launcher;
 pub mod media;
+pub mod notify;
 pub mod pty;
 pub mod quic;
 #[cfg(any(feature = "gtk4", test))]

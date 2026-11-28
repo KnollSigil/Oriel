@@ -393,6 +393,42 @@ fn is_symbolic_icon_name(icon: &str) -> bool {
     icon_name(icon).ends_with("-symbolic")
 }
 
+/// The PNG or SVG file for `icon`, an icon name or an absolute path, as `(mime, bytes)`.
+/// Theme lookups are cached, so repeated notifications from one app scan the themes once.
+pub(crate) fn lookup_icon(icon: &str) -> Option<(String, Vec<u8>)> {
+    use std::sync::{LazyLock, Mutex};
+    static PATHS: LazyLock<Mutex<HashMap<String, Option<PathBuf>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    let icon = icon.trim();
+    if icon.is_empty() {
+        return None;
+    }
+    if Path::new(icon).is_absolute() {
+        return load_icon_bytes(icon, &IconIndex::default());
+    }
+    let name = icon_name(icon).to_string();
+    let cached = PATHS.lock().unwrap().get(&name).cloned();
+    let path = match cached {
+        Some(path) => path,
+        None => {
+            let index = IconIndex::build(&HashSet::from([name.clone()]));
+            let path = index
+                .candidates(&name)
+                .iter()
+                .find(|p| read_icon_file(p).is_some())
+                .cloned();
+            let mut paths = PATHS.lock().unwrap();
+            if paths.len() >= 256 {
+                paths.clear();
+            }
+            paths.insert(name, path.clone());
+            path
+        }
+    };
+    read_icon_file(&path?)
+}
+
 fn load_icon_bytes(icon: &str, icon_index: &IconIndex) -> Option<(String, Vec<u8>)> {
     let icon_path = Path::new(icon);
     if icon_path.is_absolute() {

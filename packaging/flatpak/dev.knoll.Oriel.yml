@@ -23,6 +23,8 @@ finish-args:
   - --filesystem=~/.ssh:ro
   # Color scheme / settings portal
   - --talk-name=org.freedesktop.portal.Desktop
+  # Show remote apps' desktop notifications
+  - --talk-name=org.freedesktop.Notifications
   # Spawn local host terminal emulators for remote PTY sessions, and run the host's
   # fusermount3 so files pasted from remote apps appear in a FUSE mount host apps can see
   - --talk-name=org.freedesktop.Flatpak

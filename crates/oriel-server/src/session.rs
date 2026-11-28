@@ -195,6 +195,10 @@ impl SessionGuard {
             Ok((addr, child)) => {
                 children.push(child);
                 std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &addr);
+                // Before any app starts, so none finds the name unowned.
+                if let Err(err) = crate::notifications::start(&addr) {
+                    warn!(error = %err, "notification service not started; remote apps cannot show notifications");
+                }
                 Some(addr)
             }
             Err(err) => {
@@ -595,13 +599,98 @@ fn reap_stale_sessions(host_runtime_dir: &Path) {
     }
 }
 
+/// System session bus configurations, newest location first (dbus 1.12 moved it to
+/// `/usr/share`).
+const SYSTEM_SESSION_BUS_CONFIGS: [&str; 2] =
+    ["/usr/share/dbus-1/session.conf", "/etc/dbus-1/session.conf"];
+
+/// D-Bus services the private bus must never activate from the host's service files: their
+/// activation waits for a host desktop component that never joins the isolated bus, so
+/// every call to them would hang for the D-Bus timeout (25 s) instead of failing.
+///
+/// - `org.freedesktop.Notifications`: Oriel serves it itself (see `notifications`); this
+///   only applies if that failed to start. Plasma activates it with
+///   `plasma_waitforname`, which waits for plasmashell.
+/// - `org.kde.KSplash`: also `plasma_waitforname`.
+const BLOCKED_DBUS_SERVICES: [&str; 2] = ["org.freedesktop.Notifications", "org.kde.KSplash"];
+
+/// The `dbus-daemon` configuration for the private bus: the system session bus
+/// configuration (policy, limits, the standard service directories), with an Oriel
+/// service directory searched first. dbus-daemon uses the first service file it finds for
+/// a name, so the files there replace the host's for [`BLOCKED_DBUS_SERVICES`].
+fn private_dbus_config(services_dir: &Path, system_config: &Path) -> String {
+    format!(
+        "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\"\n \
+         \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n\
+         <busconfig>\n  \
+         <servicedir>{}</servicedir>\n  \
+         <include>{}</include>\n\
+         </busconfig>\n",
+        xml_escape(&services_dir.to_string_lossy()),
+        xml_escape(&system_config.to_string_lossy()),
+    )
+}
+
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// A service file that makes dbus-daemon fail activation of `name` at once.
+fn blocked_dbus_service_file(name: &str) -> String {
+    format!("[D-BUS Service]\nName={name}\nExec=/bin/false\n")
+}
+
+/// Write the private bus configuration and its service directory under `runtime_dir`, and
+/// return the configuration's path, or `None` when the host has no session bus
+/// configuration to build on.
+fn write_private_dbus_config(runtime_dir: &Path) -> Result<Option<PathBuf>> {
+    let Some(system_config) = SYSTEM_SESSION_BUS_CONFIGS
+        .iter()
+        .map(Path::new)
+        .find(|p| p.is_file())
+    else {
+        return Ok(None);
+    };
+    let dir = runtime_dir.join("oriel-dbus");
+    let services = dir.join("services");
+    create_private_dir(&dir)?;
+    create_private_dir(&services)?;
+    for name in BLOCKED_DBUS_SERVICES {
+        write_file_atomic(
+            &services.join(format!("{name}.service")),
+            blocked_dbus_service_file(name).as_bytes(),
+        )?;
+    }
+    let config = dir.join("session.conf");
+    write_file_atomic(
+        &config,
+        private_dbus_config(&services, system_config).as_bytes(),
+    )?;
+    Ok(Some(config))
+}
+
 fn start_private_dbus(runtime_dir: &Path) -> Result<(String, Child)> {
     let bus_path = runtime_dir.join("bus");
     let address = format!("unix:path={}", bus_path.display());
 
     let mut cmd = Command::new("dbus-daemon");
-    cmd.arg("--session")
-        .arg(format!("--address={address}"))
+    match write_private_dbus_config(runtime_dir) {
+        Ok(Some(config)) => {
+            cmd.arg(format!("--config-file={}", config.display()));
+        }
+        Ok(None) => {
+            warn!("no system session bus configuration found; using dbus-daemon --session");
+            cmd.arg("--session");
+        }
+        Err(err) => {
+            warn!(error = %err, "failed to write the private D-Bus configuration; using dbus-daemon --session");
+            cmd.arg("--session");
+        }
+    }
+    cmd.arg(format!("--address={address}"))
         .arg("--nofork")
         .arg("--nopidfile")
         .env("XDG_RUNTIME_DIR", runtime_dir)
@@ -2517,6 +2606,27 @@ mod tests {
                 "/usr/local/share/xdg-desktop-portal/portals",
             ]
             .map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn private_dbus_config_searches_the_oriel_services_first() {
+        let config = private_dbus_config(
+            Path::new("/run/user/1/oriel-session-1/oriel-dbus/services"),
+            Path::new("/usr/share/dbus-1/session.conf"),
+        );
+        let ours = config
+            .find("<servicedir>/run/user/1/oriel-session-1/oriel-dbus/services</servicedir>")
+            .unwrap();
+        let system = config
+            .find("<include>/usr/share/dbus-1/session.conf</include>")
+            .unwrap();
+        assert!(ours < system);
+        assert!(config.starts_with("<!DOCTYPE busconfig"));
+        assert_eq!(xml_escape("a<&>\"b"), "a&lt;&amp;&gt;&quot;b");
+        assert_eq!(
+            blocked_dbus_service_file("org.kde.KSplash"),
+            "[D-BUS Service]\nName=org.kde.KSplash\nExec=/bin/false\n"
         );
     }
 

@@ -187,6 +187,70 @@ fn decode_icon_argb8888_impl(data: &[u8], target_size: u32) -> Option<Vec<u8>> {
     rgba_to_centered_argb8888(pixels, w, h, channels, rowstride, target_size as usize)
 }
 
+/// Decode raw PNG or SVG icon bytes into straight-alpha `RGBA` pixels, no side larger than
+/// `max_size` (aspect ratio kept), as `(width, height, pixels)`.
+pub fn decode_icon_rgba(data: &[u8], max_size: u32) -> Option<(u32, u32, Vec<u8>)> {
+    if data.is_empty() || data.len() > MAX_ICON_BYTES || max_size == 0 || max_size > 512 {
+        return None;
+    }
+    decode_icon_rgba_impl(data, max_size)
+}
+
+#[cfg(feature = "gtk4")]
+fn decode_icon_rgba_impl(data: &[u8], max_size: u32) -> Option<(u32, u32, Vec<u8>)> {
+    use gtk4::gdk_pixbuf::{prelude::PixbufLoaderExt, InterpType, PixbufLoader};
+
+    let dim = max_size as i32;
+    let fit = move |w: i32, h: i32| {
+        let scale = (dim as f64 / w as f64).min(dim as f64 / h as f64).min(1.0);
+        (
+            ((w as f64 * scale).round() as i32).clamp(1, dim),
+            ((h as f64 * scale).round() as i32).clamp(1, dim),
+        )
+    };
+    let loader = PixbufLoader::new();
+    loader.connect_size_prepared(move |loader, w, h| {
+        if w > 0 && h > 0 {
+            let (w, h) = fit(w, h);
+            loader.set_size(w, h);
+        }
+    });
+    if loader.write(data).is_err() {
+        let _ = loader.close();
+        return None;
+    }
+    loader.close().ok()?;
+    let mut pixbuf = loader.pixbuf()?;
+    if pixbuf.width() <= 0 || pixbuf.height() <= 0 || pixbuf.bits_per_sample() != 8 {
+        return None;
+    }
+    if pixbuf.width() > dim || pixbuf.height() > dim {
+        let (w, h) = fit(pixbuf.width(), pixbuf.height());
+        pixbuf = pixbuf.scale_simple(w, h, InterpType::Bilinear)?;
+    }
+    let (w, h) = (pixbuf.width() as usize, pixbuf.height() as usize);
+    let channels = pixbuf.n_channels() as usize;
+    if channels != 3 && channels != 4 {
+        return None;
+    }
+    let rowstride = pixbuf.rowstride() as usize;
+    let bytes = pixbuf.read_pixel_bytes();
+    let mut out = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        let row = bytes.get(y * rowstride..y * rowstride + w * channels)?;
+        for px in row.chunks_exact(channels) {
+            out.extend_from_slice(&px[..3]);
+            out.push(if channels == 4 { px[3] } else { 255 });
+        }
+    }
+    Some((w as u32, h as u32, out))
+}
+
+#[cfg(not(feature = "gtk4"))]
+fn decode_icon_rgba_impl(_data: &[u8], _max_size: u32) -> Option<(u32, u32, Vec<u8>)> {
+    None
+}
+
 #[cfg(not(feature = "gtk4"))]
 fn decode_icon_argb8888_impl(_data: &[u8], _target_size: u32) -> Option<Vec<u8>> {
     None

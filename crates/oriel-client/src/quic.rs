@@ -720,6 +720,10 @@ pub async fn run_client(
     let (theme_tx, mut theme_rx) = mpsc::unbounded_channel::<ControlMessage>();
     let color_scheme_task = tokio::spawn(watch_local_desktop_settings(theme_tx));
 
+    // Remote apps' desktop notifications, shown with the local notification service.
+    let (notify_reply_tx, mut notify_reply_rx) = mpsc::unbounded_channel::<ControlMessage>();
+    let notify_tx = crate::notify::spawn_notification_bridge(notify_reply_tx);
+
     // Per-window decoded video frame acknowledgments for end-to-end in-flight frame pacing.
     let (frame_ack_tx, mut frame_ack_rx) = mpsc::unbounded_channel::<(WindowId, u64)>();
 
@@ -760,6 +764,7 @@ pub async fn run_client(
                     continue;
                 }
                 Some(msg) = theme_rx.recv() => msg,
+                Some(msg) = notify_reply_rx.recv() => msg,
                 Some((window_id, pts_ns)) = frame_ack_rx.recv() => ControlMessage::FrameAck {
                     window_id,
                     pts_ns,
@@ -1059,6 +1064,10 @@ pub async fn run_client(
                 msg @ (ControlMessage::ClipboardOffer { .. }
                 | ControlMessage::RemoteDragStart { .. }) => {
                     let _ = clipboard_tx.send(msg);
+                }
+                msg @ (ControlMessage::Notification(_)
+                | ControlMessage::CloseNotification { .. }) => {
+                    let _ = notify_tx.send(msg);
                 }
                 ControlMessage::DragFinished { offer_id } => {
                     let _ = ui_tx.send(ClientUiEvent::DragFinished { offer_id });

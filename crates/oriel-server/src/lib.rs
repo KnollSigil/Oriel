@@ -10,6 +10,7 @@ pub mod downscale;
 pub mod flatpak_bwrap;
 pub mod gpu;
 pub mod media;
+pub mod notifications;
 pub mod pty;
 pub mod quic;
 pub mod session;

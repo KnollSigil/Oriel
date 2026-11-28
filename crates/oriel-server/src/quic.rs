@@ -1159,6 +1159,10 @@ async fn run_display_session(
     if let Some(msg) = current_clipboard {
         let _ = out_tx.send(msg);
     }
+    // Desktop notifications from remote apps, the ones queued while no client was connected
+    // first. Dropped when the session ends, reporting what the client showed as closed.
+    let notifications = crate::notifications::ClientLink::attach(out_tx.clone());
+    let notification_handle = notifications.handle();
     let mut fwd = EventForwarder::new(
         conn.clone(),
         selected_codec,
@@ -1371,6 +1375,12 @@ async fn run_display_session(
                     Some(ControlMessage::AccentColor { rgb }) => {
                         let _ = accent_color_tx.send(Some(rgb));
                     }
+                    Some(ControlMessage::NotificationClosed { id, reason }) => {
+                        notification_handle.closed(id, reason);
+                    }
+                    Some(ControlMessage::NotificationAction { id, action_key }) => {
+                        notification_handle.invoked(id, action_key);
+                    }
                     Some(ControlMessage::Contrast { contrast }) => {
                         let _ = contrast_tx.send(Some(contrast));
                     }
@@ -1388,6 +1398,9 @@ async fn run_display_session(
     Ok(())
     }
     .await;
+
+    // Stop sending notifications here first: ones posted from now on wait for the next client.
+    drop(notifications);
 
     // Tear down before releasing the slot, so a client taking over never overlaps with
     // this one's input or audio bridge.

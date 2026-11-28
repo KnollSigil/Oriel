@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Current protocol version, sent in the control-stream preamble.
-pub const PROTOCOL_VERSION: u32 = 24;
+pub const PROTOCOL_VERSION: u32 = 25;
 
 /// Whether `layout` is a plausible GNOME `button-layout` (e.g. `appmenu:minimize,maximize,close`,
 /// or `close,minimize` with no `:` for left-side buttons only) for
@@ -645,6 +645,117 @@ pub enum ControlMessage {
     /// window's display scale (an integer-scale app on a fractional-scale display) to that
     /// scale before streaming them. Applies to the session from then on; enabled by default.
     ServerDownscale { enabled: bool },
+
+    /// Server -> Client: a remote app posted (or, for an `id` already shown, updated) a
+    /// desktop notification (`org.freedesktop.Notifications.Notify`). The client shows it
+    /// with its own desktop's notification service.
+    Notification(RemoteNotification),
+    /// Server -> Client: the remote app withdrew notification `id`
+    /// (`org.freedesktop.Notifications.CloseNotification`).
+    CloseNotification { id: u32 },
+    /// Client -> Server: notification `id` was closed locally, with the
+    /// `NotificationClosed` reason code of the spec (1 expired, 2 dismissed, 3 closed by
+    /// a `CloseNotification` call, 4 other).
+    NotificationClosed { id: u32, reason: u32 },
+    /// Client -> Server: the user invoked action `action_key` of notification `id`
+    /// (`"default"` for a click on the notification itself).
+    NotificationAction { id: u32, action_key: String },
+}
+
+/// Plain text of a notification body in the spec's markup subset (tags dropped, entities
+/// decoded).
+pub fn strip_notification_markup(body: &str) -> String {
+    let mut text = String::with_capacity(body.len());
+    let mut in_tag = false;
+    for c in body.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => text.push(c),
+            _ => {}
+        }
+    }
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+/// `text` escaped for a notification body in the spec's markup subset.
+pub fn escape_notification_markup(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Most actions a [`RemoteNotification`] carries.
+pub const MAX_NOTIFICATION_ACTIONS: usize = 16;
+/// Largest side of a [`NotificationIcon::Rgba`] image.
+pub const MAX_NOTIFICATION_ICON_DIM: u32 = 256;
+/// Largest [`NotificationIcon::Encoded`] file.
+pub const MAX_NOTIFICATION_ICON_BYTES: usize = 256 * 1024;
+
+/// A remote app's desktop notification, as sent in [`ControlMessage::Notification`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteNotification {
+    /// The server's notification id, which the remote app knows the notification by.
+    pub id: u32,
+    pub app_name: String,
+    pub summary: String,
+    /// Body text, which may use the spec's small markup subset (`<b>`, `<i>`, `<u>`,
+    /// `<a href>`, entities).
+    pub body: String,
+    /// `(action key, label)` pairs, at most [`MAX_NOTIFICATION_ACTIONS`].
+    pub actions: Vec<(String, String)>,
+    pub icon: Option<NotificationIcon>,
+    /// `urgency` hint: 0 low, 1 normal, 2 critical.
+    pub urgency: u8,
+    pub category: Option<String>,
+    pub resident: bool,
+    pub transient: bool,
+    pub suppress_sound: bool,
+    /// Milliseconds before the notification expires: -1 for the notification server's
+    /// default, 0 for never.
+    pub expire_timeout: i32,
+}
+
+/// The image shown with a [`RemoteNotification`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotificationIcon {
+    /// Straight-alpha RGBA pixels, `width * height * 4` bytes, each side at most
+    /// [`MAX_NOTIFICATION_ICON_DIM`].
+    Rgba {
+        width: u32,
+        height: u32,
+        data: Vec<u8>,
+    },
+    /// An image file (`image/png`, `image/jpeg` or `image/svg+xml`), at most
+    /// [`MAX_NOTIFICATION_ICON_BYTES`].
+    Encoded { mime: String, data: Vec<u8> },
+}
+
+impl NotificationIcon {
+    /// Whether the icon is well formed and within the size limits.
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Rgba {
+                width,
+                height,
+                data,
+            } => {
+                (1..=MAX_NOTIFICATION_ICON_DIM).contains(width)
+                    && (1..=MAX_NOTIFICATION_ICON_DIM).contains(height)
+                    && data.len() == *width as usize * *height as usize * 4
+            }
+            Self::Encoded { mime, data } => {
+                matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/svg+xml")
+                    && !data.is_empty()
+                    && data.len() <= MAX_NOTIFICATION_ICON_BYTES
+            }
+        }
+    }
 }
 
 /// Whether `rgb` is a valid XDG `accent-color`: three finite components in `[0, 1]`.
