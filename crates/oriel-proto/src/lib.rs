@@ -658,8 +658,22 @@ pub enum ControlMessage {
     /// a `CloseNotification` call, 4 other).
     NotificationClosed { id: u32, reason: u32 },
     /// Client -> Server: the user invoked action `action_key` of notification `id`
-    /// (`"default"` for a click on the notification itself).
-    NotificationAction { id: u32, action_key: String },
+    /// (`"default"` for a click on the notification itself). `activation_token` is the
+    /// `xdg-activation` token the local notification service issued for the click
+    /// (`ActivationToken` signal), which lets the client raise the app's window; see
+    /// [`ControlMessage::ActivateWindow`].
+    NotificationAction {
+        id: u32,
+        action_key: String,
+        activation_token: Option<String>,
+    },
+    /// Server -> Client: raise and focus remote window `window_id` with the local
+    /// `xdg-activation` token `activation_token`, which came with a
+    /// [`ControlMessage::NotificationAction`].
+    ActivateWindow {
+        window_id: WindowId,
+        activation_token: String,
+    },
 }
 
 /// Plain text of a notification body in the spec's markup subset (tags dropped, entities

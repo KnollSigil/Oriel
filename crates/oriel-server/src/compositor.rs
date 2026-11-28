@@ -75,6 +75,9 @@ use smithay::wayland::fractional_scale::{
 };
 use smithay::wayland::output::{OutputHandler, OutputManagerState};
 use smithay::wayland::viewporter::{ViewportCachedState, ViewporterState};
+use smithay::wayland::xdg_activation::{
+    XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
+};
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::selection::data_device::{
     request_data_device_client_selection, set_data_device_focus, set_data_device_selection,
@@ -268,6 +271,11 @@ pub enum CompositorEvent {
         launch_id: u64,
         window_id: WindowId,
     },
+    /// See [`ControlMessage::ActivateWindow`](oriel_proto::ControlMessage::ActivateWindow).
+    ActivateWindow {
+        window_id: WindowId,
+        activation_token: String,
+    },
     /// Emitted at the exact point a [`CompositorCommand::Snapshot`] with this id was taken.
     /// Every event before it is already reflected in the snapshot.
     SnapshotTaken {
@@ -401,6 +409,46 @@ pub enum CompositorCommand {
     /// Release every held pointer button and key and clear keyboard focus, e.g. when the
     /// client that was driving input goes away mid-press.
     ReleaseInput,
+    /// The user clicked notification action `action_key` posted by process `pid`, and the
+    /// client's desktop issued `local_token` for raising its window. Replies with the
+    /// session token to hand the app (see [`PendingClick`]).
+    NotificationClicked {
+        pid: Option<u32>,
+        default_action: bool,
+        local_token: String,
+        reply: tokio::sync::oneshot::Sender<String>,
+    },
+    /// The app received the click with `session_token`: start waiting for it to activate a
+    /// window (see [`CLICK_FALLBACK_DELAY`]).
+    NotificationActionDelivered {
+        session_token: String,
+    },
+}
+
+/// How long after a notification click its app may activate a window.
+const CLICK_ACTIVATION_WINDOW: Duration = Duration::from_secs(10);
+/// How long after a click on a notification itself reached its app we wait for the app to
+/// activate a window before raising one of its windows ourselves.
+const CLICK_FALLBACK_DELAY: Duration = Duration::from_secs(1);
+
+/// A notification click whose app may raise a window with the client's token.
+///
+/// The app is handed `session_token` with the click (the spec's `ActivationToken`), and may
+/// activate a surface with it, or with a token of its own (Electron's `win.focus()` asks for
+/// a new one) while the click is pending. Either way, the client raises that window with
+/// `local_token`, which its desktop issued for the click, so the desktop's focus-stealing
+/// prevention still applies. If the app activates nothing after a click on the
+/// notification itself, the most recently focused window of the posting process is raised
+/// (as GNOME Shell does for local apps). The click stays pending after that, so a slow app
+/// can still raise the window it wants.
+struct PendingClick {
+    session_token: XdgActivationToken,
+    local_token: String,
+    pid: Option<i32>,
+    default_action: bool,
+    /// A window was already raised for it without the app asking.
+    fallback_done: bool,
+    at: Instant,
 }
 
 /// Handle to interact with the running compositor thread.
@@ -955,6 +1003,12 @@ struct AppState {
     viewporter_state: ViewporterState,
     output_manager_state: OutputManagerState,
     xwayland_shell_state: XWaylandShellState,
+    xdg_activation_state: XdgActivationState,
+    /// See [`PendingClick`].
+    pending_clicks: Vec<PendingClick>,
+    /// When each window was last activated (a counter), for raising an app's most recent one.
+    focus_order: HashMap<WindowId, u64>,
+    focus_counter: u64,
     xwm: Option<X11Wm>,
     /// The client's drag in progress over the session's apps, see `start_host_drag`.
     host_drag: Option<Arc<HostDragState>>,
@@ -1791,6 +1845,9 @@ impl AppState {
         activated: bool,
         tiled: bool,
     ) {
+        if activated {
+            self.note_activated(window_id);
+        }
         let scale = sanitize_scale(scale_factor);
         let mut scale_updated = false;
         let mut toplevel_surface: Option<WlSurface> = None;
@@ -2375,6 +2432,18 @@ impl AppState {
                     .event_tx
                     .send(CompositorEvent::SnapshotTaken { sync_id });
                 let _ = reply.send(events);
+            }
+            CompositorCommand::NotificationClicked {
+                pid,
+                default_action,
+                local_token,
+                reply,
+            } => {
+                let token = self.begin_notification_click(pid, default_action, local_token);
+                let _ = reply.send(token);
+            }
+            CompositorCommand::NotificationActionDelivered { session_token } => {
+                self.schedule_click_fallback(session_token);
             }
             CompositorCommand::ReleaseInput => {
                 if let Some(pointer) = self.seat.get_pointer() {
@@ -5884,6 +5953,227 @@ impl XdgDialogHandler for AppState {
     }
 }
 
+impl AppState {
+    fn note_activated(&mut self, window_id: WindowId) {
+        self.focus_counter += 1;
+        self.focus_order.insert(window_id, self.focus_counter);
+        if self.focus_order.len() > 1024 {
+            let (windows, x11) = (&self.windows, &self.x11_windows);
+            self.focus_order
+                .retain(|id, _| windows.contains_key(id) || x11.contains_key(id));
+        }
+    }
+
+    /// Forget clicks and session tokens too old to activate anything.
+    fn expire_activations(&mut self) {
+        self.pending_clicks
+            .retain(|c| c.at.elapsed() < CLICK_ACTIVATION_WINDOW);
+        self.xdg_activation_state
+            .retain_tokens(|_, data| data.timestamp.elapsed() < CLICK_ACTIVATION_WINDOW);
+    }
+
+    /// Record a notification click (see [`PendingClick`]) and return the session token for
+    /// its app.
+    fn begin_notification_click(
+        &mut self,
+        pid: Option<u32>,
+        default_action: bool,
+        local_token: String,
+    ) -> String {
+        self.expire_activations();
+        let (token, _) = self.xdg_activation_state.create_external_token(None);
+        let token = token.clone();
+        self.pending_clicks.push(PendingClick {
+            session_token: token.clone(),
+            local_token,
+            pid: pid.and_then(|p| i32::try_from(p).ok()),
+            default_action,
+            fallback_done: false,
+            at: Instant::now(),
+        });
+        token.as_str().to_string()
+    }
+
+    /// The click with `session_token` reached its app: if it was on the notification itself,
+    /// raise one of the app's windows unless the app activates one soon.
+    fn schedule_click_fallback(&mut self, session_token: String) {
+        let token = XdgActivationToken::from(session_token);
+        if !self
+            .pending_clicks
+            .iter()
+            .any(|c| c.session_token == token && c.default_action)
+        {
+            return;
+        }
+        let timer = Timer::from_duration(CLICK_FALLBACK_DELAY);
+        if let Err(err) = self.loop_handle.insert_source(timer, move |_, _, app| {
+            app.raise_for_unanswered_click(&token);
+            TimeoutAction::Drop
+        }) {
+            warn!(error = %err, "failed to schedule notification click fallback");
+        }
+    }
+
+    /// The click with `token` is still pending: its app raised nothing, so raise its most
+    /// recently focused window.
+    fn raise_for_unanswered_click(&mut self, token: &XdgActivationToken) {
+        let Some(click) = self
+            .pending_clicks
+            .iter_mut()
+            .find(|c| &c.session_token == token && !c.fallback_done)
+        else {
+            return;
+        };
+        click.fallback_done = true;
+        let (pid, local_token) = (click.pid, click.local_token.clone());
+        let Some(pid) = pid else {
+            debug!("notification click from an unknown process; no window to raise");
+            return;
+        };
+        match self.most_recent_window_of(pid) {
+            Some(window_id) => {
+                info!(
+                    window_id,
+                    pid, "raising the window of a clicked notification's app"
+                );
+                let _ = self.event_tx.send(CompositorEvent::ActivateWindow {
+                    window_id,
+                    activation_token: local_token,
+                });
+            }
+            None => debug!(pid, "clicked notification's app has no window to raise"),
+        }
+    }
+
+    /// The process of each announced toplevel, Wayland and X11.
+    fn window_pids(&self) -> Vec<(WindowId, Option<i32>)> {
+        let wayland = self.windows.values().filter(|w| w.announced).map(|w| {
+            let pid = w
+                .window
+                .toplevel()
+                .and_then(|t| t.wl_surface().client())
+                .and_then(|c| c.get_credentials(&self.display_handle).ok())
+                .map(|creds| creds.pid);
+            (w.window_id, pid)
+        });
+        let x11 = self.x11_windows.values().filter(|w| w.announced).map(|w| {
+            (
+                w.window_id,
+                w.surface.pid().and_then(|p| i32::try_from(p).ok()),
+            )
+        });
+        wayland.chain(x11).collect()
+    }
+
+    /// The most recently focused (else newest) window of process `pid`, or failing that, of
+    /// the launch `pid` belongs to (a Flatpak app's bus traffic comes from its D-Bus proxy).
+    fn most_recent_window_of(&self, pid: i32) -> Option<WindowId> {
+        let windows = self.window_pids();
+        let rank = |id: &WindowId| (self.focus_order.get(id).copied().unwrap_or(0), *id);
+        let best = |ids: Vec<WindowId>| ids.into_iter().max_by_key(rank);
+        let same_pid: Vec<WindowId> = windows
+            .iter()
+            .filter(|(_, p)| *p == Some(pid))
+            .map(|(id, _)| *id)
+            .collect();
+        if !same_pid.is_empty() {
+            return best(same_pid);
+        }
+        let launch = launch_owning_process(&self.launched_apps, pid)?;
+        best(
+            windows
+                .iter()
+                .filter(|(_, p)| {
+                    p.is_some_and(|p| launch_owning_process(&self.launched_apps, p) == Some(launch))
+                })
+                .map(|(id, _)| *id)
+                .collect(),
+        )
+    }
+
+    /// Whether processes `a` and `b` are one app: the same process, or the same launch.
+    fn same_app(&self, a: i32, b: i32) -> bool {
+        a == b
+            || launch_owning_process(&self.launched_apps, a)
+                .is_some_and(|l| launch_owning_process(&self.launched_apps, b) == Some(l))
+    }
+}
+
+impl XdgActivationHandler for AppState {
+    fn activation_state(&mut self) -> &mut XdgActivationState {
+        &mut self.xdg_activation_state
+    }
+
+    fn token_created(&mut self, _token: XdgActivationToken, _data: XdgActivationTokenData) -> bool {
+        // Apps' own tokens count only while a click from them is pending (see
+        // `request_activation`); drop old ones so they cannot pile up.
+        self.expire_activations();
+        true
+    }
+
+    fn request_activation(
+        &mut self,
+        token: XdgActivationToken,
+        token_data: XdgActivationTokenData,
+        surface: WlSurface,
+    ) {
+        self.xdg_activation_state.remove_token(&token);
+        self.expire_activations();
+        let Some(window_id) = self
+            .windows
+            .values()
+            .find(|w| {
+                w.window
+                    .toplevel()
+                    .is_some_and(|t| t.wl_surface() == &surface)
+            })
+            .map(|w| w.window_id)
+        else {
+            debug!("activation request for a surface that is no toplevel");
+            return;
+        };
+        let surface_pid = surface
+            .client()
+            .and_then(|c| c.get_credentials(&self.display_handle).ok())
+            .map(|creds| creds.pid);
+        // The click this token came with, else the newest pending click from the app
+        // activating its own window with a token of its own.
+        let pos = self
+            .pending_clicks
+            .iter()
+            .position(|c| c.session_token == token)
+            .or_else(|| {
+                if token_data.timestamp.elapsed() >= CLICK_ACTIVATION_WINDOW {
+                    return None;
+                }
+                let surface_pid = surface_pid?;
+                self.pending_clicks
+                    .iter()
+                    .rposition(|c| c.pid.is_some_and(|p| self.same_app(p, surface_pid)))
+            });
+        let Some(pos) = pos else {
+            debug!(
+                window_id,
+                "activation request with no notification click; ignored"
+            );
+            return;
+        };
+        let click = self.pending_clicks.remove(pos);
+        self.xdg_activation_state.remove_token(&click.session_token);
+        info!(
+            window_id,
+            default_action = click.default_action,
+            own_token = click.session_token != token,
+            after_fallback = click.fallback_done,
+            "app activated a window for a notification click"
+        );
+        let _ = self.event_tx.send(CompositorEvent::ActivateWindow {
+            window_id,
+            activation_token: click.local_token,
+        });
+    }
+}
+
 delegate_dispatch2!(AppState);
 
 /// Resolves once the compositor thread has stopped, however it stopped: returning (on an
@@ -6084,6 +6374,7 @@ fn run_compositor_loop(
     let viewporter_state = ViewporterState::new::<AppState>(&dh);
     let output_manager_state = OutputManagerState::new_with_xdg_output::<AppState>(&dh);
     let xwayland_shell_state = XWaylandShellState::new::<AppState>(&dh);
+    let xdg_activation_state = XdgActivationState::new::<AppState>(&dh);
 
     let mut seat = seat_state.new_wl_seat(&dh, "oriel-seat");
     seat.add_keyboard(XkbConfig::default(), 200, 25)
@@ -6217,6 +6508,10 @@ fn run_compositor_loop(
         viewporter_state,
         output_manager_state,
         xwayland_shell_state,
+        xdg_activation_state,
+        pending_clicks: Vec::new(),
+        focus_order: HashMap::new(),
+        focus_counter: 0,
         xwm: None,
         host_drag: None,
         outgoing_drag: None,

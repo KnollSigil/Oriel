@@ -1070,6 +1070,63 @@ fn start_audio_bridge(
     (mic_rx, guard)
 }
 
+/// Report the client's notification closes and actions to the session's apps, in the order
+/// the client sent them (see [`crate::notifications::ClientHandle`]). A click with a local
+/// activation token first gets the compositor's session token for the app; the next
+/// message waits for it, so the close that usually follows a click cannot overtake it.
+fn spawn_notification_reporter(
+    notifications: crate::notifications::ClientHandle,
+    cmd_tx: calloop::channel::Sender<CompositorCommand>,
+) -> (
+    mpsc::UnboundedSender<ControlMessage>,
+    tokio::task::JoinHandle<()>,
+) {
+    const TOKEN_TIMEOUT: Duration = Duration::from_secs(2);
+    let (tx, mut rx) = mpsc::unbounded_channel::<ControlMessage>();
+    let task = tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                ControlMessage::NotificationClosed { id, reason } => {
+                    notifications.closed(id, reason);
+                }
+                ControlMessage::NotificationAction {
+                    id,
+                    action_key,
+                    activation_token,
+                } => {
+                    let Some(pid) = notifications.owner(id, &action_key) else {
+                        continue;
+                    };
+                    let session_token = match activation_token {
+                        Some(local_token) => {
+                            let (reply, token) = oneshot::channel();
+                            let _ = cmd_tx.send(CompositorCommand::NotificationClicked {
+                                pid,
+                                default_action: action_key == "default",
+                                local_token,
+                                reply,
+                            });
+                            tokio::time::timeout(TOKEN_TIMEOUT, token)
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                        }
+                        None => None,
+                    };
+                    notifications.invoked(id, action_key, session_token.clone());
+                    if let Some(session_token) = session_token {
+                        // The app has been told now; give it time to activate a window.
+                        let _ = cmd_tx
+                            .send(CompositorCommand::NotificationActionDelivered { session_token });
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    (tx, task)
+}
+
 async fn run_display_session(
     conn: &quinn::Connection,
     mut send: quinn::SendStream,
@@ -1162,7 +1219,8 @@ async fn run_display_session(
     // Desktop notifications from remote apps, the ones queued while no client was connected
     // first. Dropped when the session ends, reporting what the client showed as closed.
     let notifications = crate::notifications::ClientLink::attach(out_tx.clone());
-    let notification_handle = notifications.handle();
+    let (notification_tx, notification_task) =
+        spawn_notification_reporter(notifications.handle(), cmd_tx.clone());
     let mut fwd = EventForwarder::new(
         conn.clone(),
         selected_codec,
@@ -1219,6 +1277,10 @@ async fn run_display_session(
                         // and is applied after this one.
                         events.extend(pty_mgr.state_events());
                         fwd.apply_snapshot(&mut send, events).await?;
+                    }
+                    // A one-off request, not session state: no snapshot carries it.
+                    Ok(ev @ CompositorEvent::ActivateWindow { .. }) => {
+                        fwd.forward(&mut send, ev).await?
                     }
                     // Already reflected in the pending snapshot.
                     Ok(_) if pending_snapshot.is_some() => {}
@@ -1375,11 +1437,11 @@ async fn run_display_session(
                     Some(ControlMessage::AccentColor { rgb }) => {
                         let _ = accent_color_tx.send(Some(rgb));
                     }
-                    Some(ControlMessage::NotificationClosed { id, reason }) => {
-                        notification_handle.closed(id, reason);
-                    }
-                    Some(ControlMessage::NotificationAction { id, action_key }) => {
-                        notification_handle.invoked(id, action_key);
+                    Some(
+                        msg @ (ControlMessage::NotificationClosed { .. }
+                        | ControlMessage::NotificationAction { .. }),
+                    ) => {
+                        let _ = notification_tx.send(msg);
                     }
                     Some(ControlMessage::Contrast { contrast }) => {
                         let _ = contrast_tx.send(Some(contrast));
@@ -1400,6 +1462,8 @@ async fn run_display_session(
     .await;
 
     // Stop sending notifications here first: ones posted from now on wait for the next client.
+    drop(notification_tx);
+    notification_task.abort();
     drop(notifications);
 
     // Tear down before releasing the slot, so a client taking over never overlaps with
@@ -1817,6 +1881,19 @@ impl EventForwarder {
                     &ControlMessage::SetMaximized {
                         window_id,
                         maximized,
+                    },
+                )
+                .await?;
+            }
+            CompositorEvent::ActivateWindow {
+                window_id,
+                activation_token,
+            } => {
+                write_control_message(
+                    send,
+                    &ControlMessage::ActivateWindow {
+                        window_id,
+                        activation_token,
                     },
                 )
                 .await?;

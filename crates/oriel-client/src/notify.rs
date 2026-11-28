@@ -47,7 +47,8 @@ struct Local {
 async fn connect() -> zbus::Result<(Local, zbus::proxy::SignalStream<'static>)> {
     let conn = zbus::Connection::session().await?;
     let proxy = zbus::Proxy::new_owned(conn, BUS_NAME, OBJECT_PATH, INTERFACE).await?;
-    // One stream for every signal keeps them in the order the service sent them.
+    // One stream for every signal keeps them in order: `ActivationToken` comes right before
+    // the `ActionInvoked` it belongs to.
     let signals = proxy.receive_all_signals().await?;
     let caps: Vec<String> = tokio::time::timeout(CALL_TIMEOUT, proxy.call("GetCapabilities", &()))
         .await
@@ -93,6 +94,8 @@ async fn run(
     );
 
     let mut ids = IdMap::default();
+    // The latest activation token per local notification, until its action arrives.
+    let mut tokens: HashMap<u32, String> = HashMap::new();
     let mut pending = Some(first);
     loop {
         let msg = match pending.take() {
@@ -103,7 +106,7 @@ async fn run(
                     None => break,
                 },
                 Some(signal) = signals.next() => {
-                    handle_signal(&signal, &mut ids, &reply);
+                    handle_signal(&signal, &mut ids, &mut tokens, &reply);
                     continue;
                 }
             },
@@ -156,7 +159,12 @@ async fn run(
 }
 
 /// Pass on a signal of the local notification service.
-fn handle_signal(signal: &zbus::Message, ids: &mut IdMap, reply: &impl Fn(ControlMessage)) {
+fn handle_signal(
+    signal: &zbus::Message,
+    ids: &mut IdMap,
+    tokens: &mut HashMap<u32, String>,
+    reply: &impl Fn(ControlMessage),
+) {
     let header = signal.header();
     let Some(member) = header.member() else {
         return;
@@ -165,16 +173,29 @@ fn handle_signal(signal: &zbus::Message, ids: &mut IdMap, reply: &impl Fn(Contro
     match member.as_str() {
         "NotificationClosed" => match body.deserialize::<(u32, u32)>() {
             Ok((local_id, reason)) => {
+                tokens.remove(&local_id);
                 if let Some(id) = ids.remove_local(local_id) {
                     reply(ControlMessage::NotificationClosed { id, reason });
                 }
             }
             Err(err) => debug!(error = %err, "malformed NotificationClosed"),
         },
+        "ActivationToken" => match body.deserialize::<(u32, String)>() {
+            Ok((local_id, token)) if ids.remote(local_id).is_some() && token.len() <= 4096 => {
+                tokens.insert(local_id, token);
+            }
+            Ok(_) => {}
+            Err(err) => debug!(error = %err, "malformed ActivationToken"),
+        },
         "ActionInvoked" => match body.deserialize::<(u32, String)>() {
             Ok((local_id, action_key)) => {
+                let activation_token = tokens.remove(&local_id);
                 if let Some(id) = ids.remote(local_id) {
-                    reply(ControlMessage::NotificationAction { id, action_key });
+                    reply(ControlMessage::NotificationAction {
+                        id,
+                        action_key,
+                        activation_token,
+                    });
                 }
             }
             Err(err) => debug!(error = %err, "malformed ActionInvoked"),

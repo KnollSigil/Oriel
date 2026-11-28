@@ -17,6 +17,7 @@ use smithay_client_toolkit::reexports::calloop::channel::{self, Channel, Sender 
 use smithay_client_toolkit::reexports::calloop::EventLoop;
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::{
+    activation::{ActivationHandler, ActivationState},
     compositor::{CompositorHandler, CompositorState, Region},
     data_device_manager::{
         data_device::{DataDevice, DataDeviceHandler},
@@ -149,6 +150,11 @@ pub enum ClientUiEvent {
     },
     SetMinimized {
         window_id: WindowId,
+    },
+    /// See [`ControlMessage::ActivateWindow`](oriel_proto::ControlMessage::ActivateWindow).
+    ActivateWindow {
+        window_id: WindowId,
+        activation_token: String,
     },
     SetFullscreen {
         window_id: WindowId,
@@ -515,6 +521,8 @@ struct ClientApp {
     shm: Shm,
     data_device_manager_state: Option<DataDeviceManagerState>,
     primary_selection_manager_state: Option<PrimarySelectionManagerState>,
+    /// `xdg_activation_v1`, for raising windows with tokens the local desktop issued.
+    activation: Option<ActivationState>,
     toplevel_icon_manager: Option<XdgToplevelIconManagerV1>,
     dialog_manager: Option<XdgWmDialogV1>,
     fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
@@ -1103,6 +1111,22 @@ impl ClientApp {
                     win.window.set_minimized();
                 }
             }
+            ClientUiEvent::ActivateWindow {
+                window_id,
+                activation_token,
+            } => match (&self.activation, self.windows.get(&window_id)) {
+                (Some(activation), Some(win)) => {
+                    info!(window_id, "activating window for a notification click");
+                    activation.activate::<Self>(win.window.wl_surface(), activation_token);
+                }
+                (None, _) => {
+                    info!(
+                        window_id,
+                        "local compositor has no xdg-activation; window not raised"
+                    );
+                }
+                (_, None) => debug!(window_id, "window to activate is gone"),
+            },
             ClientUiEvent::SetFullscreen {
                 window_id,
                 fullscreen,
@@ -1589,6 +1613,18 @@ fn fractional_output_scale(
         scale.max(1.0)
     } else {
         integer
+    }
+}
+
+/// Only `activate` is used: the client never asks for tokens of its own.
+impl ActivationHandler for ClientApp {
+    type RequestUdata = ();
+
+    fn new_token(
+        &mut self,
+        _token: String,
+        _data: &smithay_client_toolkit::activation::RequestData<()>,
+    ) {
     }
 }
 
@@ -3212,6 +3248,7 @@ pub fn run_event_loop(
     let shm = Shm::bind(&globals, &qh).context("wl_shm not available")?;
     let data_device_manager_state = DataDeviceManagerState::bind(&globals, &qh).ok();
     let primary_selection_manager_state = PrimarySelectionManagerState::bind(&globals, &qh).ok();
+    let activation = ActivationState::bind(&globals, &qh).ok();
     let toplevel_icon_manager: Option<XdgToplevelIconManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
     let dialog_manager: Option<XdgWmDialogV1> = globals.bind(&qh, 1..=1, ()).ok();
     let fractional_scale_manager: Option<WpFractionalScaleManagerV1> =
@@ -3230,6 +3267,7 @@ pub fn run_event_loop(
         shm,
         data_device_manager_state,
         primary_selection_manager_state,
+        activation,
         toplevel_icon_manager,
         dialog_manager,
         fractional_scale_manager,

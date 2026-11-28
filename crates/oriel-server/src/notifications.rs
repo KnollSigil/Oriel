@@ -14,7 +14,8 @@
 //! Notifications the client was showing are reported closed when it disconnects.
 //!
 //! Signals go only to the connection that posted the notification, so other apps never
-//! see its actions.
+//! see its actions or the `xdg-activation` token that comes with a click (`ActivationToken`;
+//! the compositor issues it, see `compositor::PendingClick`).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -53,8 +54,16 @@ const CLOSED_UNDEFINED: u32 = 4;
 /// A signal for the remote apps, emitted off the bus executor (see [`emit`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Signal {
-    Closed { id: u32, reason: u32 },
-    Action { id: u32, key: String },
+    Closed {
+        id: u32,
+        reason: u32,
+    },
+    /// `token` is the `xdg-activation` token for the click (`ActivationToken`, sent first).
+    Action {
+        id: u32,
+        key: String,
+        token: Option<String>,
+    },
 }
 
 struct Queued {
@@ -83,11 +92,12 @@ struct Hub {
 }
 
 /// The bus connection that posted a notification. Its signals go to that connection only,
-/// so other apps in the session never see its actions.
+/// so other apps in the session never see its actions or activation tokens.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Owner {
     /// Unique bus name (`:1.42`).
     sender: Option<String>,
+    pid: Option<u32>,
 }
 
 impl Hub {
@@ -281,15 +291,31 @@ impl Hub {
         vec![Signal::Closed { id, reason }]
     }
 
-    /// The user invoked action `key` of notification `id` on the client.
-    fn client_action(&mut self, generation: u64, id: u32, key: String) -> Vec<Signal> {
-        if !self.is_current(generation) {
+    /// Whether `key` is an action of notification `id` shown by client `generation`, and if
+    /// so, the process that posted it.
+    fn action_owner(&self, generation: u64, id: u32, key: &str) -> Option<Option<u32>> {
+        let keys = self
+            .shown
+            .get(&id)
+            .filter(|_| self.is_current(generation))?;
+        keys.iter()
+            .any(|k| k == key)
+            .then(|| self.owners.get(&id).and_then(|o| o.pid))
+    }
+
+    /// The user invoked action `key` of notification `id` on the client; `token` lets the
+    /// app activate a window (see [`Signal::Action`]).
+    fn client_action(
+        &mut self,
+        generation: u64,
+        id: u32,
+        key: String,
+        token: Option<String>,
+    ) -> Vec<Signal> {
+        if self.action_owner(generation, id, &key).is_none() {
             return Vec::new();
         }
-        match self.shown.get(&id) {
-            Some(keys) if keys.contains(&key) => vec![Signal::Action { id, key }],
-            _ => Vec::new(),
-        }
+        vec![Signal::Action { id, key, token }]
     }
 
     /// Record who posted `id`.
@@ -359,13 +385,28 @@ fn run_signal_thread(
                 "NotificationClosed",
                 &(*id, *reason),
             ),
-            Signal::Action { id, key } => conn.emit_signal(
-                dest,
-                OBJECT_PATH,
-                INTERFACE,
-                "ActionInvoked",
-                &(*id, key.as_str()),
-            ),
+            Signal::Action { id, key, token } => {
+                // The spec: ActivationToken comes right before the ActionInvoked it is for.
+                let token_sent = match token {
+                    Some(token) => conn.emit_signal(
+                        dest,
+                        OBJECT_PATH,
+                        INTERFACE,
+                        "ActivationToken",
+                        &(*id, token.as_str()),
+                    ),
+                    None => Ok(()),
+                };
+                token_sent.and_then(|()| {
+                    conn.emit_signal(
+                        dest,
+                        OBJECT_PATH,
+                        INTERFACE,
+                        "ActionInvoked",
+                        &(*id, key.as_str()),
+                    )
+                })
+            }
         };
         if let Err(err) = result {
             warn!(error = %err, ?signal, "failed to emit notification signal");
@@ -450,8 +491,18 @@ struct NotifyJob {
 }
 
 /// Post the notifications of `Notify` calls, one at a time in the order they arrived.
-fn run_notify_worker(rx: std_mpsc::Receiver<NotifyJob>) {
+fn run_notify_worker(conn: zbus::blocking::Connection, rx: std_mpsc::Receiver<NotifyJob>) {
+    // A connection's process never changes; most notifications come from a few apps.
+    let mut pids: HashMap<String, Option<u32>> = HashMap::new();
     for job in rx {
+        let pid = job.sender.as_ref().and_then(|sender| {
+            if pids.len() >= 1024 {
+                pids.clear();
+            }
+            *pids
+                .entry(sender.clone())
+                .or_insert_with(|| connection_pid(&conn, sender))
+        });
         let note = build_notification(
             job.app_name,
             &job.app_icon,
@@ -464,12 +515,27 @@ fn run_notify_worker(rx: std_mpsc::Receiver<NotifyJob>) {
         let (id, signals) = {
             let mut hub = hub();
             let (id, signals) = hub.notify(Instant::now(), note, job.replaces_id);
-            hub.set_owner(id, Owner { sender: job.sender });
+            hub.set_owner(
+                id,
+                Owner {
+                    sender: job.sender,
+                    pid,
+                },
+            );
             (id, signals)
         };
         emit(signals);
         let _ = job.reply.send(id);
     }
+}
+
+/// The process id of bus connection `sender`.
+fn connection_pid(conn: &zbus::blocking::Connection, sender: &str) -> Option<u32> {
+    let name = zbus::names::BusName::try_from(sender).ok()?;
+    zbus::blocking::fdo::DBusProxy::new(conn)
+        .ok()?
+        .get_connection_unix_process_id(name)
+        .ok()
 }
 
 /// Claim `org.freedesktop.Notifications` on the isolated session bus. Must run before
@@ -493,13 +559,14 @@ pub fn start(dbus_address: &str) -> Result<()> {
         warn!("notification service started concurrently; keeping the first one");
         return Ok(());
     }
+    let worker_conn = conn.clone();
     std::thread::Builder::new()
         .name("notify-signals".into())
         .spawn(move || run_signal_thread(conn, signal_rx))
         .context("failed to spawn the notification signal thread")?;
     std::thread::Builder::new()
         .name("notify-worker".into())
-        .spawn(move || run_notify_worker(job_rx))
+        .spawn(move || run_notify_worker(worker_conn, job_rx))
         .context("failed to spawn the notification worker thread")?;
     info!(bus_name = BUS_NAME, "isolated notification service started");
     Ok(())
@@ -542,9 +609,16 @@ impl ClientHandle {
         emit(signals);
     }
 
-    /// The user invoked `action_key` of notification `id`.
-    pub fn invoked(&self, id: u32, action_key: String) {
-        let signals = hub().client_action(self.generation, id, action_key);
+    /// Whether `action_key` is an action of notification `id`, and if so, the process id
+    /// that posted it, when known.
+    pub fn owner(&self, id: u32, action_key: &str) -> Option<Option<u32>> {
+        hub().action_owner(self.generation, id, action_key)
+    }
+
+    /// The user invoked `action_key` of notification `id`; `activation_token` (a session
+    /// `xdg-activation` token) goes to the app first, so it can raise its window.
+    pub fn invoked(&self, id: u32, action_key: String, activation_token: Option<String>) {
+        let signals = hub().client_action(self.generation, id, action_key, activation_token);
         emit(signals);
     }
 }
@@ -917,15 +991,19 @@ mod tests {
             id,
             Owner {
                 sender: Some(":1.7".into()),
+                pid: Some(42),
             },
         );
 
-        assert!(hub.client_action(old, id, "bogus".into()).is_empty());
+        assert!(hub.client_action(old, id, "bogus".into(), None).is_empty());
+        assert_eq!(hub.action_owner(old, id, "bogus"), None);
+        assert_eq!(hub.action_owner(old, id, "default"), Some(Some(42)));
         assert_eq!(
-            hub.client_action(old, id, "default".into()),
+            hub.client_action(old, id, "default".into(), Some("tok".into())),
             vec![Signal::Action {
                 id,
                 key: "default".into(),
+                token: Some("tok".into()),
             }]
         );
 
@@ -939,7 +1017,10 @@ mod tests {
                 reason: CLOSED_UNDEFINED
             }]
         );
-        assert!(hub.client_action(old, id, "default".into()).is_empty());
+        assert!(hub
+            .client_action(old, id, "default".into(), None)
+            .is_empty());
+        assert_eq!(hub.action_owner(old, id, "default"), None);
         // Signals go to the posting connection, and closing forgets it.
         let routed = hub.route(signals);
         assert_eq!(routed[0].1.as_deref(), Some(":1.7"));

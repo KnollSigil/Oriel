@@ -1069,6 +1069,15 @@ pub async fn run_client(
                 | ControlMessage::CloseNotification { .. }) => {
                     let _ = notify_tx.send(msg);
                 }
+                ControlMessage::ActivateWindow {
+                    window_id,
+                    activation_token,
+                } => {
+                    let _ = ui_tx.send(ClientUiEvent::ActivateWindow {
+                        window_id,
+                        activation_token,
+                    });
+                }
                 ControlMessage::DragFinished { offer_id } => {
                     let _ = ui_tx.send(ClientUiEvent::DragFinished { offer_id });
                 }
