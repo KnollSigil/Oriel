@@ -48,12 +48,15 @@ pub enum WithoutUserBus {
 /// - `org.freedesktop.impl.portal.PermissionStore`: portal and Flatpak permissions in
 ///   `~/.local/share/flatpak/db`. `xdg-desktop-portal` doesn't start without it.
 /// - `org.gtk.vfs.Metadata`: GIO file metadata in `~/.local/share/gvfs-metadata`.
+/// - `ca.desrt.dconf`: the one writer of `~/.config/dconf/user`. Apps read settings from
+///   the file themselves; without a writer, changing them fails.
 pub const FORWARDED_SERVICES: &[(&str, WithoutUserBus)] = &[
     (
         "org.freedesktop.impl.portal.PermissionStore",
         WithoutUserBus::Activate,
     ),
     ("org.gtk.vfs.Metadata", WithoutUserBus::Block),
+    ("ca.desrt.dconf", WithoutUserBus::Block),
 ];
 
 /// How long [`start`] waits for the forwarders to own their names.

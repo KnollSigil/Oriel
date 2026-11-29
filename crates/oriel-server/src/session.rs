@@ -187,6 +187,7 @@ impl SessionGuard {
             }
         };
         create_private_dir(&runtime_dir.join("pulse"))?;
+        link_dconf_runtime_dir(host_runtime_dir, &runtime_dir);
 
         // Point this server process (Smithay ListeningSocketSource, libpipewire)
         // at the isolated session runtime directory.
@@ -418,6 +419,25 @@ pub const XFER_MOUNT_DIR: &str = "oriel-xfer";
 
 /// Remove a session directory, first detaching a transfer mount a crashed server left
 /// in it (`remove_dir_all` cannot remove a dead mount).
+/// Make the session's `dconf` runtime directory the host's.
+///
+/// dconf clients map `$XDG_RUNTIME_DIR/dconf/user`, which the one dconf writer (on the
+/// user bus) flags after each change; a client whose flag file is never flagged keeps
+/// reading the settings it first loaded, even after the change signal. Remote apps have
+/// the session's runtime directory, so the link points them at the writer's flag file.
+fn link_dconf_runtime_dir(host_runtime_dir: &Path, runtime_dir: &Path) {
+    let host = host_runtime_dir.join("dconf");
+    if !host.is_dir() {
+        if let Err(err) = create_private_dir(&host) {
+            warn!(error = %err, "remote apps may miss settings changes");
+            return;
+        }
+    }
+    if let Err(err) = std::os::unix::fs::symlink(&host, runtime_dir.join("dconf")) {
+        warn!(error = %err, "failed to link the dconf runtime directory; remote apps may miss settings changes");
+    }
+}
+
 fn remove_session_dir(dir: &Path) -> std::io::Result<()> {
     oriel_proto::xfer_fuse::unmount_stale(&dir.join(XFER_MOUNT_DIR));
     fs::remove_dir_all(dir)
@@ -645,8 +665,6 @@ const SYSTEM_SESSION_BUS_CONFIGS: [&str; 2] =
 /// - Secret Service and its implementations: KWallet (`ksecretd`, `kwalletd5`/`6`,
 ///   `~/.local/share/kwalletd`), gnome-keyring (`~/.local/share/keyrings`), and the
 ///   wallet backends of the Secret portal. oo7-daemon only takes `org.freedesktop.secrets`.
-/// - `ca.desrt.dconf`: the one writer of `~/.config/dconf/user`. Apps still read settings
-///   from the file; changing them fails.
 ///
 /// The services already forwarded are in `dbus_forward::FORWARDED_SERVICES`.
 const BLOCKED_DBUS_SERVICES: &[&str] = &[
@@ -669,7 +687,6 @@ const BLOCKED_DBUS_SERVICES: &[&str] = &[
     "org.gnome.keyring",
     "org.freedesktop.impl.portal.desktop.kwallet",
     "org.freedesktop.impl.portal.desktop.oo7",
-    "ca.desrt.dconf",
 ];
 
 /// The forwarded services (see `dbus_forward`) the private bus must not start itself:
@@ -2756,6 +2773,28 @@ mod tests {
             blocked_dbus_service_file("org.kde.KSplash"),
             "[D-BUS Service]\nName=org.kde.KSplash\nExec=/bin/false\n"
         );
+    }
+
+    #[test]
+    fn dconf_runtime_dir_is_the_hosts_and_survives_session_removal() {
+        let base = std::env::temp_dir().join(format!("oriel-dconf-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let host = base.join("host");
+        let session = host.join("oriel-session-test");
+        create_private_dir(&session).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            link_dconf_runtime_dir(&host, &session);
+            fs::write(session.join("dconf/user"), b"\0").unwrap();
+            assert!(host.join("dconf/user").is_file());
+            remove_session_dir(&session).unwrap();
+            assert!(!session.exists());
+            // Removing the session removes the link, never the host's files.
+            assert!(host.join("dconf/user").is_file());
+        });
+        let _ = fs::remove_dir_all(&base);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     #[test]
