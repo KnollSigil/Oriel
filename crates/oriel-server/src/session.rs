@@ -625,6 +625,20 @@ const SYSTEM_SESSION_BUS_CONFIGS: [&str; 2] =
 /// - `org.kde.kdeconnect`: would compete for ports 1714–1764 and the pairing state.
 /// - `org.kde.ActivityManager`: activities and recent-file database in
 ///   `~/.local/share/kactivitymanagerd`.
+///
+/// Per-user daemons that own a store other sessions use too. A second copy writing the
+/// same files loses one copy's writes. Until calls to them are forwarded to the copy on
+/// the user's own session bus, a remote app gets an error instead of a second copy:
+///
+/// - Secret Service and its implementations: KWallet (`ksecretd`, `kwalletd5`/`6`,
+///   `~/.local/share/kwalletd`), gnome-keyring (`~/.local/share/keyrings`), and the
+///   wallet backends of the Secret portal. oo7-daemon only takes `org.freedesktop.secrets`.
+/// - `ca.desrt.dconf`: the one writer of `~/.config/dconf/user`. Apps still read settings
+///   from the file; changing them fails.
+/// - `org.gtk.vfs.Metadata`: GIO file metadata in `~/.local/share/gvfs-metadata`.
+///
+/// The permission store (`org.freedesktop.impl.portal.PermissionStore`) has the same
+/// problem but can't be blocked: `xdg-desktop-portal` refuses to start without it.
 const BLOCKED_DBUS_SERVICES: &[&str] = &[
     "org.freedesktop.Notifications",
     "org.kde.KSplash",
@@ -637,6 +651,16 @@ const BLOCKED_DBUS_SERVICES: &[&str] = &[
     "org.freedesktop.Tracker3.Writeback",
     "org.kde.kdeconnect",
     "org.kde.ActivityManager",
+    "org.freedesktop.secrets",
+    "org.kde.secretservicecompat",
+    "org.kde.ksecretd",
+    "org.kde.kwalletd5",
+    "org.kde.kwalletd6",
+    "org.gnome.keyring",
+    "org.freedesktop.impl.portal.desktop.kwallet",
+    "org.freedesktop.impl.portal.desktop.oo7",
+    "ca.desrt.dconf",
+    "org.gtk.vfs.Metadata",
 ];
 
 /// The `dbus-daemon` configuration for the private bus: the system session bus
