@@ -367,6 +367,34 @@ pub enum LaunchState {
     Exited(i32),
 }
 
+/// Kind of session discovered on a host (`oriel-server sessions --json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    /// Attach to an existing KWin Wayland session (host desktop or nested KWin).
+    Kwin,
+    /// Start an isolated Oriel guest compositor session.
+    Guest,
+}
+
+/// One session choice reported by `oriel-server sessions --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredSession {
+    /// Selector accepted by `oriel-server attach --session <id>`
+    /// (e.g. `"kwin:/run/user/1000/wayland-0"` or `"guest"`).
+    pub id: String,
+    pub kind: SessionKind,
+    /// Human-readable label shown in CLI tables and the client session picker.
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wayland_socket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dbus_address: Option<String>,
+    /// Whether an `oriel-server` daemon is currently serving this session.
+    #[serde(default)]
+    pub active: bool,
+}
+
 /// What an authenticated connection is used for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientRole {

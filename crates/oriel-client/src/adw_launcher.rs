@@ -20,9 +20,11 @@ use gtk::gdk_pixbuf::PixbufLoader;
 use gtk::{gdk, gio, glib};
 use gtk4 as gtk;
 use oriel_proto::transfers::TransferDirection;
-use oriel_proto::{LaunchState, PortRange, RemoteAppEntry, SecretsServiceState};
+use oriel_proto::{
+    DiscoveredSession, LaunchState, PortRange, RemoteAppEntry, SecretsServiceState, SessionKind,
+};
 
-use crate::hosts::{HostProfile, RenderScaleCap};
+use crate::hosts::{ssh_list_sessions, HostProfile, RenderScaleCap, SessionMode};
 use crate::pty::{available_local_terminals, terminal_basename};
 use crate::quic::{SourceRate, TransferStatus};
 use crate::search::{self, MatchTier, SearchIndexEntry};
@@ -36,6 +38,12 @@ const APP_ID: &str = "dev.knoll.Oriel";
 const SCALE_CAP_LABELS: [&str; 4] = ["Uncapped", "2.0x", "1.5x", "1.0x"];
 /// Labels for [`RenderScaleCap::option_to_index`] / [`RenderScaleCap::option_from_index`].
 const HOST_SCALE_CAP_LABELS: [&str; 5] = ["Global", "Uncapped", "2.0x", "1.5x", "1.0x"];
+/// Labels for [`SessionMode::to_index`] / [`SessionMode::from_index`].
+const SESSION_MODE_LABELS: [&str; 3] = [
+    "Automatic (attach if desktop running)",
+    "KDE Plasma (KWin attach)",
+    "Isolated Oriel session",
+];
 
 struct AppUi {
     sessions: SessionManager,
@@ -539,6 +547,47 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
         .build();
     let (term_btn, term_menu_btn) = split_button_parts(&term_split);
 
+    let sessions_popover = gtk::Popover::new();
+    let sessions_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    sessions_box.set_margin_top(10);
+    sessions_box.set_margin_bottom(10);
+    sessions_box.set_margin_start(12);
+    sessions_box.set_margin_end(12);
+    sessions_box.set_width_request(300);
+    let sessions_header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let sessions_title_lbl = gtk::Label::builder()
+        .label("Host Sessions")
+        .halign(gtk::Align::Start)
+        .hexpand(true)
+        .css_classes(["heading"])
+        .build();
+    let sessions_refresh_btn = gtk::Button::builder()
+        .icon_name("view-refresh-symbolic")
+        .tooltip_text("Refresh sessions")
+        .css_classes(["flat"])
+        .build();
+    sessions_header.append(&sessions_title_lbl);
+    sessions_header.append(&sessions_refresh_btn);
+    let sessions_status_lbl = gtk::Label::builder()
+        .label("Select a server to discover sessions.")
+        .halign(gtk::Align::Start)
+        .wrap(true)
+        .xalign(0.0)
+        .css_classes(["dim-label"])
+        .build();
+    let sessions_list_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    sessions_box.append(&sessions_header);
+    sessions_box.append(&sessions_status_lbl);
+    sessions_box.append(&sessions_list_box);
+    sessions_popover.set_child(Some(&sessions_box));
+
+    let sessions_btn = gtk::MenuButton::builder()
+        .icon_name("video-display-symbolic")
+        .tooltip_text("Choose Host Session")
+        .popover(&sessions_popover)
+        .sensitive(false)
+        .build();
+
     let wallet_popover = gtk::Popover::new();
     let wallet_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
     wallet_box.set_margin_top(10);
@@ -593,6 +642,7 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
     content_header.set_title_widget(Some(&search_clamp));
     content_header.pack_end(&settings_btn);
     content_header.pack_end(&wallet_btn);
+    content_header.pack_end(&sessions_btn);
     content_header.pack_end(&term_split);
 
     // --- Content: app grid, or a status page when there is nothing to show ---
@@ -987,6 +1037,8 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
         let status_dot_lbl = status_dot_lbl.clone();
         let term_split = term_split.clone();
         let term_popover = term_popover.clone();
+        let sessions_btn = sessions_btn.clone();
+        let sessions_popover = sessions_popover.clone();
         let wallet_btn = wallet_btn.clone();
         let wallet_popover = wallet_popover.clone();
         let wallet_desc_lbl = wallet_desc_lbl.clone();
@@ -1042,6 +1094,11 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
                 status_rate_lbl.set_visible(rates.is_some());
                 status_net_lbl.set_text(&msg);
                 status_net_lbl.set_tooltip_text(Some(&msg));
+                let has_active_host = st.sessions.active_target().is_some();
+                if !has_active_host {
+                    sessions_popover.popdown();
+                }
+                sessions_btn.set_sensitive(has_active_host);
                 if !connected {
                     term_popover.popdown();
                     wallet_popover.popdown();
@@ -1843,6 +1900,137 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
         }
     });
 
+    let refresh_sessions_picker: Rc<dyn Fn()> = {
+        let state = Rc::clone(&state);
+        let apply_changes = Rc::clone(&apply_changes);
+        let sessions_popover = sessions_popover.clone();
+        let sessions_status_lbl = sessions_status_lbl.clone();
+        let sessions_list_box = sessions_list_box.clone();
+        let sessions_refresh_btn = sessions_refresh_btn.clone();
+        let probe_seq = Rc::new(Cell::new(0u64));
+        Rc::new(move || {
+            let host = {
+                let st = state.borrow();
+                st.sessions
+                    .active_target()
+                    .and_then(|t| st.sessions.host(t))
+                    .cloned()
+            };
+            while let Some(child) = sessions_list_box.first_child() {
+                sessions_list_box.remove(&child);
+            }
+            let Some(host) = host else {
+                sessions_status_lbl.set_text("Select a server to discover sessions.");
+                sessions_status_lbl.set_visible(true);
+                return;
+            };
+            let seq = probe_seq.get().wrapping_add(1);
+            probe_seq.set(seq);
+            sessions_status_lbl.set_text(&format!("Discovering sessions on {}…", host.ssh_target));
+            sessions_status_lbl.set_visible(true);
+            sessions_refresh_btn.set_sensitive(false);
+
+            let (tx, rx) =
+                tokio::sync::oneshot::channel::<anyhow::Result<Vec<DiscoveredSession>>>();
+            let target = host.ssh_target.clone();
+            let server_bin = host.server_bin.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(ssh_list_sessions(&target, server_bin.as_deref()));
+            });
+
+            let state = Rc::clone(&state);
+            let apply_changes = Rc::clone(&apply_changes);
+            let sessions_popover = sessions_popover.clone();
+            let sessions_status_lbl = sessions_status_lbl.clone();
+            let sessions_list_box = sessions_list_box.clone();
+            let sessions_refresh_btn = sessions_refresh_btn.clone();
+            let probe_seq = Rc::clone(&probe_seq);
+            let target = host.ssh_target;
+            glib::spawn_future_local(async move {
+                let res = rx.await;
+                if probe_seq.get() != seq {
+                    return;
+                }
+                sessions_refresh_btn.set_sensitive(true);
+                while let Some(child) = sessions_list_box.first_child() {
+                    sessions_list_box.remove(&child);
+                }
+                match res {
+                    Ok(Ok(list)) => {
+                        if list.is_empty() {
+                            sessions_status_lbl.set_text("No sessions reported by host.");
+                            sessions_status_lbl.set_visible(true);
+                            return;
+                        }
+                        sessions_status_lbl.set_text(
+                            "Pick a session to connect or switch (switching replaces the running server).",
+                        );
+                        sessions_status_lbl.set_visible(true);
+                        for item in list {
+                            let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                            let icon_name = match item.kind {
+                                SessionKind::Kwin => "video-display-symbolic",
+                                SessionKind::Guest => "window-new-symbolic",
+                            };
+                            row_box.append(&gtk::Image::from_icon_name(icon_name));
+                            let lbl = gtk::Label::builder()
+                                .label(&item.label)
+                                .halign(gtk::Align::Start)
+                                .hexpand(true)
+                                .ellipsize(gtk::pango::EllipsizeMode::End)
+                                .build();
+                            row_box.append(&lbl);
+                            if item.active {
+                                let badge = gtk::Label::builder()
+                                    .label("Active")
+                                    .css_classes(["caption", "success"])
+                                    .build();
+                                row_box.append(&badge);
+                            }
+                            let btn = gtk::Button::builder()
+                                .child(&row_box)
+                                .has_frame(false)
+                                .build();
+                            let session_id = item.id.clone();
+                            let is_active = item.active;
+                            let target = target.clone();
+                            let state = Rc::clone(&state);
+                            let apply_changes = Rc::clone(&apply_changes);
+                            let sessions_popover = sessions_popover.clone();
+                            btn.connect_clicked(move |_| {
+                                sessions_popover.popdown();
+                                let changes = state.borrow_mut().sessions.connect_session(
+                                    &target,
+                                    session_id.clone(),
+                                    !is_active,
+                                );
+                                apply_changes(changes);
+                            });
+                            sessions_list_box.append(&btn);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        sessions_status_lbl.set_text(&format!("Could not list sessions: {err}"));
+                        sessions_status_lbl.set_visible(true);
+                    }
+                    Err(_) => {
+                        sessions_status_lbl.set_text("Session discovery interrupted.");
+                        sessions_status_lbl.set_visible(true);
+                    }
+                }
+            });
+        })
+    };
+
+    sessions_popover.connect_show({
+        let refresh = Rc::clone(&refresh_sessions_picker);
+        move |_| refresh()
+    });
+    sessions_refresh_btn.connect_clicked({
+        let refresh = Rc::clone(&refresh_sessions_picker);
+        move |_| refresh()
+    });
+
     wallet_action_btn.connect_clicked({
         let state = Rc::clone(&state);
         let toasts = toasts.clone();
@@ -1966,6 +2154,7 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
         },
         widget_stop(term_btn.clone()),
         widget_stop(term_menu_btn.clone()),
+        widget_stop(sessions_btn.clone()),
         widget_stop(wallet_btn.clone()),
         widget_stop(settings_btn.clone()),
         widget_stop(status_bar_btn.clone()),
@@ -1977,6 +2166,7 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
         let window_ref = window.clone();
         let focus_ring = Rc::clone(&focus_ring);
         let term_popover = term_popover.clone();
+        let sessions_popover = sessions_popover.clone();
         let wallet_popover = wallet_popover.clone();
         let programs_popover = programs_popover.clone();
         move |_, key, _, mods| {
@@ -1986,6 +2176,7 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
             if (!forward && !backward)
                 || window_ref.visible_dialog().is_some()
                 || term_popover.is_visible()
+                || sessions_popover.is_visible()
                 || wallet_popover.is_visible()
                 || programs_popover.is_visible()
             {
@@ -2287,6 +2478,14 @@ fn host_scale_row(selected: Option<RenderScaleCap>) -> adw::ComboRow {
         .build()
 }
 
+fn host_session_mode_row(selected: SessionMode) -> adw::ComboRow {
+    adw::ComboRow::builder()
+        .title("Session Mode")
+        .model(&gtk::StringList::new(&SESSION_MODE_LABELS))
+        .selected(selected.to_index() as u32)
+        .build()
+}
+
 fn optional_text(row: &adw::EntryRow) -> Option<String> {
     let text = row.text().trim().to_string();
     (!text.is_empty()).then_some(text)
@@ -2316,11 +2515,13 @@ fn open_manage_connections_dialog(ctx: ManageCtx) {
         .title("Server Binary (optional)")
         .build();
     let add_scale = host_scale_row(None);
+    let add_session = host_session_mode_row(SessionMode::Auto);
     add_group.add(&add_label);
     add_group.add(&add_target);
     add_group.add(&add_port);
     add_group.add(&add_bin);
     add_group.add(&add_scale);
+    add_group.add(&add_session);
 
     add_target.connect_changed({
         let add_btn = add_btn.clone();
@@ -2334,6 +2535,7 @@ fn open_manage_connections_dialog(ctx: ManageCtx) {
         let add_port = add_port.clone();
         let add_bin = add_bin.clone();
         let add_scale = add_scale.clone();
+        let add_session = add_session.clone();
         move || {
             let target = add_target.text().trim().to_string();
             if target.is_empty() {
@@ -2354,6 +2556,7 @@ fn open_manage_connections_dialog(ctx: ManageCtx) {
                 ports,
                 audio_enabled: true,
                 max_scale: RenderScaleCap::option_from_index(add_scale.selected() as usize),
+                session_mode: SessionMode::from_index(add_session.selected() as usize),
             };
             let added = ctx.state.borrow_mut().sessions.add_host(profile);
             let changes = match added {
@@ -2368,6 +2571,7 @@ fn open_manage_connections_dialog(ctx: ManageCtx) {
             add_bin.set_text("");
             add_port.set_text("");
             add_scale.set_selected(0);
+            add_session.set_selected(0);
             populate_saved_connections(&ctx);
             (ctx.apply_changes)(changes);
             ctx.dialog.add_toast(
@@ -2449,11 +2653,13 @@ fn saved_connection_row(ctx: &ManageCtx, profile: &HostProfile) -> adw::Expander
         .show_apply_button(true)
         .build();
     let scale_row = host_scale_row(profile.max_scale);
+    let session_row = host_session_mode_row(profile.session_mode);
     expander.add_row(&label_row);
     expander.add_row(&target_row);
     expander.add_row(&port);
     expander.add_row(&bin_row);
     expander.add_row(&scale_row);
+    expander.add_row(&session_row);
 
     // The host's key in the session manager; follows SSH target edits.
     let current_target = Rc::new(RefCell::new(profile.ssh_target.clone()));
@@ -2466,6 +2672,7 @@ fn saved_connection_row(ctx: &ManageCtx, profile: &HostProfile) -> adw::Expander
         let port = port.clone();
         let bin_row = bin_row.clone();
         let scale_row = scale_row.clone();
+        let session_row = session_row.clone();
         let current_target = Rc::clone(&current_target);
         move || {
             let orig_target = current_target.borrow().clone();
@@ -2483,6 +2690,7 @@ fn saved_connection_row(ctx: &ManageCtx, profile: &HostProfile) -> adw::Expander
             };
             profile.server_bin = optional_text(&bin_row);
             profile.max_scale = RenderScaleCap::option_from_index(scale_row.selected() as usize);
+            profile.session_mode = SessionMode::from_index(session_row.selected() as usize);
             let (new_label, new_target) = (profile.label.clone(), profile.ssh_target.clone());
 
             let updated = ctx
@@ -2512,6 +2720,10 @@ fn saved_connection_row(ctx: &ManageCtx, profile: &HostProfile) -> adw::Expander
         entry.connect_apply(move |_| save());
     }
     scale_row.connect_selected_notify({
+        let save = Rc::clone(&save);
+        move |_| save()
+    });
+    session_row.connect_selected_notify({
         let save = Rc::clone(&save);
         move |_| save()
     });

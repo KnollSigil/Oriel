@@ -70,6 +70,7 @@ mod cli_ui {
                     ports: None,
                     audio_enabled: true,
                     max_scale: None,
+                    session_mode: Default::default(),
                 };
                 hosts.push(profile.clone());
                 let _ = save_hosts(&hosts);

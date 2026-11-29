@@ -33,8 +33,8 @@ use oriel_proto::{
 use tokio::sync::mpsc;
 
 use crate::hosts::{
-    load_client_settings, load_hosts, parse_uri, save_client_settings, save_hosts, ssh_bootstrap,
-    ClientSettings, HostProfile, RenderScaleCap,
+    load_client_settings, load_hosts, parse_uri, save_client_settings, save_hosts,
+    ssh_bootstrap_with_session, ClientSettings, HostProfile, RenderScaleCap,
 };
 use crate::pty::{pty_tunnel_socket_path, spawn_local_terminal_pty_socket_with_terminal};
 use crate::quic::{self, LauncherNetEvent, SourceRate, TransferStatus};
@@ -464,7 +464,25 @@ impl SessionManager {
             return Changes::NONE;
         };
         self.active_target = Some(target.to_string());
-        let _ = self.start_connect(profile, false);
+        let _ = self.start_connect(profile, false, None, false);
+        Changes::ALL
+    }
+
+    /// Connect (or switch) `target` to a specific discovered `session_id` (e.g.
+    /// `"kwin:/run/user/1000/wayland-0"` or `"guest"`). When `replace` is true, any
+    /// existing local connection is torn down and `--replace` is passed to the remote
+    /// `oriel-server attach` so the daemon switches sessions cleanly.
+    pub fn connect_session(&mut self, target: &str, session_id: String, replace: bool) -> Changes {
+        let Some(profile) = self.host(target).cloned() else {
+            return Changes::NONE;
+        };
+        self.active_target = Some(target.to_string());
+        if replace {
+            if let Some(sess) = self.sessions.get_mut(target) {
+                sess.teardown();
+            }
+        }
+        let _ = self.start_connect(profile, false, Some(session_id), replace);
         Changes::ALL
     }
 
@@ -478,7 +496,13 @@ impl SessionManager {
     }
 
     /// Start an SSH bootstrap attempt for `profile` on a worker thread.
-    fn start_connect(&mut self, profile: HostProfile, is_auto_reconnect: bool) -> Changes {
+    fn start_connect(
+        &mut self,
+        profile: HostProfile,
+        is_auto_reconnect: bool,
+        session_override: Option<String>,
+        replace: bool,
+    ) -> Changes {
         let target = profile.ssh_target.clone();
         let Some(attempt_id) = self.begin_attempt(&target, is_auto_reconnect) else {
             return Changes::NONE;
@@ -487,7 +511,9 @@ impl SessionManager {
         let events_tx = self.events_tx.clone();
         let spawned = std::thread::Builder::new()
             .name("oriel-ssh".into())
-            .spawn(move || connect_worker(profile, attempt_id, events_tx));
+            .spawn(move || {
+                connect_worker(profile, session_override, replace, attempt_id, events_tx)
+            });
         match spawned {
             Ok(_) => changes,
             Err(err) => {
@@ -790,7 +816,7 @@ impl SessionManager {
         let Some(profile) = due.then(|| self.host(target).cloned()).flatten() else {
             return Changes::NONE;
         };
-        self.start_connect(profile, true)
+        self.start_connect(profile, true, None, false)
     }
 
     // --- Programs ----------------------------------------------------------------------
@@ -1046,10 +1072,12 @@ impl SessionManager {
 /// the session can't be left `Connecting` forever.
 fn connect_worker(
     profile: HostProfile,
+    session_override: Option<String>,
+    replace: bool,
     attempt_id: u64,
     events_tx: mpsc::UnboundedSender<SessionEvent>,
 ) {
-    let result = catch_panic(|| prepare_connection(&profile));
+    let result = catch_panic(|| prepare_connection(&profile, session_override.as_deref(), replace));
     let _ = events_tx.send(SessionEvent(EventKind::ConnectFinished {
         target: profile.ssh_target,
         attempt_id,
@@ -1057,11 +1085,18 @@ fn connect_worker(
     }));
 }
 
-fn prepare_connection(profile: &HostProfile) -> std::result::Result<Prepared, String> {
-    let uri = ssh_bootstrap(
+fn prepare_connection(
+    profile: &HostProfile,
+    session_override: Option<&str>,
+    replace: bool,
+) -> std::result::Result<Prepared, String> {
+    let selector = session_override.or_else(|| profile.session_mode.cli_selector());
+    let uri = ssh_bootstrap_with_session(
         &profile.ssh_target,
         profile.server_bin.as_deref(),
         profile.ports,
+        selector,
+        replace,
     )
     .map_err(|e| e.to_string())?;
     let (server, fingerprint, token) = parse_uri(&uri).map_err(|e| e.to_string())?;
@@ -1207,6 +1242,7 @@ mod tests {
             ports: None,
             audio_enabled: true,
             max_scale: None,
+            session_mode: Default::default(),
         }
     }
 

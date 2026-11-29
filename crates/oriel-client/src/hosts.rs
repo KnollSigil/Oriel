@@ -6,8 +6,49 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
-use oriel_proto::PortRange;
+use oriel_proto::{DiscoveredSession, PortRange};
 use serde::{Deserialize, Serialize};
+
+/// Which server session mode a host uses when connecting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionMode {
+    /// Attach to a running KDE Plasma (KWin) session if available, else start a guest session.
+    #[default]
+    Auto,
+    /// Always attach to an existing KDE Plasma (KWin) session.
+    Kwin,
+    /// Always start an isolated Oriel guest compositor session.
+    Guest,
+}
+
+impl SessionMode {
+    pub fn to_index(self) -> usize {
+        match self {
+            Self::Auto => 0,
+            Self::Kwin => 1,
+            Self::Guest => 2,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Kwin,
+            2 => Self::Guest,
+            _ => Self::Auto,
+        }
+    }
+
+    /// `--session` value to pass to `oriel-server attach`; `None` for `Auto` so older remote
+    /// servers without `--session` keep working seamlessly.
+    pub fn cli_selector(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Kwin => Some("kwin"),
+            Self::Guest => Some("guest"),
+        }
+    }
+}
 
 /// Maximum render scale cap for remote HiDPI windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -129,6 +170,8 @@ pub struct HostProfile {
     pub audio_enabled: bool,
     #[serde(default)]
     pub max_scale: Option<RenderScaleCap>,
+    #[serde(default)]
+    pub session_mode: SessionMode,
 }
 
 fn default_true() -> bool {
@@ -203,14 +246,24 @@ pub fn ssh_hostname(ssh_target: &str) -> &str {
     }
 }
 
-/// Run `ssh <ssh_target> <server_bin> attach` to start or attach to a persistent
-/// `oriel-server` session and return the `oriel://...` connect URI.
 /// Start (or attach to) the user's server on `ssh_target` and return its connect URI. With
 /// `ports`, the server must listen on one of them; otherwise it may use any free port.
 pub fn ssh_bootstrap(
     ssh_target: &str,
     server_bin: Option<&str>,
     ports: Option<PortRange>,
+) -> Result<String> {
+    ssh_bootstrap_with_session(ssh_target, server_bin, ports, None, false)
+}
+
+/// Like [`ssh_bootstrap`], optionally requesting a specific `--session` selector (`kwin`,
+/// `guest`, `kwin:<socket>`) and `--replace` to switch a running daemon's session.
+pub fn ssh_bootstrap_with_session(
+    ssh_target: &str,
+    server_bin: Option<&str>,
+    ports: Option<PortRange>,
+    session_selector: Option<&str>,
+    replace: bool,
 ) -> Result<String> {
     let host_part = ssh_hostname(ssh_target);
     let connect_host = if host_part == "localhost" || host_part == "127.0.0.1" {
@@ -230,11 +283,13 @@ pub fn ssh_bootstrap(
     };
     // Bind the token to this process's TLS certificate. The fingerprint is not secret.
     let client_fp = &crate::quic::client_identity()?.fingerprint;
-    let remote_cmd = format!(
-        "{} attach --listen {} --host {} --client-fp {client_fp}",
-        shell_escape(bin),
-        shell_escape(&listen),
-        shell_escape(connect_host),
+    let remote_cmd = build_attach_command(
+        bin,
+        &listen,
+        connect_host,
+        client_fp,
+        session_selector,
+        replace,
     );
 
     let output = Command::new("ssh")
@@ -261,6 +316,59 @@ pub fn ssh_bootstrap(
         .context("remote attach command did not output a oriel:// URI")?;
 
     Ok(uri)
+}
+
+fn build_attach_command(
+    bin: &str,
+    listen: &str,
+    connect_host: &str,
+    client_fp: &str,
+    session_selector: Option<&str>,
+    replace: bool,
+) -> String {
+    let mut cmd = format!(
+        "{} attach --listen {} --host {} --client-fp {client_fp}",
+        shell_escape(bin),
+        shell_escape(listen),
+        shell_escape(connect_host),
+    );
+    if let Some(sel) = session_selector.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.push_str(" --session ");
+        cmd.push_str(&shell_escape(sel));
+    }
+    if replace {
+        cmd.push_str(" --replace");
+    }
+    cmd
+}
+
+/// Query available sessions on `ssh_target` via `oriel-server sessions --json`.
+pub fn ssh_list_sessions(
+    ssh_target: &str,
+    server_bin: Option<&str>,
+) -> Result<Vec<DiscoveredSession>> {
+    let bin = server_bin
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("oriel-server");
+    let remote_cmd = format!("{} sessions --json", shell_escape(bin));
+    let output = Command::new("ssh")
+        .arg(ssh_target)
+        .arg(remote_cmd)
+        .output()
+        .with_context(|| format!("failed to invoke ssh to {ssh_target}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "session discovery on {ssh_target} failed ({}): {}",
+            output.status,
+            stderr.trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str(stdout.trim()).with_context(|| {
+        format!("invalid JSON from `oriel-server sessions --json` on {ssh_target}")
+    })
 }
 
 /// Environment variable a connect URI can be passed in instead of `--uri`.
@@ -447,5 +555,33 @@ mod tests {
         assert!(json.contains(r#""ports":"7443-7462""#), "{json}");
         let back: HostProfile = serde_json::from_str(&json).unwrap();
         assert_eq!(back.ports, ranged.ports);
+    }
+
+    #[test]
+    fn session_mode_defaults_to_auto_and_builds_attach_args() {
+        let profile: HostProfile =
+            serde_json::from_str(r#"{"label":"Box","ssh_target":"u@h"}"#).unwrap();
+        assert_eq!(profile.session_mode, SessionMode::Auto);
+        assert_eq!(SessionMode::Auto.cli_selector(), None);
+        assert_eq!(SessionMode::Kwin.cli_selector(), Some("kwin"));
+        assert_eq!(SessionMode::Guest.cli_selector(), Some("guest"));
+        for mode in [SessionMode::Auto, SessionMode::Kwin, SessionMode::Guest] {
+            assert_eq!(SessionMode::from_index(mode.to_index()), mode);
+        }
+
+        let cmd_auto = build_attach_command("oriel-server", "0.0.0.0", "h", "fp", None, false);
+        assert!(!cmd_auto.contains("--session"));
+        assert!(!cmd_auto.contains("--replace"));
+
+        let cmd_switch = build_attach_command(
+            "oriel-server",
+            "0.0.0.0",
+            "h",
+            "fp",
+            Some("kwin:/run/user/1000/wayland-0"),
+            true,
+        );
+        assert!(cmd_switch.contains("--session kwin:/run/user/1000/wayland-0"));
+        assert!(cmd_switch.contains("--replace"));
     }
 }

@@ -17,6 +17,7 @@
 //! and Oriel clients work unchanged.
 
 pub mod clipboard;
+pub mod discovery;
 pub mod eis;
 pub mod pipewire_capture;
 pub mod wayland;
@@ -51,7 +52,7 @@ use self::wayland::{
 };
 
 /// Connection target for attaching to an existing KWin Wayland session.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KwinAttachConfig {
     /// Absolute path to the KWin Wayland socket (e.g. `/run/user/1000/wayland-0`).
     pub wayland_socket: PathBuf,

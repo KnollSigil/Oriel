@@ -99,13 +99,25 @@ enum ServerSubcommand {
         client_fp: Option<String>,
 
         /// If the running server speaks a different protocol version than this binary (it
-        /// is from an older or newer install), stop it and start this version. Its apps
-        /// are closed.
+        /// is from an older or newer install), or serves a different `--session`, stop it
+        /// and start the requested one. Its apps are closed.
         #[arg(long)]
         replace: bool,
 
+        /// Which session to attach to or start: `auto` (attach to a running KWin session
+        /// if available, else start a guest session), `guest`, `kwin`, or
+        /// `kwin:<wayland-socket-path>`.
+        #[arg(long, default_value = "auto", value_name = "MODE")]
+        session: String,
+
         #[command(flatten)]
         gpu: GpuArgs,
+    },
+    /// List sessions available on this host (attachable KWin sessions plus guest mode).
+    Sessions {
+        /// Output machine-readable JSON (`Vec<DiscoveredSession>`).
+        #[arg(long)]
+        json: bool,
     },
     /// Stop this user's running server, closing its apps.
     Stop,
@@ -161,6 +173,9 @@ struct ControlSockInfo {
     /// The daemon's [`oriel_proto::PROTOCOL_VERSION`]; older daemons do not send it.
     #[serde(default)]
     protocol: Option<u32>,
+    /// Session id this daemon is serving (`"guest"` or `"kwin:<socket>"`).
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 /// How long `stop` waits for a stopped daemon to clean up its session and exit.
@@ -219,6 +234,7 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
         no_xwayland,
         client_fp,
         replace,
+        session,
         gpu,
     }) = cli.subcommand
     {
@@ -229,10 +245,14 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
             host,
             no_xwayland,
             replace,
+            &session,
             &gpu,
             &request,
         )
         .await;
+    }
+    if let Some(ServerSubcommand::Sessions { json }) = cli.subcommand {
+        return run_sessions(&host_runtime_dir, json).await;
     }
     if matches!(cli.subcommand, Some(ServerSubcommand::Stop)) {
         let sock_path = session::control_socket_path(&host_runtime_dir);
@@ -310,6 +330,7 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
         event_rx,
         comp_exited,
         wallet_mgr,
+        active_session_id,
     ) = if cli.attach_kwin {
         let kwin_cfg = attach_kwin::KwinAttachConfig::discover(
             &host_runtime_dir,
@@ -317,6 +338,7 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
             cli.kwin_dbus_address.as_deref(),
             cli.command,
         )?;
+        let active_session_id = attach_kwin::discovery::kwin_session_id(&kwin_cfg.wayland_socket);
         let xfer_dir = kwin_cfg
             .runtime_dir
             .join(format!("oriel-attach-xfer-{}", std::process::id()));
@@ -358,6 +380,7 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
             event_rx,
             comp_exited,
             wallet_mgr,
+            active_session_id,
         )
     } else {
         let mut session_guard = session::SessionGuard::init(&host_runtime_dir)?;
@@ -406,6 +429,7 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
             event_rx,
             comp_exited,
             wallet_mgr,
+            attach_kwin::discovery::GUEST_SESSION_ID.to_owned(),
         )
     };
     // Keep the compositor channel alive across `wallet_mgr.shutdown()` below so any hosted
@@ -422,7 +446,15 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
     let sock_path_task = control_sock.clone();
     let owns_flag = Arc::clone(&owns_control_sock);
     tokio::spawn(async move {
-        if let Err(err) = run_control_socket(&sock_path_task, port, sock_creds, owns_flag).await {
+        if let Err(err) = run_control_socket(
+            &sock_path_task,
+            port,
+            sock_creds,
+            active_session_id,
+            owns_flag,
+        )
+        .await
+        {
             warn!(error = %err, "control Unix socket failed");
         }
     });
@@ -486,6 +518,7 @@ async fn run_control_socket(
     sock_path: &Path,
     port: u16,
     creds: Arc<quic::EphemeralCredentials>,
+    session_id: String,
     owns_control_sock: Arc<AtomicBool>,
 ) -> Result<()> {
     if sock_path.exists() {
@@ -507,11 +540,13 @@ async fn run_control_socket(
     info!(path = %sock_path.display(), "control Unix socket listening (mode 0600)");
     info!("run `oriel-server attach --host <addr>` to print a connect URI");
 
+    let session_id = Arc::new(session_id);
     loop {
         let (stream, _) = listener.accept().await?;
         let creds = Arc::clone(&creds);
+        let session_id = Arc::clone(&session_id);
         tokio::spawn(async move {
-            if let Err(err) = answer_control_request(stream, port, &creds).await {
+            if let Err(err) = answer_control_request(stream, port, &creds, &session_id).await {
                 warn!(error = %err, "control socket request failed");
             }
         });
@@ -523,6 +558,7 @@ async fn answer_control_request(
     stream: UnixStream,
     port: u16,
     creds: &quic::EphemeralCredentials,
+    session_id: &str,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -547,10 +583,38 @@ async fn answer_control_request(
         fp: creds.cert_sha256_hex.clone(),
         token,
         protocol: Some(oriel_proto::PROTOCOL_VERSION),
+        session_id: Some(session_id.to_owned()),
     };
     let mut json = serde_json::to_string(&info)?;
     json.push('\n');
     reader.get_mut().write_all(json.as_bytes()).await?;
+    Ok(())
+}
+
+async fn run_sessions(host_runtime_dir: &Path, json: bool) -> Result<()> {
+    let sock_path = session::control_socket_path(host_runtime_dir);
+    let active_id = query_control_socket(&sock_path, &ControlSockRequest { client_fp: None })
+        .await
+        .ok()
+        .and_then(|info| info.session_id);
+    let host_dir = host_runtime_dir.to_path_buf();
+    let sessions = tokio::task::spawn_blocking(move || {
+        attach_kwin::discovery::discover_sessions(&host_dir, active_id.as_deref())
+    })
+    .await
+    .context("session discovery task panicked")?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&sessions)?);
+    } else {
+        for s in &sessions {
+            let mark = if s.active { "*" } else { " " };
+            let kind = match s.kind {
+                oriel_proto::SessionKind::Kwin => "kwin",
+                oriel_proto::SessionKind::Guest => "guest",
+            };
+            println!("{mark} {kind:<6} {:<44} {}", s.id, s.label);
+        }
+    }
     Ok(())
 }
 
@@ -560,9 +624,25 @@ async fn run_attach(
     host: Option<String>,
     no_xwayland: bool,
     replace: bool,
+    session_selector: &str,
     gpu: &GpuArgs,
     request: &ControlSockRequest,
 ) -> Result<()> {
+    let explicit_session = !session_selector.trim().eq_ignore_ascii_case("auto");
+    let resolved = if explicit_session {
+        let host_dir = host_runtime_dir.to_path_buf();
+        let sel = session_selector.to_owned();
+        Some(
+            tokio::task::spawn_blocking(move || {
+                attach_kwin::discovery::resolve_session_selector(&host_dir, &sel, Vec::new())
+            })
+            .await
+            .context("session resolution task panicked")??,
+        )
+    } else {
+        None
+    };
+
     let sock_path = session::control_socket_path(host_runtime_dir);
     let mut running = query_control_socket(&sock_path, request).await.ok();
     if let Some(mismatch) = running.as_ref().and_then(protocol_mismatch) {
@@ -586,11 +666,38 @@ async fn run_attach(
             running = None;
         }
     }
+    if let Some(ref info) = running {
+        if let Some(target) = resolved.as_ref() {
+            let target_id = match target {
+                attach_kwin::discovery::ResolvedSession::Guest => {
+                    attach_kwin::discovery::GUEST_SESSION_ID
+                }
+                attach_kwin::discovery::ResolvedSession::Kwin { id, .. } => id.as_str(),
+            };
+            let current_id = info.session_id.as_deref();
+            if current_id != Some(target_id) {
+                if replace {
+                    eprintln!(
+                        "switching Oriel server from {} to {target_id}",
+                        current_id.unwrap_or("unknown session")
+                    );
+                    stop_daemon(&sock_path).await?;
+                    running = None;
+                } else {
+                    eprintln!(
+                        "warning: an Oriel server is already running for {} (requested {target_id}); \
+                         pass --replace to switch sessions",
+                        current_id.unwrap_or("another session")
+                    );
+                }
+            }
+        }
+    }
     if let Some(info) = running {
         if let Some(range) = listen.ports.filter(|r| !r.contains(info.port)) {
             anyhow::bail!(
                 "a Oriel server is already running for this user on UDP port {}, \
-                 outside the requested ports {range}; stop that server or allow port {}",
+                     outside the requested ports {range}; stop that server or allow port {}",
                 info.port,
                 info.port
             );
@@ -598,12 +705,25 @@ async fn run_attach(
         if gpu.no_gpu || gpu.render_node.is_some() {
             eprintln!(
                 "warning: a Oriel server is already running for this user; \
-                 --no-gpu/--render-node only apply when attach starts a new server"
+                     --no-gpu/--render-node only apply when attach starts a new server"
             );
         }
         print_attach_uri(&host, listen, &info);
         return Ok(());
     }
+
+    let resolved = match resolved {
+        Some(r) => r,
+        None => {
+            let host_dir = host_runtime_dir.to_path_buf();
+            let sel = session_selector.to_owned();
+            tokio::task::spawn_blocking(move || {
+                attach_kwin::discovery::resolve_session_selector(&host_dir, &sel, Vec::new())
+            })
+            .await
+            .context("session resolution task panicked")??
+        }
+    };
 
     let _ = std::fs::remove_file(&sock_path);
     let exe = std::env::current_exe().context("failed to locate oriel-server binary")?;
@@ -659,8 +779,19 @@ async fn run_attach(
         .arg("--listen")
         .arg(listen.to_string())
         .stdin(Stdio::null());
-    if no_xwayland {
-        cmd.arg("--no-xwayland");
+    match &resolved {
+        attach_kwin::discovery::ResolvedSession::Guest => {
+            if no_xwayland {
+                cmd.arg("--no-xwayland");
+            }
+        }
+        attach_kwin::discovery::ResolvedSession::Kwin { config, .. } => {
+            cmd.arg("--attach-kwin")
+                .arg("--kwin-wayland-display")
+                .arg(&config.wayland_socket)
+                .arg("--kwin-dbus-address")
+                .arg(&config.dbus_address);
+        }
     }
     gpu.push_args(&mut cmd);
     if let Some(file) = log_file {
