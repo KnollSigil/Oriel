@@ -26,6 +26,7 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 wayland-client.workspace = true
+wayland-protocols.workspace = true
 wayland-protocols-plasma.workspace = true
 zbus.workspace = true
 # Same version smithay uses; see x11_selection.rs.

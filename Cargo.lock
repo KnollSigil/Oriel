@@ -2080,6 +2080,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wayland-client",
+ "wayland-protocols",
  "wayland-protocols-plasma",
  "x11rb 0.13.2",
  "zbus",

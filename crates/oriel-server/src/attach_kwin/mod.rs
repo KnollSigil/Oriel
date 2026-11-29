@@ -16,6 +16,7 @@
 //! interface as [`crate::compositor::start_compositor`], so QUIC streaming, video encoding,
 //! and Oriel clients work unchanged.
 
+pub mod clipboard;
 pub mod eis;
 pub mod pipewire_capture;
 pub mod wayland;
@@ -41,6 +42,7 @@ use crate::compositor::{CompositorCommand, CompositorEvent, CompositorHandle};
 use crate::damage::FrameDamage;
 use crate::gpu::{FramePixels, GpuMode};
 
+use self::clipboard::KwinClipboardBridge;
 use self::eis::KwinEisInput;
 use self::pipewire_capture::{CapturedFrame, PipewireCapture};
 use self::wayland::{
@@ -192,6 +194,7 @@ struct AttachState {
     config: KwinAttachConfig,
     wl: KwinWaylandClient,
     eis: KwinEisInput,
+    clipboard: Option<KwinClipboardBridge>,
     capture: PipewireCapture,
     event_tx: mpsc::UnboundedSender<CompositorEvent>,
     cmd_tx_internal: calloop::channel::Sender<CompositorCommand>,
@@ -283,6 +286,20 @@ fn run_attach_loop(
             return Ok(());
         }
     };
+    let clipboard = match KwinClipboardBridge::connect(
+        &config.wayland_socket,
+        config.dbus_address.clone(),
+        event_tx.clone(),
+    ) {
+        Ok(cb) => {
+            info!("KWin attach clipboard bridge ready (ext_data_control_v1)");
+            Some(cb)
+        }
+        Err(err) => {
+            warn!(error = %format!("{err:#}"), "KWin attach clipboard bridge unavailable; continuing without clipboard sync");
+            None
+        }
+    };
     let (frame_tx, frame_rx) = calloop::channel::channel::<CapturedFrame>();
     let capture = match PipewireCapture::start(config.pipewire_socket.clone(), gpu_mode, frame_tx) {
         Ok(c) => c,
@@ -339,6 +356,29 @@ fn run_attach_loop(
         })
         .map_err(|e| anyhow::anyhow!("insert EIS source failed: {e}"))?;
 
+    if let Some(cb) = clipboard.as_ref() {
+        let cb_fd = cb.as_raw_fd();
+        // SAFETY: `clipboard` lives inside `AttachState` for the lifetime of `event_loop`
+        // unless dropped cleanly after `PostAction::Remove`.
+        let cb_source = Generic::new(
+            unsafe { BorrowedFd::borrow_raw(cb_fd) },
+            Interest::READ,
+            Mode::Level,
+        );
+        handle
+            .insert_source(cb_source, |_, _, state| {
+                if let Some(cb) = state.clipboard.as_mut() {
+                    if let Err(err) = cb.dispatch_nonblocking() {
+                        warn!(error = %err, "KWin clipboard Wayland connection closed");
+                        state.clipboard = None;
+                        return Ok(PostAction::Remove);
+                    }
+                }
+                Ok(PostAction::Continue)
+            })
+            .map_err(|e| anyhow::anyhow!("insert clipboard source failed: {e}"))?;
+    }
+
     handle
         .insert_source(cmd_rx, |ev, _, state| match ev {
             calloop::channel::Event::Msg(cmd) => state.handle_command(cmd),
@@ -360,6 +400,7 @@ fn run_attach_loop(
         config,
         wl,
         eis,
+        clipboard,
         capture,
         event_tx,
         cmd_tx_internal,
@@ -387,6 +428,9 @@ fn run_attach_loop(
             .dispatch(Some(Duration::from_millis(250)), &mut state)
             .context("KWin attach event loop dispatch failed")?;
         state.wl.flush();
+        if let Some(cb) = state.clipboard.as_ref() {
+            cb.flush();
+        }
     }
 
     state.eis.release_all();
@@ -781,6 +825,28 @@ impl AttachState {
                     });
                 }
             }
+            CompositorCommand::SetClipboard { clip, fetch } => {
+                if let Some(cb) = self.clipboard.as_mut() {
+                    cb.set_clipboard(clip, fetch);
+                }
+            }
+            CompositorCommand::ReadSelection {
+                offer_id,
+                mime,
+                fd,
+                found,
+            } => {
+                let ok = self
+                    .clipboard
+                    .as_ref()
+                    .is_some_and(|cb| cb.read_selection(offer_id, mime, fd));
+                let _ = found.send(ok);
+            }
+            CompositorCommand::SetPrimarySelectionText { text } => {
+                if let Some(cb) = self.clipboard.as_mut() {
+                    cb.set_primary_selection(text);
+                }
+            }
             CompositorCommand::Snapshot { sync_id, reply } => {
                 let events = self.snapshot_events();
                 let _ = self
@@ -788,20 +854,17 @@ impl AttachState {
                     .send(CompositorEvent::SnapshotTaken { sync_id });
                 let _ = reply.send(events);
             }
-            // Phase 2 attach items (clipboard/DnD/scale/downscale/notifications): safely no-op.
+            // Remaining attach items (DnD/scale/downscale/notifications): safely no-op.
             CompositorCommand::SetDisplayScale { .. }
             | CompositorCommand::SetServerDownscale { .. }
             | CompositorCommand::PointerLeave { .. }
             | CompositorCommand::KeyboardLeave { .. }
-            | CompositorCommand::SetClipboard { .. }
-            | CompositorCommand::ReadSelection { .. }
             | CompositorCommand::DragStart { .. }
             | CompositorCommand::DragMotion { .. }
             | CompositorCommand::DragLeave
             | CompositorCommand::DragDrop
             | CompositorCommand::OutgoingDragLeave
             | CompositorCommand::OutgoingDragEnd
-            | CompositorCommand::SetPrimarySelectionText { .. }
             | CompositorCommand::NotificationClicked { .. }
             | CompositorCommand::NotificationActionDelivered { .. } => {}
         }
@@ -1060,8 +1123,8 @@ mod tests {
 
         let (handle, mut event_rx, _exited) = start_kwin_attach(
             KwinAttachConfig {
-                wayland_socket: sock,
-                dbus_address: dbus,
+                wayland_socket: sock.clone(),
+                dbus_address: dbus.clone(),
                 pipewire_socket: pw,
                 runtime_dir: rt,
                 initial_command: Vec::new(),
@@ -1072,6 +1135,7 @@ mod tests {
 
         // 1. Expect WindowCreated + initial FrameCommitted for KWrite.
         let mut target_wid: Option<WindowId> = None;
+        let mut init_size = (0u32, 0u32);
         let mut got_gpu_frame = false;
         let mut got_frame = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -1091,6 +1155,7 @@ mod tests {
                 } => {
                     eprintln!("WindowCreated id={window_id} app={app_id:?} title={title:?} {width}x{height}");
                     target_wid = Some(window_id);
+                    init_size = (width, height);
                 }
                 CompositorEvent::FrameCommitted {
                     window_id,
@@ -1103,6 +1168,7 @@ mod tests {
                     eprintln!("FrameCommitted id={window_id} {width}x{height} gpu={is_gpu}");
                     got_frame = true;
                     got_gpu_frame |= is_gpu;
+                    init_size = (width, height);
                 }
                 _ => {}
             }
@@ -1132,13 +1198,18 @@ mod tests {
         ));
         eprintln!("Snapshot OK ({} events)", snap.len());
 
-        // 3. Resize via ConfigureWindow and verify a resized frame arrives.
+        // 3. Resize via ConfigureWindow (always picking a different size than initial) and verify.
+        let (new_w, new_h) = if init_size == (740, 340) {
+            (700, 320)
+        } else {
+            (740, 340)
+        };
         handle
             .cmd_tx
             .send(CompositorCommand::ConfigureWindow {
                 window_id: wid,
-                width: 740,
-                height: 340,
+                width: new_w,
+                height: new_h,
                 scale_factor: 1.0,
                 maximized: false,
                 fullscreen: false,
@@ -1157,15 +1228,166 @@ mod tests {
                 ..
             })) = tokio::time::timeout(rem, event_rx.recv()).await
             {
-                if window_id == wid && width == 740 && height == 340 {
+                if window_id == wid && width == new_w && height == new_h {
                     eprintln!("Resized FrameCommitted {width}x{height} OK");
                     resized = true;
                 }
             }
         }
-        assert!(resized, "did not receive resized 740x340 frame");
+        assert!(resized, "did not receive resized {new_w}x{new_h} frame");
 
-        // 4. CloseWindow closes KWrite and emits WindowClosed.
+        // 4. Bidirectional clipboard + lazy MIME fetch + primary selection over ext_data_control_v1.
+        {
+            use crate::compositor::SelectionFetcher;
+            use oriel_proto::selection::ReceivedClipboard;
+            use std::io::{Read, Write};
+            use std::sync::Arc;
+
+            let (peer_tx, mut peer_rx) = mpsc::unbounded_channel();
+            let mut peer = KwinClipboardBridge::connect(&sock, dbus.clone(), peer_tx)
+                .expect("peer KwinClipboardBridge::connect failed");
+
+            // 4a. Oriel client -> KWin: inline text + lazy custom MIME.
+            let fetcher = SelectionFetcher(Arc::new(|_oid, mime, fd| {
+                std::thread::spawn(move || {
+                    let mut f = std::fs::File::from(fd);
+                    let _ = write!(f, "lazy:{mime}");
+                });
+            }));
+            handle
+                .cmd_tx
+                .send(CompositorCommand::SetClipboard {
+                    clip: ReceivedClipboard {
+                        offer_id: 777,
+                        mimes: vec!["application/x-oriel-test".into()],
+                        text: Some("hello from remote".into()),
+                        files: None,
+                    },
+                    fetch: fetcher,
+                })
+                .unwrap();
+
+            let mut peer_offer = None;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline && peer_offer.is_none() {
+                peer.dispatch_nonblocking().unwrap();
+                while let Ok(ev) = peer_rx.try_recv() {
+                    if let CompositorEvent::ClipboardOffer {
+                        offer_id,
+                        text,
+                        mimes,
+                        ..
+                    } = ev
+                    {
+                        if text.as_deref() == Some("hello from remote") {
+                            peer_offer = Some((offer_id, mimes));
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let (peer_offer_id, peer_mimes) =
+                peer_offer.expect("KWin peer did not receive SetClipboard");
+            assert!(peer_mimes.contains(&"application/x-oriel-test".to_string()));
+            let (mut r_pipe, w_pipe) = std::io::pipe().unwrap();
+            assert!(peer.read_selection(
+                peer_offer_id,
+                "application/x-oriel-test".into(),
+                w_pipe.into()
+            ));
+            let mut lazy_buf = String::new();
+            let read_handle = std::thread::spawn(move || {
+                let _ = r_pipe.read_to_string(&mut lazy_buf);
+                lazy_buf
+            });
+            // Pump peer Wayland briefly while the server answers `Send`.
+            for _ in 0..20 {
+                peer.dispatch_nonblocking().unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(read_handle.join().unwrap(), "lazy:application/x-oriel-test");
+            eprintln!("Clipboard client -> KWin (inline + lazy MIME) OK");
+
+            // 4b. KWin -> Oriel client: clipboard + primary selection.
+            let peer_fetcher = SelectionFetcher(Arc::new(|_oid, mime, fd| {
+                std::thread::spawn(move || {
+                    let mut f = std::fs::File::from(fd);
+                    let _ = write!(f, "host:{mime}");
+                });
+            }));
+            peer.set_clipboard(
+                ReceivedClipboard {
+                    offer_id: 888,
+                    mimes: vec!["image/png".into()],
+                    text: Some("hello from kwin".into()),
+                    files: None,
+                },
+                peer_fetcher,
+            );
+            peer.set_primary_selection("primary from kwin".into());
+
+            let mut got_kwin_clip = None;
+            let mut got_kwin_primary = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline
+                && !(got_kwin_clip.is_some() && got_kwin_primary)
+            {
+                peer.dispatch_nonblocking().unwrap();
+                while let Ok(ev) = event_rx.try_recv() {
+                    match ev {
+                        CompositorEvent::ClipboardOffer {
+                            offer_id,
+                            text,
+                            mimes,
+                            ..
+                        } if text.as_deref() == Some("hello from kwin") => {
+                            assert!(mimes.contains(&"image/png".to_string()));
+                            got_kwin_clip = Some(offer_id);
+                        }
+                        CompositorEvent::PrimarySelectionText { text }
+                            if text == "primary from kwin" =>
+                        {
+                            got_kwin_primary = true;
+                        }
+                        _ => {}
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let kwin_offer_id = got_kwin_clip.expect("attach backend missed KWin ClipboardOffer");
+            assert!(
+                got_kwin_primary,
+                "attach backend missed KWin PrimarySelectionText"
+            );
+
+            // Verify lazy ReadSelection back from KWin peer.
+            let (mut r_pipe, w_pipe) = std::io::pipe().unwrap();
+            let (found_tx, found_rx) = oneshot::channel();
+            handle
+                .cmd_tx
+                .send(CompositorCommand::ReadSelection {
+                    offer_id: kwin_offer_id,
+                    mime: "image/png".into(),
+                    fd: w_pipe.into(),
+                    found: found_tx,
+                })
+                .unwrap();
+            assert!(found_rx.await.unwrap());
+            let read_handle = std::thread::spawn(move || {
+                let mut s = String::new();
+                let _ = r_pipe.read_to_string(&mut s);
+                s
+            });
+            for _ in 0..20 {
+                peer.dispatch_nonblocking().unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(read_handle.join().unwrap(), "host:image/png");
+            eprintln!("Clipboard KWin -> client (inline + lazy MIME + primary) OK");
+        }
+
+        // 5. CloseWindow closes KWrite and emits WindowClosed.
         handle
             .cmd_tx
             .send(CompositorCommand::CloseWindow { window_id: wid })

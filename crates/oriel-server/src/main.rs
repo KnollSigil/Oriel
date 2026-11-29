@@ -178,6 +178,19 @@ fn parse_cert_fingerprint(s: &str) -> Result<String, String> {
     }
 }
 
+/// Unmounts and removes the attach-mode FUSE transfer directory on shutdown.
+struct AttachXferGuard {
+    mount: Arc<oriel_proto::xfer_fuse::XferMount>,
+    dir: PathBuf,
+}
+
+impl Drop for AttachXferGuard {
+    fn drop(&mut self) {
+        self.mount.unmount();
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
 fn main() -> Result<()> {
     // Flatpak runs this binary as its bwrap in our sessions (see `flatpak_bwrap`).
     flatpak_bwrap::run_if_wrapper();
@@ -289,15 +302,43 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
         .context("failed to read the bound QUIC address")?
         .port();
 
-    let (session_guard, xfer_mount, comp_handle, event_rx, comp_exited, wallet_mgr) = if cli
-        .attach_kwin
-    {
+    let (
+        session_guard,
+        _attach_xfer_guard,
+        xfer_mount,
+        comp_handle,
+        event_rx,
+        comp_exited,
+        wallet_mgr,
+    ) = if cli.attach_kwin {
         let kwin_cfg = attach_kwin::KwinAttachConfig::discover(
             &host_runtime_dir,
             cli.kwin_wayland_display.as_deref(),
             cli.kwin_dbus_address.as_deref(),
             cli.command,
         )?;
+        let xfer_dir = kwin_cfg
+            .runtime_dir
+            .join(format!("oriel-attach-xfer-{}", std::process::id()));
+        let (attach_xfer_guard, xfer_mount) = match oriel_proto::xfer_fuse::XferMount::mount(
+            &xfer_dir,
+            tokio::runtime::Handle::current(),
+        ) {
+            Ok(mount) => {
+                let mount = Arc::new(mount);
+                (
+                    Some(AttachXferGuard {
+                        mount: Arc::clone(&mount),
+                        dir: xfer_dir,
+                    }),
+                    Some(mount),
+                )
+            }
+            Err(err) => {
+                warn!(error = %format!("{err:#}"), "file transfer unavailable in attach mode: cannot mount FUSE");
+                (None, None)
+            }
+        };
         let wallet_mgr = wallet::WalletManager::start_manager(wallet::WalletConfig {
             user_bus_address: Some(kwin_cfg.dbus_address.clone()),
             host_runtime_dir: kwin_cfg.runtime_dir.clone(),
@@ -309,7 +350,15 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
         });
         let (comp_handle, event_rx, comp_exited) =
             attach_kwin::start_kwin_attach(kwin_cfg, cli.gpu.mode())?;
-        (None, None, comp_handle, event_rx, comp_exited, wallet_mgr)
+        (
+            None,
+            attach_xfer_guard,
+            xfer_mount,
+            comp_handle,
+            event_rx,
+            comp_exited,
+            wallet_mgr,
+        )
     } else {
         let mut session_guard = session::SessionGuard::init(&host_runtime_dir)?;
 
@@ -351,6 +400,7 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
         ));
         (
             Some(session_guard),
+            None,
             xfer_mount,
             comp_handle,
             event_rx,
