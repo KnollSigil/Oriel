@@ -310,6 +310,11 @@ pub enum LauncherNetEvent {
     Disconnected(Option<String>),
     /// The server closed the session because another display client took it over.
     TakenOver,
+    /// Host `org.freedesktop.secrets` service status update.
+    SecretsStatus {
+        state: oriel_proto::SecretsServiceState,
+        error: Option<String>,
+    },
 }
 
 /// Received traffic slower than this (bytes per second) is not listed per window: an idle
@@ -1088,6 +1093,11 @@ pub async fn run_client(
                     server_mic_wanted = active;
                     let cfg = mic_cfg_rx.borrow().clone();
                     sync_mic(server_mic_wanted, &cfg, &mut active_mic);
+                }
+                ControlMessage::SecretsStatus { state, error } => {
+                    if let Some(tx) = &launcher_tx {
+                        let _ = tx.send(LauncherNetEvent::SecretsStatus { state, error });
+                    }
                 }
                 ControlMessage::AppList { apps } => {
                     if let Some(tx) = &launcher_tx {

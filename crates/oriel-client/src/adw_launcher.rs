@@ -20,7 +20,7 @@ use gtk::gdk_pixbuf::PixbufLoader;
 use gtk::{gdk, gio, glib};
 use gtk4 as gtk;
 use oriel_proto::transfers::TransferDirection;
-use oriel_proto::{LaunchState, PortRange, RemoteAppEntry};
+use oriel_proto::{LaunchState, PortRange, RemoteAppEntry, SecretsServiceState};
 
 use crate::hosts::{HostProfile, RenderScaleCap};
 use crate::pty::{available_local_terminals, terminal_basename};
@@ -539,6 +539,50 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
         .build();
     let (term_btn, term_menu_btn) = split_button_parts(&term_split);
 
+    let wallet_popover = gtk::Popover::new();
+    let wallet_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    wallet_box.set_margin_top(10);
+    wallet_box.set_margin_bottom(10);
+    wallet_box.set_margin_start(12);
+    wallet_box.set_margin_end(12);
+    wallet_box.set_width_request(280);
+    let wallet_title_lbl = gtk::Label::builder()
+        .label("Secrets Service")
+        .halign(gtk::Align::Start)
+        .css_classes(["heading"])
+        .build();
+    let wallet_desc_lbl = gtk::Label::builder()
+        .label("Checking secrets service…")
+        .halign(gtk::Align::Start)
+        .wrap(true)
+        .xalign(0.0)
+        .css_classes(["dim-label"])
+        .build();
+    let wallet_err_lbl = gtk::Label::builder()
+        .halign(gtk::Align::Start)
+        .wrap(true)
+        .xalign(0.0)
+        .css_classes(["error"])
+        .visible(false)
+        .build();
+    let wallet_action_btn = gtk::Button::builder()
+        .label("Start Secrets Service")
+        .halign(gtk::Align::Start)
+        .visible(false)
+        .build();
+    wallet_box.append(&wallet_title_lbl);
+    wallet_box.append(&wallet_desc_lbl);
+    wallet_box.append(&wallet_err_lbl);
+    wallet_box.append(&wallet_action_btn);
+    wallet_popover.set_child(Some(&wallet_box));
+
+    let wallet_btn = gtk::MenuButton::builder()
+        .icon_name("dialog-password-symbolic")
+        .tooltip_text("Secrets Service")
+        .popover(&wallet_popover)
+        .sensitive(false)
+        .build();
+
     let settings_btn = gtk::Button::builder()
         .icon_name("emblem-system-symbolic")
         .tooltip_text("Preferences")
@@ -548,6 +592,7 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
     let content_header = adw::HeaderBar::new();
     content_header.set_title_widget(Some(&search_clamp));
     content_header.pack_end(&settings_btn);
+    content_header.pack_end(&wallet_btn);
     content_header.pack_end(&term_split);
 
     // --- Content: app grid, or a status page when there is nothing to show ---
@@ -942,6 +987,11 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
         let status_dot_lbl = status_dot_lbl.clone();
         let term_split = term_split.clone();
         let term_popover = term_popover.clone();
+        let wallet_btn = wallet_btn.clone();
+        let wallet_popover = wallet_popover.clone();
+        let wallet_desc_lbl = wallet_desc_lbl.clone();
+        let wallet_err_lbl = wallet_err_lbl.clone();
+        let wallet_action_btn = wallet_action_btn.clone();
         let refresh_content_view = Rc::clone(&refresh_content_view);
 
         Rc::new(move || {
@@ -994,8 +1044,26 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
                 status_net_lbl.set_tooltip_text(Some(&msg));
                 if !connected {
                     term_popover.popdown();
+                    wallet_popover.popdown();
                 }
                 term_split.set_sensitive(connected);
+                wallet_btn.set_sensitive(connected);
+                let (secrets_state, secrets_error) = st
+                    .sessions
+                    .active_target()
+                    .and_then(|t| st.sessions.session(t))
+                    .filter(|_| connected)
+                    .map(|s| (s.secrets_state.clone(), s.secrets_error.clone()))
+                    .unwrap_or((None, None));
+                update_wallet_controls(
+                    &wallet_btn,
+                    &wallet_desc_lbl,
+                    &wallet_err_lbl,
+                    &wallet_action_btn,
+                    connected,
+                    secrets_state.as_ref(),
+                    secrets_error.as_deref(),
+                );
             }
             refresh_content_view();
         })
@@ -1775,6 +1843,29 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
         }
     });
 
+    wallet_action_btn.connect_clicked({
+        let state = Rc::clone(&state);
+        let toasts = toasts.clone();
+        move |_| {
+            let res = {
+                let st = state.borrow();
+                let hosted = st
+                    .sessions
+                    .active_session()
+                    .and_then(|s| s.secrets_state.as_ref())
+                    == Some(&SecretsServiceState::RunningHosted);
+                if hosted {
+                    st.sessions.stop_secrets_service()
+                } else {
+                    st.sessions.start_secrets_service()
+                }
+            };
+            if let Err(err) = res {
+                toasts.add_toast(adw::Toast::new(&format!("Secrets service: {err}")));
+            }
+        }
+    });
+
     term_split.connect_clicked({
         let launch_terminal_with = Rc::clone(&launch_terminal_with);
         move |_| launch_terminal_with(None)
@@ -1875,6 +1966,7 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
         },
         widget_stop(term_btn.clone()),
         widget_stop(term_menu_btn.clone()),
+        widget_stop(wallet_btn.clone()),
         widget_stop(settings_btn.clone()),
         widget_stop(status_bar_btn.clone()),
     ]);
@@ -1885,6 +1977,7 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
         let window_ref = window.clone();
         let focus_ring = Rc::clone(&focus_ring);
         let term_popover = term_popover.clone();
+        let wallet_popover = wallet_popover.clone();
         let programs_popover = programs_popover.clone();
         move |_, key, _, mods| {
             let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
@@ -1893,6 +1986,7 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
             if (!forward && !backward)
                 || window_ref.visible_dialog().is_some()
                 || term_popover.is_visible()
+                || wallet_popover.is_visible()
                 || programs_popover.is_visible()
             {
                 return glib::Propagation::Proceed;
@@ -2498,4 +2592,80 @@ fn load_pixbuf(data: &[u8]) -> Option<gtk::gdk_pixbuf::Pixbuf> {
     loader.write(data).ok()?;
     loader.close().ok()?;
     loader.pixbuf()
+}
+
+fn update_wallet_controls(
+    btn: &gtk::MenuButton,
+    desc: &gtk::Label,
+    err_lbl: &gtk::Label,
+    action: &gtk::Button,
+    connected: bool,
+    state: Option<&SecretsServiceState>,
+    error: Option<&str>,
+) {
+    btn.remove_css_class("success");
+    action.remove_css_class("suggested-action");
+
+    if !connected {
+        btn.set_tooltip_text(Some("Secrets Service"));
+        desc.set_text("Connect to a server to manage its secrets service.");
+        err_lbl.set_visible(false);
+        action.set_visible(false);
+        return;
+    }
+
+    match state {
+        None => {
+            btn.set_tooltip_text(Some("Secrets Service"));
+            desc.set_text("Checking secrets service…");
+            action.set_visible(false);
+        }
+        Some(SecretsServiceState::Unavailable { reason }) => {
+            btn.set_tooltip_text(Some("Secrets Service: Unavailable"));
+            desc.set_text(&format!("Unavailable on this host ({reason})."));
+            action.set_visible(false);
+        }
+        Some(SecretsServiceState::Stopped) => {
+            btn.set_tooltip_text(Some("Secrets Service: Stopped"));
+            desc.set_text(
+                "No wallet is running on the host. Start one hosted by Oriel so remote apps can store passwords (unlock prompts appear in this session).",
+            );
+            action.set_label("Start Secrets Service");
+            action.add_css_class("suggested-action");
+            action.set_sensitive(true);
+            action.set_visible(true);
+        }
+        Some(SecretsServiceState::Starting) => {
+            btn.set_tooltip_text(Some("Secrets Service: Starting…"));
+            desc.set_text("Starting the Oriel-hosted secrets service…");
+            action.set_label("Starting…");
+            action.set_sensitive(false);
+            action.set_visible(true);
+        }
+        Some(SecretsServiceState::RunningHosted) => {
+            btn.add_css_class("success");
+            btn.set_tooltip_text(Some("Secrets Service: Running (hosted by Oriel)"));
+            desc.set_text(
+                "Running on the host user bus (hosted by Oriel). Unlock prompts appear in this session. Stopping locks all wallets first to save pending writes.",
+            );
+            action.set_label("Stop Secrets Service");
+            action.set_sensitive(true);
+            action.set_visible(true);
+        }
+        Some(SecretsServiceState::RunningExternal) => {
+            btn.add_css_class("success");
+            btn.set_tooltip_text(Some("Secrets Service: Running (host desktop)"));
+            desc.set_text(
+                "Using the wallet already running on the host desktop. Managed by that session.",
+            );
+            action.set_visible(false);
+        }
+    }
+
+    if let Some(err) = error {
+        err_lbl.set_text(err);
+        err_lbl.set_visible(true);
+    } else {
+        err_lbl.set_visible(false);
+    }
 }

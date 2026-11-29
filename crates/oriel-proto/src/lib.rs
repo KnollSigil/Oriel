@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Current protocol version, sent in the control-stream preamble.
-pub const PROTOCOL_VERSION: u32 = 25;
+pub const PROTOCOL_VERSION: u32 = 26;
 
 /// Whether `layout` is a plausible GNOME `button-layout` (e.g. `appmenu:minimize,maximize,close`,
 /// or `close,minimize` with no `:` for left-side buttons only) for
@@ -674,6 +674,40 @@ pub enum ControlMessage {
         window_id: WindowId,
         activation_token: String,
     },
+    /// Server -> Client: current state of the host's `org.freedesktop.secrets` service,
+    /// pushed after authentication and whenever it changes. `error` carries the reason if
+    /// the last [`ControlMessage::StartSecretsService`] or
+    /// [`ControlMessage::StopSecretsService`] failed.
+    SecretsStatus {
+        state: SecretsServiceState,
+        error: Option<String>,
+    },
+    /// Client -> Server: start a hosted secrets service on the host user bus with prompts
+    /// shown inside this Oriel session, when none is already running.
+    StartSecretsService,
+    /// Client -> Server: lock all collections and stop the secrets service hosted by Oriel.
+    /// Does nothing when the running service belongs to an external session.
+    StopSecretsService,
+}
+
+/// Availability and running state of the host's `org.freedesktop.secrets` service,
+/// reported in [`ControlMessage::SecretsStatus`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SecretsServiceState {
+    /// Oriel cannot host a secrets service (no host user bus, or no supported secrets
+    /// daemon such as `ksecretd` / `kwalletd6` is installed).
+    Unavailable { reason: String },
+    /// No secrets service is running on the host user bus, and the user may start one
+    /// hosted by Oriel (with unlock prompts shown inside this session).
+    Stopped,
+    /// Oriel is starting its hosted secrets service.
+    Starting,
+    /// Another session (such as a local desktop login) owns `org.freedesktop.secrets` on
+    /// the user bus; remote apps forward to it.
+    RunningExternal,
+    /// Oriel is hosting the secrets service on the user bus; prompts appear inside this
+    /// session and the user may stop it on demand.
+    RunningHosted,
 }
 
 /// Plain text of a notification body in the spec's markup subset (tags dropped, entities
@@ -1390,5 +1424,47 @@ mod tests {
         write_control_message(&mut tx, &msg).await.unwrap();
         drop(tx);
         assert_eq!(read_control_message(&mut rx).await.unwrap().unwrap(), msg);
+    }
+
+    #[tokio::test]
+    async fn secrets_service_messages_roundtrip() {
+        let (mut tx, mut rx) = tokio::io::duplex(4096);
+        let msgs = [
+            ControlMessage::SecretsStatus {
+                state: SecretsServiceState::Unavailable {
+                    reason: "no host user bus".into(),
+                },
+                error: None,
+            },
+            ControlMessage::SecretsStatus {
+                state: SecretsServiceState::Stopped,
+                error: Some("ksecretd exited".into()),
+            },
+            ControlMessage::SecretsStatus {
+                state: SecretsServiceState::Starting,
+                error: None,
+            },
+            ControlMessage::SecretsStatus {
+                state: SecretsServiceState::RunningExternal,
+                error: None,
+            },
+            ControlMessage::SecretsStatus {
+                state: SecretsServiceState::RunningHosted,
+                error: None,
+            },
+            ControlMessage::StartSecretsService,
+            ControlMessage::StopSecretsService,
+        ];
+        for msg in &msgs {
+            write_control_message(&mut tx, msg).await.unwrap();
+        }
+        drop(tx);
+        for expected in msgs {
+            assert_eq!(
+                read_control_message(&mut rx).await.unwrap().unwrap(),
+                expected
+            );
+        }
+        assert!(read_control_message(&mut rx).await.unwrap().is_none());
     }
 }

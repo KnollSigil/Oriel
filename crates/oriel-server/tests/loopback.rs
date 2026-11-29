@@ -136,7 +136,13 @@ async fn start_server(limits: AuthLimits) -> TestServer {
         cmd_tx,
     };
     tokio::spawn(run_server_with_limits(
-        endpoint, creds, handle, event_rx, None, limits,
+        endpoint,
+        creds,
+        handle,
+        event_rx,
+        None,
+        oriel_server::wallet::WalletManager::disabled("test server"),
+        limits,
     ));
     server
 }

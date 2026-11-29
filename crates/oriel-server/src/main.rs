@@ -4,7 +4,7 @@
 //! PipeWire/WirePlumber audio bridge inside a private session `XDG_RUNTIME_DIR`
 //! and streams rootless windows, audio, and remote PTYs over QUIC.
 
-use oriel_server::{audio, compositor, flatpak_bwrap, gpu, quic, session, shell_env};
+use oriel_server::{audio, compositor, flatpak_bwrap, gpu, quic, session, shell_env, wallet};
 
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
@@ -307,6 +307,15 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
         "headless Wayland compositor ready"
     );
     session_guard.set_wayland_socket_and_start_portal(&comp_handle.socket_name);
+    let wayland_socket =
+        wallet::wayland_socket_path(session_guard.runtime_dir(), &comp_handle.socket_name);
+    let wallet_mgr = wallet::WalletManager::start_manager(wallet::WalletConfig::detect(
+        &host_runtime_dir,
+        wayland_socket,
+    ));
+    // Keep the compositor channel alive across `wallet_mgr.shutdown()` below so any hosted
+    // secrets daemon can lock and flush its collections before the Wayland display closes.
+    let keep_compositor_alive = comp_handle.cmd_tx.clone();
     // The initial command waits for this, so it reads settings from the session's portals
     // instead of D-Bus-activating a portal without the session's configuration.
     let _ = comp_handle
@@ -336,7 +345,14 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
     let mut sighup = signal(SignalKind::hangup())?;
 
     let server_res = tokio::select! {
-        res = quic::run_server(endpoint, server_creds, comp_handle, event_rx, xfer_mount.clone()) => res,
+        res = quic::run_server(
+            endpoint,
+            server_creds,
+            comp_handle,
+            event_rx,
+            xfer_mount.clone(),
+            Arc::clone(&wallet_mgr),
+        ) => res,
         _ = sigterm.recv() => {
             info!("received SIGTERM; shutting down isolated session");
             Ok(())
@@ -356,6 +372,11 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
             Err(anyhow::anyhow!("headless compositor stopped"))
         }
     };
+
+    // Safe shutdown order: lock all collections -> stop hosted secrets daemon -> stop
+    // compositor -> tear down session runtime directory.
+    wallet_mgr.shutdown().await;
+    drop(keep_compositor_alive);
 
     if owns_control_sock.load(Ordering::SeqCst) {
         let _ = std::fs::remove_file(&control_sock);

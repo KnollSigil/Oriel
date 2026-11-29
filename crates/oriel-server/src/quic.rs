@@ -487,6 +487,8 @@ struct Shared {
     xfer_mount: Option<Arc<XferMount>>,
     /// The session's latest clipboard offer, for display clients that connect later.
     clipboard_offer: Arc<std::sync::Mutex<Option<ControlMessage>>>,
+    /// Optional Oriel-hosted secrets daemon on the host user bus.
+    wallet: Arc<crate::wallet::WalletManager>,
 }
 
 /// Handle incoming authenticated client sessions on an endpoint from [`bind_endpoint`].
@@ -496,6 +498,7 @@ pub async fn run_server(
     comp_handle: CompositorHandle,
     event_rx: mpsc::UnboundedReceiver<CompositorEvent>,
     xfer_mount: Option<Arc<XferMount>>,
+    wallet: Arc<crate::wallet::WalletManager>,
 ) -> Result<()> {
     run_server_with_limits(
         endpoint,
@@ -503,6 +506,7 @@ pub async fn run_server(
         comp_handle,
         event_rx,
         xfer_mount,
+        wallet,
         AuthLimits::default(),
     )
     .await
@@ -515,6 +519,7 @@ pub async fn run_server_with_limits(
     comp_handle: CompositorHandle,
     mut event_rx: mpsc::UnboundedReceiver<CompositorEvent>,
     xfer_mount: Option<Arc<XferMount>>,
+    wallet: Arc<crate::wallet::WalletManager>,
     auth_limits: AuthLimits,
 ) -> Result<()> {
     let actual_addr = endpoint
@@ -544,6 +549,7 @@ pub async fn run_server_with_limits(
         xfer_owner: Arc::new(XferOwner::new()),
         clipboard_offer: Arc::default(),
         xfer_mount,
+        wallet,
     });
     while let Some(incoming) = endpoint.accept().await {
         let pending = match PendingAuth::admit(&shared.pending_auth, &shared.auth_limits, &incoming)
@@ -1221,6 +1227,27 @@ async fn run_display_session(
     let notifications = crate::notifications::ClientLink::attach(out_tx.clone());
     let (notification_tx, notification_task) =
         spawn_notification_reporter(notifications.handle(), cmd_tx.clone());
+    let wallet_status_task = {
+        let mut wallet_rx = shared.wallet.subscribe();
+        let out_tx = out_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                let snap = wallet_rx.borrow_and_update().clone();
+                if out_tx
+                    .send(ControlMessage::SecretsStatus {
+                        state: snap.state,
+                        error: snap.error,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                if wallet_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+    };
     let mut fwd = EventForwarder::new(
         conn.clone(),
         selected_codec,
@@ -1449,6 +1476,18 @@ async fn run_display_session(
                     Some(ControlMessage::FrameAck { window_id, pts_ns }) => {
                         fwd.ack_frame(window_id, pts_ns);
                     }
+                    Some(ControlMessage::StartSecretsService) => {
+                        let wallet = Arc::clone(&shared.wallet);
+                        tokio::spawn(async move {
+                            wallet.start().await;
+                        });
+                    }
+                    Some(ControlMessage::StopSecretsService) => {
+                        let wallet = Arc::clone(&shared.wallet);
+                        tokio::spawn(async move {
+                            wallet.stop().await;
+                        });
+                    }
                     Some(other) => {
                         info!(?other, "received control message");
                     }
@@ -1462,6 +1501,7 @@ async fn run_display_session(
     .await;
 
     // Stop sending notifications here first: ones posted from now on wait for the next client.
+    wallet_status_task.abort();
     drop(notification_tx);
     notification_task.abort();
     drop(notifications);

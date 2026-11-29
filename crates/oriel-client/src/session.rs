@@ -27,7 +27,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
-use oriel_proto::{ControlMessage, LaunchState, RemoteAppEntry, WindowId, PTY_LAUNCH_ID_BASE};
+use oriel_proto::{
+    ControlMessage, LaunchState, RemoteAppEntry, SecretsServiceState, WindowId, PTY_LAUNCH_ID_BASE,
+};
 use tokio::sync::mpsc;
 
 use crate::hosts::{
@@ -111,6 +113,10 @@ pub struct HostSession {
     pub transfers: Vec<TransferStatus>,
     /// Windows and app audio streams using the connection, busiest first.
     pub sources: Vec<SourceRate>,
+    /// Current state of the host's `org.freedesktop.secrets` service, once reported.
+    pub secrets_state: Option<SecretsServiceState>,
+    /// Last error returned when starting/stopping the host's hosted secrets service.
+    pub secrets_error: Option<String>,
     /// Reconnect automatically after an unexpected disconnect. Armed once a QUIC session
     /// is established; cleared by an explicit disconnect.
     pub auto_reconnect: bool,
@@ -166,6 +172,8 @@ impl HostSession {
         self.rates = None;
         self.transfers.clear();
         self.sources.clear();
+        self.secrets_state = None;
+        self.secrets_error = None;
     }
 
     /// Stop everything belonging to the current attempt and invalidate it, so late
@@ -514,6 +522,8 @@ impl SessionManager {
                 rates: None,
                 transfers: Vec::new(),
                 sources: Vec::new(),
+                secrets_state: None,
+                secrets_error: None,
                 auto_reconnect: is_auto_reconnect && prev_auto,
                 attempt_id,
                 reconnect_backoff_secs: if is_auto_reconnect {
@@ -744,6 +754,13 @@ impl SessionManager {
                 let transfers = Changes::TRANSFERS.if_active(is_active && transfers_changed);
                 status | transfers
             }
+            LauncherNetEvent::SecretsStatus { state, error } => {
+                let changed =
+                    sess.secrets_state.as_ref() != Some(&state) || sess.secrets_error != error;
+                sess.secrets_state = Some(state);
+                sess.secrets_error = error;
+                Changes::STATUS.if_active(is_active && changed)
+            }
             LauncherNetEvent::Connected
             | LauncherNetEvent::Disconnected(_)
             | LauncherNetEvent::TakenOver => Changes::NONE,
@@ -838,6 +855,38 @@ impl SessionManager {
         }
         prog.term_sent = true;
         true
+    }
+
+    /// Ask the active host to start its Oriel-hosted secrets service (`ksecretd` /
+    /// `kwalletd6`) on the host user bus.
+    pub fn start_secrets_service(&self) -> Result<()> {
+        let sess = self
+            .active_session()
+            .filter(|s| s.status == ConnStatus::Connected)
+            .ok_or_else(|| anyhow!("not connected"))?;
+        let ctrl_tx = sess
+            .ctrl_tx
+            .as_ref()
+            .ok_or_else(|| anyhow!("not connected"))?;
+        ctrl_tx
+            .send(ControlMessage::StartSecretsService)
+            .map_err(|_| anyhow!("connection closed"))
+    }
+
+    /// Ask the active host to lock all collections and stop its Oriel-hosted secrets
+    /// service.
+    pub fn stop_secrets_service(&self) -> Result<()> {
+        let sess = self
+            .active_session()
+            .filter(|s| s.status == ConnStatus::Connected)
+            .ok_or_else(|| anyhow!("not connected"))?;
+        let ctrl_tx = sess
+            .ctrl_tx
+            .as_ref()
+            .ok_or_else(|| anyhow!("not connected"))?;
+        ctrl_tx
+            .send(ControlMessage::StopSecretsService)
+            .map_err(|_| anyhow!("connection closed"))
     }
 
     /// Open a new remote shell on the active host in a local terminal emulator (`None`
@@ -1612,5 +1661,41 @@ mod tests {
         assert_eq!(mgr.remove_host("c@h"), Changes::ALL);
         assert_eq!(mgr.active_target(), Some("b@h"));
         assert_eq!(mgr.remove_host("c@h"), Changes::NONE);
+    }
+
+    #[test]
+    fn secrets_service_status_and_commands_follow_connection() {
+        let (mut mgr, _events) = manager(&["a@h"]);
+        assert!(mgr.start_secrets_service().is_err());
+        assert!(mgr.stop_secrets_service().is_err());
+
+        let (attempt, mut ctrl_rx) = connected(&mut mgr, "a@h");
+        let changes = mgr.handle_event(net(
+            "a@h",
+            attempt,
+            LauncherNetEvent::SecretsStatus {
+                state: SecretsServiceState::Stopped,
+                error: None,
+            },
+        ));
+        assert_eq!(changes, Changes::STATUS);
+        assert_eq!(
+            mgr.session("a@h").unwrap().secrets_state,
+            Some(SecretsServiceState::Stopped)
+        );
+
+        mgr.start_secrets_service().unwrap();
+        assert_eq!(
+            ctrl_rx.try_recv().unwrap(),
+            ControlMessage::StartSecretsService
+        );
+        mgr.stop_secrets_service().unwrap();
+        assert_eq!(
+            ctrl_rx.try_recv().unwrap(),
+            ControlMessage::StopSecretsService
+        );
+
+        let _ = mgr.handle_event(net("a@h", attempt, LauncherNetEvent::Disconnected(None)));
+        assert_eq!(mgr.session("a@h").unwrap().secrets_state, None);
     }
 }
