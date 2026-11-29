@@ -1,0 +1,1188 @@
+//! KWin attach backend (Phase 1 MVP).
+//!
+//! Instead of running Oriel's own headless Wayland compositor and private D-Bus session,
+//! attaches directly to an existing KWin Wayland session:
+//! - Window listing, metadata, geometry, activation/raise, maximize/fullscreen and close run
+//!   over `org_kde_plasma_window_management` ([`wayland`]).
+//! - Per-window video streams run over `zkde_screencast_unstable_v1` + PipeWire DMA-BUF ->
+//!   [`crate::gpu::GpuImporter`] zero-copy VRAM (with automatic MemFd fallback)
+//!   ([`pipewire_capture`]).
+//! - Pointer, scroll and keyboard input run over `org.kde.KWin.EIS.RemoteDesktop` + `reis`
+//!   ([`eis`]), translating window-local coordinates using `frameGeometry` and activating the
+//!   target window before clicking or typing.
+//! - Programmatic window resizing uses a one-shot KWin script on `org.kde.KWin /Scripting`.
+//!
+//! Exposes the same `(CompositorHandle, UnboundedReceiver<CompositorEvent>, oneshot::Receiver<()>)`
+//! interface as [`crate::compositor::start_compositor`], so QUIC streaming, video encoding,
+//! and Oriel clients work unchanged.
+
+pub mod eis;
+pub mod pipewire_capture;
+pub mod wayland;
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::os::fd::BorrowedFd;
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc as std_mpsc;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use calloop::generic::Generic;
+use calloop::{EventLoop, Interest, Mode, PostAction};
+use oriel_proto::{FrameRect, LaunchState, WindowId, WINDOW_LAUNCH_ID_BASE};
+use tokio::sync::{mpsc, oneshot};
+use tracing::{debug, info, warn};
+
+use crate::compositor::{CompositorCommand, CompositorEvent, CompositorHandle};
+use crate::damage::FrameDamage;
+use crate::gpu::{FramePixels, GpuMode};
+
+use self::eis::KwinEisInput;
+use self::pipewire_capture::{CapturedFrame, PipewireCapture};
+use self::wayland::{
+    resize_window_via_kwin_script, KwinWaylandClient, KwinWaylandEvent, KwinWindowInfo,
+    STATE_FULLSCREEN, STATE_MAXIMIZED,
+};
+
+/// Connection target for attaching to an existing KWin Wayland session.
+#[derive(Debug, Clone)]
+pub struct KwinAttachConfig {
+    /// Absolute path to the KWin Wayland socket (e.g. `/run/user/1000/wayland-0`).
+    pub wayland_socket: PathBuf,
+    /// D-Bus session address of the KWin session (e.g. `unix:path=/run/user/1000/bus`).
+    pub dbus_address: String,
+    /// Path to the PipeWire socket of the KWin session (e.g. `/run/user/1000/pipewire-0`).
+    pub pipewire_socket: PathBuf,
+    /// Runtime directory of the attached KWin session.
+    pub runtime_dir: PathBuf,
+    /// Optional initial command to launch inside the attached session.
+    pub initial_command: Vec<String>,
+}
+
+impl KwinAttachConfig {
+    /// Discover a KWin Wayland session in `host_runtime_dir` (or use explicit overrides).
+    pub fn discover(
+        host_runtime_dir: &Path,
+        wayland_display: Option<&str>,
+        dbus_address: Option<&str>,
+        initial_command: Vec<String>,
+    ) -> Result<Self> {
+        let (wayland_socket, runtime_dir) =
+            resolve_wayland_socket(host_runtime_dir, wayland_display)?;
+        let dbus_address = match dbus_address {
+            Some(addr) if !addr.trim().is_empty() => addr.to_owned(),
+            _ => crate::dbus_forward::user_bus_address(&runtime_dir)
+                .or_else(|| crate::dbus_forward::user_bus_address(host_runtime_dir))
+                .or_else(|| std::env::var("DBUS_SESSION_BUS_ADDRESS").ok())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "no D-Bus session bus found in {} (pass --kwin-dbus-address)",
+                        runtime_dir.display()
+                    )
+                })?,
+        };
+        let pipewire_socket = [
+            runtime_dir.join("pipewire-0"),
+            host_runtime_dir.join("pipewire-0"),
+        ]
+        .into_iter()
+        .find(|p| is_unix_socket(p))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no PipeWire socket (pipewire-0) found in {} or {}",
+                runtime_dir.display(),
+                host_runtime_dir.display()
+            )
+        })?;
+
+        Ok(Self {
+            wayland_socket,
+            dbus_address,
+            pipewire_socket,
+            runtime_dir,
+            initial_command,
+        })
+    }
+}
+
+fn resolve_wayland_socket(
+    host_runtime_dir: &Path,
+    explicit: Option<&str>,
+) -> Result<(PathBuf, PathBuf)> {
+    if let Some(spec) = explicit {
+        let p = PathBuf::from(spec);
+        let socket = if p.is_absolute() {
+            p
+        } else {
+            host_runtime_dir.join(p)
+        };
+        if !is_unix_socket(&socket) {
+            bail!("Wayland socket {} does not exist", socket.display());
+        }
+        let rt = socket
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| host_runtime_dir.to_path_buf());
+        return Ok((socket, rt));
+    }
+
+    if let Some(env_disp) = std::env::var_os("WAYLAND_DISPLAY") {
+        let p = PathBuf::from(env_disp);
+        let socket = if p.is_absolute() {
+            p
+        } else {
+            host_runtime_dir.join(p)
+        };
+        if is_unix_socket(&socket) {
+            let rt = socket
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| host_runtime_dir.to_path_buf());
+            return Ok((socket, rt));
+        }
+    }
+
+    for idx in 0..16 {
+        let candidate = host_runtime_dir.join(format!("wayland-{idx}"));
+        if is_unix_socket(&candidate) {
+            return Ok((candidate, host_runtime_dir.to_path_buf()));
+        }
+    }
+
+    bail!(
+        "no KWin Wayland socket found in {} (set WAYLAND_DISPLAY or pass --kwin-wayland-display)",
+        host_runtime_dir.display()
+    )
+}
+
+fn is_unix_socket(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.file_type().is_socket())
+        .unwrap_or(false)
+}
+
+struct CachedFrame {
+    width: u32,
+    height: u32,
+    pixels: FramePixels,
+}
+
+struct AttachedWindow {
+    window_id: WindowId,
+    info: KwinWindowInfo,
+    announced: bool,
+    stream_requested: bool,
+    streaming: bool,
+    last_frame: Option<CachedFrame>,
+}
+
+struct LaunchedApp {
+    name: String,
+    pid: u32,
+    pgid: i32,
+    state: LaunchState,
+    claimed_window: Option<WindowId>,
+}
+
+struct AttachState {
+    config: KwinAttachConfig,
+    wl: KwinWaylandClient,
+    eis: KwinEisInput,
+    capture: PipewireCapture,
+    event_tx: mpsc::UnboundedSender<CompositorEvent>,
+    cmd_tx_internal: calloop::channel::Sender<CompositorCommand>,
+    resize_tx: std_mpsc::Sender<(String, u32, u32)>,
+    next_window_id: WindowId,
+    windows_by_uuid: HashMap<String, AttachedWindow>,
+    uuid_by_id: HashMap<WindowId, String>,
+    last_pointer_local: HashMap<WindowId, (f64, f64)>,
+    launched_apps: HashMap<u64, LaunchedApp>,
+    initial_launched: bool,
+    should_quit: bool,
+}
+
+/// Start the KWin attach backend thread.
+///
+/// Returns the same `(CompositorHandle, event_rx, exited_rx)` tuple as
+/// [`crate::compositor::start_compositor`], so the QUIC server drives it identically.
+pub fn start_kwin_attach(
+    config: KwinAttachConfig,
+    gpu_mode: GpuMode,
+) -> Result<(
+    CompositorHandle,
+    mpsc::UnboundedReceiver<CompositorEvent>,
+    oneshot::Receiver<()>,
+)> {
+    let (cmd_tx, cmd_rx) = calloop::channel::channel::<CompositorCommand>();
+    let (event_tx, event_rx) = mpsc::unbounded_channel::<CompositorEvent>();
+    let (exited_tx, exited_rx) = oneshot::channel::<()>();
+    let (ready_tx, ready_rx) = std_mpsc::channel::<Result<()>>();
+
+    let socket_name: OsString = config
+        .wayland_socket
+        .file_name()
+        .map(OsString::from)
+        .unwrap_or_else(|| config.wayland_socket.as_os_str().to_os_string());
+    let cmd_tx_internal = cmd_tx.clone();
+
+    std::thread::Builder::new()
+        .name("oriel-kwin-attach".into())
+        .spawn(move || {
+            let res = run_attach_loop(
+                config,
+                gpu_mode,
+                cmd_rx,
+                cmd_tx_internal,
+                event_tx,
+                ready_tx,
+            );
+            if let Err(err) = res {
+                warn!(error = %format!("{err:#}"), "KWin attach backend exited with error");
+            }
+            let _ = exited_tx.send(());
+        })
+        .context("failed to spawn KWin attach backend thread")?;
+
+    ready_rx
+        .recv()
+        .context("KWin attach backend exited during initialization")??;
+
+    Ok((
+        CompositorHandle {
+            socket_name,
+            cmd_tx,
+        },
+        event_rx,
+        exited_rx,
+    ))
+}
+
+fn run_attach_loop(
+    config: KwinAttachConfig,
+    gpu_mode: GpuMode,
+    cmd_rx: calloop::channel::Channel<CompositorCommand>,
+    cmd_tx_internal: calloop::channel::Sender<CompositorCommand>,
+    event_tx: mpsc::UnboundedSender<CompositorEvent>,
+    ready_tx: std_mpsc::Sender<Result<()>>,
+) -> Result<()> {
+    let wl = match KwinWaylandClient::connect(&config.wayland_socket) {
+        Ok(w) => w,
+        Err(err) => {
+            let _ = ready_tx.send(Err(err));
+            return Ok(());
+        }
+    };
+    let eis = match KwinEisInput::connect(&config.dbus_address) {
+        Ok(e) => e,
+        Err(err) => {
+            let _ = ready_tx.send(Err(err));
+            return Ok(());
+        }
+    };
+    let (frame_tx, frame_rx) = calloop::channel::channel::<CapturedFrame>();
+    let capture = match PipewireCapture::start(config.pipewire_socket.clone(), gpu_mode, frame_tx) {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = ready_tx.send(Err(err));
+            return Ok(());
+        }
+    };
+
+    // Coalesced background worker for KWin script window resizes (latest-wins per UUID).
+    let (resize_tx, resize_rx) = std_mpsc::channel::<(String, u32, u32)>();
+    let resize_dbus = config.dbus_address.clone();
+    std::thread::Builder::new()
+        .name("oriel-kwin-resize".into())
+        .spawn(move || run_resize_worker(resize_dbus, resize_rx))
+        .context("failed to spawn KWin resize worker")?;
+
+    let mut event_loop: EventLoop<AttachState> =
+        EventLoop::try_new().context("failed to create calloop EventLoop for KWin attach")?;
+    let handle = event_loop.handle();
+
+    let wl_fd = wl.as_raw_fd();
+    let eis_fd = eis.as_raw_fd();
+
+    // SAFETY: `wl` lives inside `AttachState` for the entire lifetime of `event_loop`
+    // and is never closed before the loop terminates.
+    let wl_source = Generic::new(
+        unsafe { BorrowedFd::borrow_raw(wl_fd) },
+        Interest::READ,
+        Mode::Level,
+    );
+    handle
+        .insert_source(wl_source, |_, _, state| {
+            if let Err(err) = state.wl.dispatch_nonblocking() {
+                warn!(error = %err, "KWin Wayland connection closed");
+                state.should_quit = true;
+                return Ok(PostAction::Remove);
+            }
+            state.drain_wayland_events();
+            Ok(PostAction::Continue)
+        })
+        .map_err(|e| anyhow::anyhow!("insert Wayland source failed: {e}"))?;
+
+    // SAFETY: `eis` lives inside `AttachState` for the entire lifetime of `event_loop`.
+    let eis_source = Generic::new(
+        unsafe { BorrowedFd::borrow_raw(eis_fd) },
+        Interest::READ,
+        Mode::Level,
+    );
+    handle
+        .insert_source(eis_source, |_, _, state| {
+            state.eis.pump_events();
+            Ok(PostAction::Continue)
+        })
+        .map_err(|e| anyhow::anyhow!("insert EIS source failed: {e}"))?;
+
+    handle
+        .insert_source(cmd_rx, |ev, _, state| match ev {
+            calloop::channel::Event::Msg(cmd) => state.handle_command(cmd),
+            calloop::channel::Event::Closed => {
+                state.should_quit = true;
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("insert command channel failed: {e}"))?;
+
+    handle
+        .insert_source(frame_rx, |ev, _, state| {
+            if let calloop::channel::Event::Msg(frame) = ev {
+                state.handle_captured_frame(frame);
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("insert frame channel failed: {e}"))?;
+
+    let mut state = AttachState {
+        config,
+        wl,
+        eis,
+        capture,
+        event_tx,
+        cmd_tx_internal,
+        resize_tx,
+        next_window_id: 1,
+        windows_by_uuid: HashMap::new(),
+        uuid_by_id: HashMap::new(),
+        last_pointer_local: HashMap::new(),
+        launched_apps: HashMap::new(),
+        initial_launched: false,
+        should_quit: false,
+    };
+
+    // Process windows already enumerated during the startup roundtrips.
+    state.drain_wayland_events();
+    info!(
+        wayland = %state.config.wayland_socket.display(),
+        windows = state.windows_by_uuid.len(),
+        "KWin attach backend ready"
+    );
+    let _ = ready_tx.send(Ok(()));
+
+    while !state.should_quit {
+        event_loop
+            .dispatch(Some(Duration::from_millis(250)), &mut state)
+            .context("KWin attach event loop dispatch failed")?;
+        state.wl.flush();
+    }
+
+    state.eis.release_all();
+    Ok(())
+}
+
+fn run_resize_worker(dbus_address: String, rx: std_mpsc::Receiver<(String, u32, u32)>) {
+    while let Ok(first) = rx.recv() {
+        let mut latest: HashMap<String, (u32, u32)> = HashMap::new();
+        latest.insert(first.0, (first.1, first.2));
+        while let Ok((uuid, w, h)) = rx.try_recv() {
+            latest.insert(uuid, (w, h));
+        }
+        for (uuid, (w, h)) in latest {
+            if let Err(err) = resize_window_via_kwin_script(&dbus_address, &uuid, w, h) {
+                debug!(%uuid, w, h, error = %err, "KWin resize script failed");
+            }
+        }
+    }
+}
+
+impl AttachState {
+    fn drain_wayland_events(&mut self) {
+        while let Some(ev) = self.wl.pop_event() {
+            match ev {
+                KwinWaylandEvent::WindowReady(info) => self.on_window_ready(info),
+                KwinWaylandEvent::WindowUpdated(info) => self.on_window_updated(info),
+                KwinWaylandEvent::WindowClosed { uuid } => self.on_window_closed(&uuid),
+                KwinWaylandEvent::StreamCreated { uuid, node_id } => {
+                    self.on_stream_created(&uuid, node_id)
+                }
+                KwinWaylandEvent::StreamClosed { uuid, error } => {
+                    self.on_stream_closed(&uuid, error)
+                }
+            }
+        }
+    }
+
+    fn on_window_ready(&mut self, info: KwinWindowInfo) {
+        let uuid = info.uuid.clone();
+        let streamable = info.is_streamable();
+        if let Some(existing) = self.windows_by_uuid.get_mut(&uuid) {
+            existing.info = info;
+            if streamable && !existing.announced {
+                self.announce_window(&uuid);
+            }
+            return;
+        }
+        let window_id = self.next_window_id;
+        self.next_window_id += 1;
+        self.uuid_by_id.insert(window_id, uuid.clone());
+        self.windows_by_uuid.insert(
+            uuid.clone(),
+            AttachedWindow {
+                window_id,
+                info,
+                announced: false,
+                stream_requested: false,
+                streaming: false,
+                last_frame: None,
+            },
+        );
+        if streamable {
+            self.announce_window(&uuid);
+        }
+    }
+
+    fn announce_window(&mut self, uuid: &str) {
+        let Some(win) = self.windows_by_uuid.get_mut(uuid) else {
+            return;
+        };
+        if win.announced {
+            return;
+        }
+        win.announced = true;
+        let window_id = win.window_id;
+        let title = win.info.title.clone();
+        let app_id = win.info.app_id.clone();
+        let width = win.info.width.max(1);
+        let height = win.info.height.max(1);
+        let pid = win.info.pid;
+        let parent_uuid = win.info.parent_uuid.clone();
+        let need_stream = !win.stream_requested;
+        win.stream_requested = true;
+
+        let _ = self.event_tx.send(CompositorEvent::WindowCreated {
+            window_id,
+            title,
+            app_id,
+            width,
+            height,
+        });
+        // KWin's `stream_window` already renders KWin's server-side titlebar inside the
+        // video stream, so tell Oriel clients not to add a duplicate local titlebar.
+        let _ = self.event_tx.send(CompositorEvent::SetDecorationMode {
+            window_id,
+            server_side: false,
+        });
+        if let Some(p_uuid) = parent_uuid {
+            if let Some(parent) = self.windows_by_uuid.get(&p_uuid) {
+                if parent.announced {
+                    let _ = self.event_tx.send(CompositorEvent::WindowParent {
+                        window_id,
+                        parent_id: Some(parent.window_id),
+                        modal: false,
+                    });
+                }
+            }
+        }
+        let _ = self.event_tx.send(CompositorEvent::WindowConfigured {
+            window_id,
+            width,
+            height,
+            scale_factor: 1.0,
+        });
+
+        self.claim_launched_app_window(pid, window_id);
+
+        if need_stream {
+            self.wl.request_stream(uuid);
+        }
+    }
+
+    fn claim_launched_app_window(&mut self, pid: u32, window_id: WindowId) {
+        if pid == 0 {
+            return;
+        }
+        for (&launch_id, app) in &mut self.launched_apps {
+            if app.pid == pid && app.claimed_window.is_none() {
+                app.claimed_window = Some(window_id);
+                if matches!(app.state, LaunchState::Launching) {
+                    app.state = LaunchState::Running;
+                    let _ = self.event_tx.send(CompositorEvent::AppState {
+                        launch_id,
+                        name: app.name.clone(),
+                        state: LaunchState::Running,
+                    });
+                }
+                let _ = self.event_tx.send(CompositorEvent::AppWindow {
+                    launch_id,
+                    window_id,
+                });
+                break;
+            }
+        }
+    }
+
+    fn on_window_updated(&mut self, info: KwinWindowInfo) {
+        let uuid = info.uuid.clone();
+        let streamable = info.is_streamable();
+        let Some(win) = self.windows_by_uuid.get_mut(&uuid) else {
+            self.on_window_ready(info);
+            return;
+        };
+        let prev_w = win.info.width;
+        let prev_h = win.info.height;
+        let prev_max = (win.info.state & STATE_MAXIMIZED) != 0;
+        let prev_fs = (win.info.state & STATE_FULLSCREEN) != 0;
+        let prev_parent = win.info.parent_uuid.clone();
+        let was_announced = win.announced;
+        let window_id = win.window_id;
+        win.info = info;
+
+        if !was_announced {
+            if streamable {
+                self.announce_window(&uuid);
+            }
+            return;
+        }
+
+        let new_w = win.info.width;
+        let new_h = win.info.height;
+        let new_max = (win.info.state & STATE_MAXIMIZED) != 0;
+        let new_fs = (win.info.state & STATE_FULLSCREEN) != 0;
+        let new_parent = win.info.parent_uuid.clone();
+        let pid = win.info.pid;
+
+        if (new_w != prev_w || new_h != prev_h) && new_w > 0 && new_h > 0 {
+            let _ = self.event_tx.send(CompositorEvent::WindowConfigured {
+                window_id,
+                width: new_w,
+                height: new_h,
+                scale_factor: 1.0,
+            });
+        }
+        if new_max != prev_max {
+            let _ = self.event_tx.send(CompositorEvent::SetMaximized {
+                window_id,
+                maximized: new_max,
+            });
+        }
+        if new_fs != prev_fs {
+            let _ = self.event_tx.send(CompositorEvent::SetFullscreen {
+                window_id,
+                fullscreen: new_fs,
+            });
+        }
+        if new_parent != prev_parent {
+            let parent_id = new_parent
+                .as_deref()
+                .and_then(|u| self.windows_by_uuid.get(u))
+                .filter(|p| p.announced)
+                .map(|p| p.window_id);
+            let _ = self.event_tx.send(CompositorEvent::WindowParent {
+                window_id,
+                parent_id,
+                modal: false,
+            });
+        }
+        self.claim_launched_app_window(pid, window_id);
+    }
+
+    fn on_window_closed(&mut self, uuid: &str) {
+        let Some(win) = self.windows_by_uuid.remove(uuid) else {
+            return;
+        };
+        self.uuid_by_id.remove(&win.window_id);
+        self.last_pointer_local.remove(&win.window_id);
+        if win.streaming {
+            self.capture.remove_stream(win.window_id);
+        }
+        if win.announced {
+            let _ = self.event_tx.send(CompositorEvent::WindowClosed {
+                window_id: win.window_id,
+            });
+        }
+    }
+
+    fn on_stream_created(&mut self, uuid: &str, node_id: u32) {
+        let Some(win) = self.windows_by_uuid.get_mut(uuid) else {
+            self.wl.destroy_stream(uuid);
+            return;
+        };
+        win.streaming = true;
+        self.capture.add_stream(win.window_id, node_id);
+    }
+
+    fn on_stream_closed(&mut self, uuid: &str, error: Option<String>) {
+        if let Some(win) = self.windows_by_uuid.get_mut(uuid) {
+            if let Some(err) = error {
+                warn!(window_id = win.window_id, %uuid, error = %err, "KWin stream failed");
+            }
+            if win.streaming {
+                self.capture.remove_stream(win.window_id);
+                win.streaming = false;
+            }
+            win.stream_requested = false;
+        }
+    }
+
+    fn handle_captured_frame(&mut self, frame: CapturedFrame) {
+        let Some(uuid) = self.uuid_by_id.get(&frame.window_id).cloned() else {
+            return;
+        };
+        let Some(win) = self.windows_by_uuid.get_mut(&uuid) else {
+            return;
+        };
+        if !win.announced {
+            return;
+        }
+        let rect = FrameRect {
+            x: 0,
+            y: 0,
+            width: frame.width,
+            height: frame.height,
+        };
+        win.last_frame = Some(CachedFrame {
+            width: frame.width,
+            height: frame.height,
+            pixels: frame.pixels.clone(),
+        });
+        let _ = self.event_tx.send(CompositorEvent::FrameCommitted {
+            window_id: frame.window_id,
+            width: frame.width,
+            height: frame.height,
+            logical_width: frame.width,
+            logical_height: frame.height,
+            geometry: rect,
+            input_bounds: rect,
+            pixels: frame.pixels,
+            damage: FrameDamage::Full,
+        });
+    }
+
+    fn handle_command(&mut self, cmd: CompositorCommand) {
+        match cmd {
+            CompositorCommand::SessionReady => {
+                if !self.initial_launched && !self.config.initial_command.is_empty() {
+                    self.initial_launched = true;
+                    let argv = self.config.initial_command.clone();
+                    self.spawn_initial_command(&argv);
+                }
+            }
+            CompositorCommand::ConfigureWindow {
+                window_id,
+                width,
+                height,
+                maximized,
+                fullscreen,
+                activated,
+                ..
+            } => {
+                let Some(uuid) = self.uuid_by_id.get(&window_id).cloned() else {
+                    return;
+                };
+                self.wl
+                    .set_window_states(&uuid, maximized, fullscreen, activated);
+                if !maximized && !fullscreen && width > 0 && height > 0 {
+                    if let Some(win) = self.windows_by_uuid.get(&uuid) {
+                        if win.info.width != width || win.info.height != height {
+                            let _ = self.resize_tx.send((uuid, width, height));
+                        }
+                    }
+                }
+            }
+            CompositorCommand::CloseWindow { window_id } => {
+                if let Some(uuid) = self.uuid_by_id.get(&window_id).cloned() {
+                    self.wl.close_window(&uuid);
+                }
+            }
+            CompositorCommand::PointerMotion { window_id, x, y } => {
+                self.last_pointer_local.insert(window_id, (x, y));
+                if let Some((gx, gy)) = self.to_screen_coords(window_id, x, y) {
+                    self.eis.pointer_motion_abs(gx, gy);
+                }
+            }
+            CompositorCommand::PointerButton {
+                window_id,
+                button,
+                pressed,
+            } => {
+                if pressed {
+                    self.ensure_window_active(window_id);
+                    if let Some(&(lx, ly)) = self.last_pointer_local.get(&window_id) {
+                        if let Some((gx, gy)) = self.to_screen_coords(window_id, lx, ly) {
+                            self.eis.pointer_motion_abs(gx, gy);
+                        }
+                    }
+                }
+                self.eis.pointer_button(button, pressed);
+            }
+            CompositorCommand::PointerAxis { window_id, dx, dy } => {
+                self.ensure_window_active(window_id);
+                self.eis.pointer_scroll(dx, dy);
+            }
+            CompositorCommand::KeyEvent {
+                window_id,
+                keycode,
+                pressed,
+            } => {
+                if pressed {
+                    self.ensure_window_active(window_id);
+                }
+                self.eis.key(keycode, pressed);
+            }
+            CompositorCommand::KeyboardEnter { window_id, .. } => {
+                self.ensure_window_active(window_id);
+            }
+            CompositorCommand::ReleaseInput => {
+                self.eis.release_all();
+            }
+            CompositorCommand::LaunchApp {
+                launch_id,
+                name,
+                exec,
+            } => {
+                self.launch_app(launch_id, name, exec);
+            }
+            CompositorCommand::TerminateApp { launch_id, force } => {
+                if launch_id >= WINDOW_LAUNCH_ID_BASE {
+                    let wid = launch_id & !WINDOW_LAUNCH_ID_BASE;
+                    if let Some(uuid) = self.uuid_by_id.get(&wid).cloned() {
+                        self.wl.close_window(&uuid);
+                    }
+                } else if let Some(app) = self.launched_apps.get(&launch_id) {
+                    if !matches!(app.state, LaunchState::Exited(_)) && app.pgid > 0 {
+                        let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+                        // SAFETY: `pgid` was created with `process_group(0)` for our child.
+                        unsafe {
+                            libc::kill(-app.pgid, sig);
+                        }
+                    }
+                }
+            }
+            CompositorCommand::AppExited { launch_id, code } => {
+                if let Some(app) = self.launched_apps.get_mut(&launch_id) {
+                    app.state = LaunchState::Exited(code);
+                    let _ = self.event_tx.send(CompositorEvent::AppState {
+                        launch_id,
+                        name: app.name.clone(),
+                        state: LaunchState::Exited(code),
+                    });
+                }
+            }
+            CompositorCommand::Snapshot { sync_id, reply } => {
+                let events = self.snapshot_events();
+                let _ = self
+                    .event_tx
+                    .send(CompositorEvent::SnapshotTaken { sync_id });
+                let _ = reply.send(events);
+            }
+            // Phase 2 attach items (clipboard/DnD/scale/downscale/notifications): safely no-op.
+            CompositorCommand::SetDisplayScale { .. }
+            | CompositorCommand::SetServerDownscale { .. }
+            | CompositorCommand::PointerLeave { .. }
+            | CompositorCommand::KeyboardLeave { .. }
+            | CompositorCommand::SetClipboard { .. }
+            | CompositorCommand::ReadSelection { .. }
+            | CompositorCommand::DragStart { .. }
+            | CompositorCommand::DragMotion { .. }
+            | CompositorCommand::DragLeave
+            | CompositorCommand::DragDrop
+            | CompositorCommand::OutgoingDragLeave
+            | CompositorCommand::OutgoingDragEnd
+            | CompositorCommand::SetPrimarySelectionText { .. }
+            | CompositorCommand::NotificationClicked { .. }
+            | CompositorCommand::NotificationActionDelivered { .. } => {}
+        }
+    }
+
+    fn to_screen_coords(&self, window_id: WindowId, x: f64, y: f64) -> Option<(f64, f64)> {
+        let uuid = self.uuid_by_id.get(&window_id)?;
+        let win = self.windows_by_uuid.get(uuid)?;
+        Some((win.info.x as f64 + x, win.info.y as f64 + y))
+    }
+
+    fn ensure_window_active(&mut self, window_id: WindowId) {
+        let Some(uuid) = self.uuid_by_id.get(&window_id).cloned() else {
+            return;
+        };
+        if let Some(win) = self.windows_by_uuid.get(&uuid) {
+            if !win.info.is_active() {
+                self.wl.activate_window(&uuid);
+            }
+        }
+    }
+
+    fn snapshot_events(&self) -> Vec<CompositorEvent> {
+        let mut events = Vec::new();
+        for (&launch_id, app) in &self.launched_apps {
+            if !matches!(app.state, LaunchState::Exited(_)) {
+                events.push(CompositorEvent::AppState {
+                    launch_id,
+                    name: app.name.clone(),
+                    state: app.state,
+                });
+                if let Some(window_id) = app.claimed_window {
+                    events.push(CompositorEvent::AppWindow {
+                        launch_id,
+                        window_id,
+                    });
+                }
+            }
+        }
+        let mut wins: Vec<&AttachedWindow> = self
+            .windows_by_uuid
+            .values()
+            .filter(|w| w.announced)
+            .collect();
+        wins.sort_by_key(|w| w.window_id);
+        for win in wins {
+            let width = win.info.width.max(1);
+            let height = win.info.height.max(1);
+            events.push(CompositorEvent::WindowCreated {
+                window_id: win.window_id,
+                title: win.info.title.clone(),
+                app_id: win.info.app_id.clone(),
+                width,
+                height,
+            });
+            events.push(CompositorEvent::SetDecorationMode {
+                window_id: win.window_id,
+                server_side: false,
+            });
+            if let Some(p_uuid) = &win.info.parent_uuid {
+                if let Some(parent) = self.windows_by_uuid.get(p_uuid) {
+                    if parent.announced {
+                        events.push(CompositorEvent::WindowParent {
+                            window_id: win.window_id,
+                            parent_id: Some(parent.window_id),
+                            modal: false,
+                        });
+                    }
+                }
+            }
+            events.push(CompositorEvent::WindowConfigured {
+                window_id: win.window_id,
+                width,
+                height,
+                scale_factor: 1.0,
+            });
+            if (win.info.state & STATE_MAXIMIZED) != 0 {
+                events.push(CompositorEvent::SetMaximized {
+                    window_id: win.window_id,
+                    maximized: true,
+                });
+            }
+            if (win.info.state & STATE_FULLSCREEN) != 0 {
+                events.push(CompositorEvent::SetFullscreen {
+                    window_id: win.window_id,
+                    fullscreen: true,
+                });
+            }
+            if let Some(frame) = &win.last_frame {
+                let rect = FrameRect {
+                    x: 0,
+                    y: 0,
+                    width: frame.width,
+                    height: frame.height,
+                };
+                events.push(CompositorEvent::FrameCommitted {
+                    window_id: win.window_id,
+                    width: frame.width,
+                    height: frame.height,
+                    logical_width: frame.width,
+                    logical_height: frame.height,
+                    geometry: rect,
+                    input_bounds: rect,
+                    pixels: frame.pixels.clone(),
+                    damage: FrameDamage::Full,
+                });
+            }
+        }
+        events
+    }
+
+    fn apply_attached_session_env(&self, cmd: &mut Command) {
+        let sock_name = self
+            .config
+            .wayland_socket
+            .file_name()
+            .unwrap_or_else(|| self.config.wayland_socket.as_os_str());
+        cmd.env("XDG_RUNTIME_DIR", &self.config.runtime_dir)
+            .env("WAYLAND_DISPLAY", sock_name)
+            .env("DBUS_SESSION_BUS_ADDRESS", &self.config.dbus_address)
+            .env("QT_QPA_PLATFORM", "wayland")
+            .env("GDK_BACKEND", "wayland");
+    }
+
+    fn spawn_initial_command(&self, argv: &[String]) {
+        let Some((prog, args)) = argv.split_first() else {
+            return;
+        };
+        let mut cmd = Command::new(prog);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        self.apply_attached_session_env(&mut cmd);
+        match cmd.spawn() {
+            Ok(mut child) => {
+                info!(program = %prog, pid = child.id(), "launched initial command in attached KWin session");
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(err) => {
+                warn!(program = %prog, error = %err, "failed to launch initial command in attached KWin session");
+            }
+        }
+    }
+
+    fn launch_app(&mut self, launch_id: u64, name: Option<String>, exec: String) {
+        let display_name = name.unwrap_or_else(|| exec.clone());
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &exec])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        self.apply_attached_session_env(&mut cmd);
+        match cmd.spawn() {
+            Ok(mut child) => {
+                let pid = child.id();
+                let pgid = pid as i32;
+                self.launched_apps.insert(
+                    launch_id,
+                    LaunchedApp {
+                        name: display_name.clone(),
+                        pid,
+                        pgid,
+                        state: LaunchState::Launching,
+                        claimed_window: None,
+                    },
+                );
+                let _ = self.event_tx.send(CompositorEvent::AppState {
+                    launch_id,
+                    name: display_name,
+                    state: LaunchState::Launching,
+                });
+                let tx = self.cmd_tx_internal.clone();
+                std::thread::spawn(move || {
+                    let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+                    let _ = tx.send(CompositorCommand::AppExited { launch_id, code });
+                });
+            }
+            Err(err) => {
+                warn!(%exec, error = %err, "failed to launch app in attached KWin session");
+                let _ = self.event_tx.send(CompositorEvent::AppState {
+                    launch_id,
+                    name: display_name,
+                    state: LaunchState::Exited(-1),
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attach_kwin::wayland::{STATE_SKIPSWITCHER, STATE_SKIPTASKBAR};
+
+    fn sample_window(app_id: &str, state: u32, parent_uuid: Option<&str>) -> KwinWindowInfo {
+        KwinWindowInfo {
+            uuid: "{test-uuid}".into(),
+            title: "Test".into(),
+            app_id: app_id.into(),
+            pid: 1234,
+            x: 10,
+            y: 20,
+            width: 640,
+            height: 480,
+            state,
+            parent_uuid: parent_uuid.map(str::to_owned),
+            initial_state_done: true,
+        }
+    }
+
+    #[test]
+    fn streamable_filter_skips_panels_and_keeps_normal_windows_and_dialogs() {
+        assert!(sample_window("org.kde.kwrite", 0, None).is_streamable());
+        assert!(!sample_window(
+            "org.kde.plasmashell",
+            STATE_SKIPTASKBAR | STATE_SKIPSWITCHER,
+            None
+        )
+        .is_streamable());
+        assert!(!sample_window("org.kde.plasmashell", STATE_SKIPTASKBAR, None).is_streamable());
+        // Dialogs with a parent stay streamable even when marked skip_taskbar.
+        assert!(
+            sample_window("org.kde.kwrite", STATE_SKIPTASKBAR, Some("{parent}")).is_streamable()
+        );
+
+        let mut incomplete = sample_window("org.kde.kwrite", 0, None);
+        incomplete.initial_state_done = false;
+        assert!(!incomplete.is_streamable());
+    }
+
+    #[test]
+    fn pack_to_bgra_handles_stride_and_rgba_swizzle() {
+        use pipewire::spa::param::video::VideoFormat as F;
+        // 2x1 RGBA with stride 12 (4 bytes padding).
+        let src = [10, 20, 30, 128, 40, 50, 60, 200, 0xaa, 0xbb, 0xcc, 0xdd];
+        let bgra = pipewire_capture::pack_to_bgra(&src, 2, 1, 12, F::RGBA).unwrap();
+        assert_eq!(bgra, [30, 20, 10, 128, 60, 50, 40, 200]);
+
+        let bgrx = pipewire_capture::pack_to_bgra(&src, 2, 1, 12, F::BGRx).unwrap();
+        assert_eq!(bgrx, [10, 20, 30, 255, 40, 50, 60, 255]);
+    }
+
+    /// End-to-end smoke test against an already-running isolated KWin session, driven via
+    /// `ORIEL_TEST_KWIN_SOCKET`, `ORIEL_TEST_KWIN_DBUS`, and `ORIEL_TEST_KWIN_PW`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_nested_kwin_attach_end_to_end() {
+        let sock = PathBuf::from(std::env::var("ORIEL_TEST_KWIN_SOCKET").unwrap());
+        let dbus = std::env::var("ORIEL_TEST_KWIN_DBUS").unwrap();
+        let pw = PathBuf::from(std::env::var("ORIEL_TEST_KWIN_PW").unwrap());
+        let rt = sock.parent().unwrap().to_path_buf();
+
+        let (handle, mut event_rx, _exited) = start_kwin_attach(
+            KwinAttachConfig {
+                wayland_socket: sock,
+                dbus_address: dbus,
+                pipewire_socket: pw,
+                runtime_dir: rt,
+                initial_command: Vec::new(),
+            },
+            GpuMode::Auto,
+        )
+        .expect("start_kwin_attach failed");
+
+        // 1. Expect WindowCreated + initial FrameCommitted for KWrite.
+        let mut target_wid: Option<WindowId> = None;
+        let mut got_gpu_frame = false;
+        let mut got_frame = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline && !(target_wid.is_some() && got_frame) {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let ev = tokio::time::timeout(rem, event_rx.recv())
+                .await
+                .expect("timed out waiting for KWin window/frame")
+                .expect("event channel closed");
+            match ev {
+                CompositorEvent::WindowCreated {
+                    window_id,
+                    title,
+                    app_id,
+                    width,
+                    height,
+                } => {
+                    eprintln!("WindowCreated id={window_id} app={app_id:?} title={title:?} {width}x{height}");
+                    target_wid = Some(window_id);
+                }
+                CompositorEvent::FrameCommitted {
+                    window_id,
+                    width,
+                    height,
+                    pixels,
+                    ..
+                } if Some(window_id) == target_wid => {
+                    let is_gpu = matches!(pixels, FramePixels::Gpu(_));
+                    eprintln!("FrameCommitted id={window_id} {width}x{height} gpu={is_gpu}");
+                    got_frame = true;
+                    got_gpu_frame |= is_gpu;
+                }
+                _ => {}
+            }
+        }
+        let wid = target_wid.expect("no window discovered");
+        assert!(got_frame, "no frame received");
+        eprintln!("Initial stream OK (zero_copy_gpu={got_gpu_frame})");
+
+        // 2. Snapshot returns the window + cached frame.
+        let (snap_tx, snap_rx) = oneshot::channel();
+        handle
+            .cmd_tx
+            .send(CompositorCommand::Snapshot {
+                sync_id: 42,
+                reply: snap_tx,
+            })
+            .unwrap();
+        let snap = tokio::time::timeout(Duration::from_secs(3), snap_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(snap.iter().any(
+            |e| matches!(e, CompositorEvent::WindowCreated { window_id, .. } if *window_id == wid)
+        ));
+        assert!(snap.iter().any(
+            |e| matches!(e, CompositorEvent::FrameCommitted { window_id, .. } if *window_id == wid)
+        ));
+        eprintln!("Snapshot OK ({} events)", snap.len());
+
+        // 3. Resize via ConfigureWindow and verify a resized frame arrives.
+        handle
+            .cmd_tx
+            .send(CompositorCommand::ConfigureWindow {
+                window_id: wid,
+                width: 740,
+                height: 340,
+                scale_factor: 1.0,
+                maximized: false,
+                fullscreen: false,
+                activated: true,
+                tiled: false,
+            })
+            .unwrap();
+        let mut resized = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < deadline && !resized {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if let Ok(Some(CompositorEvent::FrameCommitted {
+                window_id,
+                width,
+                height,
+                ..
+            })) = tokio::time::timeout(rem, event_rx.recv()).await
+            {
+                if window_id == wid && width == 740 && height == 340 {
+                    eprintln!("Resized FrameCommitted {width}x{height} OK");
+                    resized = true;
+                }
+            }
+        }
+        assert!(resized, "did not receive resized 740x340 frame");
+
+        // 4. CloseWindow closes KWrite and emits WindowClosed.
+        handle
+            .cmd_tx
+            .send(CompositorCommand::CloseWindow { window_id: wid })
+            .unwrap();
+        let mut closed = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && !closed {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if let Ok(Some(CompositorEvent::WindowClosed { window_id })) =
+                tokio::time::timeout(rem, event_rx.recv()).await
+            {
+                if window_id == wid {
+                    eprintln!("WindowClosed id={window_id} OK");
+                    closed = true;
+                }
+            }
+        }
+        assert!(closed, "did not receive WindowClosed after CloseWindow");
+    }
+}

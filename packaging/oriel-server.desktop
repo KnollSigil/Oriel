@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Oriel Server
+Comment=Oriel remote Wayland application server
+Exec=oriel-server
+NoDisplay=true
+X-KDE-Wayland-Interfaces=org_kde_plasma_window_management,zkde_screencast_unstable_v1

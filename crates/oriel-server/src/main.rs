@@ -4,7 +4,9 @@
 //! PipeWire/WirePlumber audio bridge inside a private session `XDG_RUNTIME_DIR`
 //! and streams rootless windows, audio, and remote PTYs over QUIC.
 
-use oriel_server::{audio, compositor, flatpak_bwrap, gpu, quic, session, shell_env, wallet};
+use oriel_server::{
+    attach_kwin, audio, compositor, flatpak_bwrap, gpu, quic, session, shell_env, wallet,
+};
 
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
@@ -52,6 +54,18 @@ struct Cli {
     /// Disable embedded XWayland support (Wayland-only session).
     #[arg(long)]
     no_xwayland: bool,
+
+    /// Attach to an existing KWin Wayland session instead of starting an isolated compositor.
+    #[arg(long)]
+    attach_kwin: bool,
+
+    /// KWin Wayland socket name or absolute path for `--attach-kwin` (auto-detected if omitted).
+    #[arg(long, value_name = "SOCKET", requires = "attach_kwin")]
+    kwin_wayland_display: Option<String>,
+
+    /// D-Bus session address for `--attach-kwin` (defaults to the host user bus).
+    #[arg(long, value_name = "ADDRESS", requires = "attach_kwin")]
+    kwin_dbus_address: Option<String>,
 
     #[command(flatten)]
     gpu: GpuArgs,
@@ -275,44 +289,75 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
         .context("failed to read the bound QUIC address")?
         .port();
 
-    let mut session_guard = session::SessionGuard::init(&host_runtime_dir)?;
+    let (session_guard, xfer_mount, comp_handle, event_rx, comp_exited, wallet_mgr) = if cli
+        .attach_kwin
+    {
+        let kwin_cfg = attach_kwin::KwinAttachConfig::discover(
+            &host_runtime_dir,
+            cli.kwin_wayland_display.as_deref(),
+            cli.kwin_dbus_address.as_deref(),
+            cli.command,
+        )?;
+        let wallet_mgr = wallet::WalletManager::start_manager(wallet::WalletConfig {
+            user_bus_address: Some(kwin_cfg.dbus_address.clone()),
+            host_runtime_dir: kwin_cfg.runtime_dir.clone(),
+            wayland_socket: kwin_cfg.wayland_socket.clone(),
+            // Attached desktop owns its wallet; monitor only, never launch a hosted copy.
+            daemon_bin: None,
+            daemon_args: Vec::new(),
+            use_systemd_run: false,
+        });
+        let (comp_handle, event_rx, comp_exited) =
+            attach_kwin::start_kwin_attach(kwin_cfg, cli.gpu.mode())?;
+        (None, None, comp_handle, event_rx, comp_exited, wallet_mgr)
+    } else {
+        let mut session_guard = session::SessionGuard::init(&host_runtime_dir)?;
 
-    // Start the isolated virtual-only PipeWire + WirePlumber + pipewire-pulse stack eagerly
-    // so GUI apps, Flatpaks, and remote PTYs immediately see live audio sockets.
-    if let Err(err) = audio::ensure_virtual_audio_devices() {
-        warn!(error = %err, "isolated PipeWire audio session unavailable at startup");
-    }
+        // Start the isolated virtual-only PipeWire + WirePlumber + pipewire-pulse stack eagerly
+        // so GUI apps, Flatpaks, and remote PTYs immediately see live audio sockets.
+        if let Err(err) = audio::ensure_virtual_audio_devices() {
+            warn!(error = %err, "isolated PipeWire audio session unavailable at startup");
+        }
 
-    // Files the client puts on the clipboard appear here, streamed on demand.
-    let xfer_mount = match oriel_proto::xfer_fuse::XferMount::mount(
-        &session_guard.runtime_dir().join(session::XFER_MOUNT_DIR),
-        tokio::runtime::Handle::current(),
-    ) {
-        Ok(mount) => {
-            let mount = Arc::new(mount);
-            session_guard.set_xfer_mount(Arc::clone(&mount));
-            Some(mount)
-        }
-        Err(err) => {
-            warn!(error = %format!("{err:#}"), "file transfer unavailable: cannot mount FUSE");
-            None
-        }
+        // Files the client puts on the clipboard appear here, streamed on demand.
+        let xfer_mount = match oriel_proto::xfer_fuse::XferMount::mount(
+            &session_guard.runtime_dir().join(session::XFER_MOUNT_DIR),
+            tokio::runtime::Handle::current(),
+        ) {
+            Ok(mount) => {
+                let mount = Arc::new(mount);
+                session_guard.set_xfer_mount(Arc::clone(&mount));
+                Some(mount)
+            }
+            Err(err) => {
+                warn!(error = %format!("{err:#}"), "file transfer unavailable: cannot mount FUSE");
+                None
+            }
+        };
+
+        let (comp_handle, event_rx, comp_exited) =
+            compositor::start_compositor(cli.command, !cli.no_xwayland, cli.gpu.mode())?;
+        info!(
+            socket = ?comp_handle.socket_name,
+            session_dir = %session_guard.runtime_dir().display(),
+            "headless Wayland compositor ready"
+        );
+        session_guard.set_wayland_socket_and_start_portal(&comp_handle.socket_name);
+        let wayland_socket =
+            wallet::wayland_socket_path(session_guard.runtime_dir(), &comp_handle.socket_name);
+        let wallet_mgr = wallet::WalletManager::start_manager(wallet::WalletConfig::detect(
+            &host_runtime_dir,
+            wayland_socket,
+        ));
+        (
+            Some(session_guard),
+            xfer_mount,
+            comp_handle,
+            event_rx,
+            comp_exited,
+            wallet_mgr,
+        )
     };
-
-    let (comp_handle, event_rx, comp_exited) =
-        compositor::start_compositor(cli.command, !cli.no_xwayland, cli.gpu.mode())?;
-    info!(
-        socket = ?comp_handle.socket_name,
-        session_dir = %session_guard.runtime_dir().display(),
-        "headless Wayland compositor ready"
-    );
-    session_guard.set_wayland_socket_and_start_portal(&comp_handle.socket_name);
-    let wayland_socket =
-        wallet::wayland_socket_path(session_guard.runtime_dir(), &comp_handle.socket_name);
-    let wallet_mgr = wallet::WalletManager::start_manager(wallet::WalletConfig::detect(
-        &host_runtime_dir,
-        wayland_socket,
-    ));
     // Keep the compositor channel alive across `wallet_mgr.shutdown()` below so any hosted
     // secrets daemon can lock and flush its collections before the Wayland display closes.
     let keep_compositor_alive = comp_handle.cmd_tx.clone();

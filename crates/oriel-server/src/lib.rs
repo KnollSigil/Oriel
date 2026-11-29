@@ -3,6 +3,7 @@
 //! modules; they are a library so integration tests can drive them.
 
 pub mod apps;
+pub mod attach_kwin;
 pub mod audio;
 pub mod compositor;
 pub mod damage;
