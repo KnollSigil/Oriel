@@ -6,6 +6,7 @@ pub mod apps;
 pub mod audio;
 pub mod compositor;
 pub mod damage;
+pub mod dbus_forward;
 pub mod downscale;
 pub mod flatpak_bwrap;
 pub mod gpu;

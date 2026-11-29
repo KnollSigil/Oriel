@@ -198,10 +198,14 @@ impl SessionGuard {
         crate::flatpak_bwrap::install(host_runtime_dir);
 
         let mut children = Vec::new();
-        let dbus_address = match start_private_dbus(&runtime_dir) {
+        let user_bus = crate::dbus_forward::user_bus_address(host_runtime_dir);
+        let held_back = forwarded_services_held_back(user_bus.is_some());
+        let dbus_address = match start_private_dbus(&runtime_dir, &held_back) {
             Ok((addr, child)) => {
                 children.push(child);
                 std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &addr);
+                // Before any app or the portal starts, so none finds the names unowned.
+                forward_per_user_services(&runtime_dir, &addr, user_bus.as_deref());
                 // Before any app starts, so none finds the name unowned.
                 if let Err(err) = crate::notifications::start(&addr) {
                     warn!(error = %err, "notification service not started; remote apps cannot show notifications");
@@ -635,17 +639,16 @@ const SYSTEM_SESSION_BUS_CONFIGS: [&str; 2] =
 ///
 /// Per-user daemons that own a store other sessions use too. A second copy writing the
 /// same files loses one copy's writes. Until calls to them are forwarded to the copy on
-/// the user's own session bus, a remote app gets an error instead of a second copy:
+/// the user's own session bus (`dbus_forward`), a remote app gets an error instead of a
+/// second copy:
 ///
 /// - Secret Service and its implementations: KWallet (`ksecretd`, `kwalletd5`/`6`,
 ///   `~/.local/share/kwalletd`), gnome-keyring (`~/.local/share/keyrings`), and the
 ///   wallet backends of the Secret portal. oo7-daemon only takes `org.freedesktop.secrets`.
 /// - `ca.desrt.dconf`: the one writer of `~/.config/dconf/user`. Apps still read settings
 ///   from the file; changing them fails.
-/// - `org.gtk.vfs.Metadata`: GIO file metadata in `~/.local/share/gvfs-metadata`.
 ///
-/// The permission store (`org.freedesktop.impl.portal.PermissionStore`) has the same
-/// problem but can't be blocked: `xdg-desktop-portal` refuses to start without it.
+/// The services already forwarded are in `dbus_forward::FORWARDED_SERVICES`.
 const BLOCKED_DBUS_SERVICES: &[&str] = &[
     "org.freedesktop.Notifications",
     "org.kde.KSplash",
@@ -667,8 +670,61 @@ const BLOCKED_DBUS_SERVICES: &[&str] = &[
     "org.freedesktop.impl.portal.desktop.kwallet",
     "org.freedesktop.impl.portal.desktop.oo7",
     "ca.desrt.dconf",
-    "org.gtk.vfs.Metadata",
 ];
+
+/// The forwarded services (see `dbus_forward`) the private bus must not start itself:
+/// all of them while they can be forwarded, else those that fail without a user bus.
+fn forwarded_services_held_back(user_bus: bool) -> Vec<&'static str> {
+    crate::dbus_forward::FORWARDED_SERVICES
+        .iter()
+        .filter(|(_, without)| user_bus || *without == crate::dbus_forward::WithoutUserBus::Block)
+        .map(|(name, _)| *name)
+        .collect()
+}
+
+/// Forward the per-user services to the user bus. One that isn't forwarded falls back:
+/// the private bus starts its own copy, or calls to it keep failing.
+fn forward_per_user_services(runtime_dir: &Path, private_address: &str, user_bus: Option<&str>) {
+    use crate::dbus_forward::{WithoutUserBus, FORWARDED_SERVICES};
+    let started = match user_bus {
+        Some(user_bus) => {
+            let names: Vec<_> = FORWARDED_SERVICES.iter().map(|(name, _)| *name).collect();
+            crate::dbus_forward::start(private_address, user_bus, &names)
+        }
+        None => Vec::new(),
+    };
+    for (name, without) in FORWARDED_SERVICES {
+        if started.contains(name) {
+            continue;
+        }
+        match without {
+            WithoutUserBus::Activate => {
+                warn!(
+                    name,
+                    "no user bus to forward to; the session runs its own copy of this service"
+                );
+                if user_bus.is_some() {
+                    // dbus-daemon rereads its service directories when they change.
+                    let file =
+                        private_dbus_services_dir(runtime_dir).join(format!("{name}.service"));
+                    if let Err(err) = fs::remove_file(&file) {
+                        warn!(name, error = %err, "service stays blocked on the private bus");
+                    }
+                }
+            }
+            WithoutUserBus::Block => {
+                warn!(
+                    name,
+                    "no user bus to forward to; remote apps can't use this service"
+                );
+            }
+        }
+    }
+}
+
+fn private_dbus_services_dir(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("oriel-dbus").join("services")
+}
 
 /// The `dbus-daemon` configuration for the private bus: the system session bus
 /// configuration (policy, limits, the standard service directories), with an Oriel
@@ -702,7 +758,7 @@ fn blocked_dbus_service_file(name: &str) -> String {
 /// Write the private bus configuration and its service directory under `runtime_dir`, and
 /// return the configuration's path, or `None` when the host has no session bus
 /// configuration to build on.
-fn write_private_dbus_config(runtime_dir: &Path) -> Result<Option<PathBuf>> {
+fn write_private_dbus_config(runtime_dir: &Path, also_blocked: &[&str]) -> Result<Option<PathBuf>> {
     let Some(system_config) = SYSTEM_SESSION_BUS_CONFIGS
         .iter()
         .map(Path::new)
@@ -711,10 +767,10 @@ fn write_private_dbus_config(runtime_dir: &Path) -> Result<Option<PathBuf>> {
         return Ok(None);
     };
     let dir = runtime_dir.join("oriel-dbus");
-    let services = dir.join("services");
+    let services = private_dbus_services_dir(runtime_dir);
     create_private_dir(&dir)?;
     create_private_dir(&services)?;
-    for name in BLOCKED_DBUS_SERVICES {
+    for name in BLOCKED_DBUS_SERVICES.iter().chain(also_blocked) {
         write_file_atomic(
             &services.join(format!("{name}.service")),
             blocked_dbus_service_file(name).as_bytes(),
@@ -728,12 +784,12 @@ fn write_private_dbus_config(runtime_dir: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(config))
 }
 
-fn start_private_dbus(runtime_dir: &Path) -> Result<(String, Child)> {
+fn start_private_dbus(runtime_dir: &Path, also_blocked: &[&str]) -> Result<(String, Child)> {
     let bus_path = runtime_dir.join("bus");
     let address = format!("unix:path={}", bus_path.display());
 
     let mut cmd = Command::new("dbus-daemon");
-    match write_private_dbus_config(runtime_dir) {
+    match write_private_dbus_config(runtime_dir, also_blocked) {
         Ok(Some(config)) => {
             cmd.arg(format!("--config-file={}", config.display()));
         }
@@ -2703,18 +2759,42 @@ mod tests {
     }
 
     #[test]
+    fn forwarded_services_are_not_also_blocked() {
+        for (name, _) in crate::dbus_forward::FORWARDED_SERVICES {
+            assert!(
+                !BLOCKED_DBUS_SERVICES.contains(name),
+                "{name} is forwarded and blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn forwarded_services_are_held_back_from_the_private_bus() {
+        use crate::dbus_forward::{WithoutUserBus, FORWARDED_SERVICES};
+        let all: Vec<_> = FORWARDED_SERVICES.iter().map(|(name, _)| *name).collect();
+        assert_eq!(forwarded_services_held_back(true), all);
+        // Without a user bus, the portal still gets a permission store.
+        let held = forwarded_services_held_back(false);
+        assert!(!held.contains(&"org.freedesktop.impl.portal.PermissionStore"));
+        for (name, without) in FORWARDED_SERVICES {
+            assert_eq!(held.contains(name), *without == WithoutUserBus::Block);
+        }
+    }
+
+    #[test]
     fn private_dbus_config_writes_a_blocking_file_for_each_blocked_service() {
         let dir = std::env::temp_dir().join(format!("oriel-dbus-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let written = write_private_dbus_config(&dir);
+        let also = ["org.example.Forwarded"];
+        let written = write_private_dbus_config(&dir, &also);
         let services = dir.join("oriel-dbus/services");
         let result = || {
             // Hosts without a system session bus configuration write nothing.
             if written.unwrap().is_none() {
                 return;
             }
-            for name in BLOCKED_DBUS_SERVICES {
+            for name in BLOCKED_DBUS_SERVICES.iter().chain(&also) {
                 assert_eq!(
                     fs::read_to_string(services.join(format!("{name}.service"))).unwrap(),
                     blocked_dbus_service_file(name),
@@ -2722,7 +2802,7 @@ mod tests {
             }
             assert_eq!(
                 fs::read_dir(&services).unwrap().count(),
-                BLOCKED_DBUS_SERVICES.len(),
+                BLOCKED_DBUS_SERVICES.len() + also.len(),
                 "a blocked service is listed twice"
             );
         };

@@ -2061,6 +2061,7 @@ dependencies = [
  "anyhow",
  "calloop",
  "clap",
+ "futures-util",
  "libc",
  "lz4_flex",
  "opus",
