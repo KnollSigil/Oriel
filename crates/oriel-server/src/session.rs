@@ -5,6 +5,13 @@
 //! PulseAudio, and D-Bus sockets, manages private `dbus-daemon` and
 //! `xdg-desktop-portal` processes, and applies a unified isolated environment
 //! to both GUI applications and remote PTYs.
+//!
+//! An Oriel session is a guest of the user's login, never a graphical session of its
+//! own: it doesn't start `graphical-session.target` or any other unit, and doesn't
+//! change the systemd user manager's environment. Remote apps get the session's
+//! runtime directory and private bus, so `systemctl --user` and
+//! `dbus-update-activation-environment --systemd` run inside it reach neither the user
+//! manager nor the user bus.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -1052,15 +1059,26 @@ fn prepare_portal_config_dir(portal_config_dir: &Path, backend: Option<&PortalBa
 }
 
 fn sync_dbus_activation_env() {
-    let Some(lock) = SESSION_INFO.get() else {
+    let Some(info) = SESSION_INFO
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .map(|info| info.clone())
+    else {
         return;
     };
-    let Ok(info) = lock.lock() else {
-        return;
-    };
-    if info.dbus_address.is_none() {
-        return;
+    if let Some(mut cmd) = activation_env_command(&info) {
+        let _ = cmd.status();
     }
+}
+
+/// The command that hands the session's environment to the services the private bus
+/// starts, or `None` when the session has no private bus.
+///
+/// It must only ever reach the private bus, and never with `--systemd`. The user bus
+/// (dbus-broker) passes the update on to the systemd user manager, so every unit the
+/// user starts later, in any session, would get Oriel's display and runtime directory.
+fn activation_env_command(info: &SessionEnvInfo) -> Option<Command> {
+    let addr = info.dbus_address.as_deref()?;
     let mut cmd = Command::new("dbus-update-activation-environment");
     let mut vars = vec![
         "XDG_RUNTIME_DIR",
@@ -1091,14 +1109,14 @@ fn sync_dbus_activation_env() {
     if info.gtk_modules.is_some() {
         vars.push("GTK_MODULES");
     }
-    drop(info);
 
-    apply_session_env(&mut cmd, None);
-    cmd.args(&vars)
+    apply_env(&mut cmd, Some(info), None);
+    cmd.env("DBUS_SESSION_BUS_ADDRESS", addr)
+        .args(&vars)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let _ = cmd.status();
+    Some(cmd)
 }
 
 fn spawn_portal_process(
@@ -2118,6 +2136,15 @@ pub fn write_xwayland_auth_shim(
 /// D-Bus, PipeWire, PulseAudio, and XDG_RUNTIME_DIR) to a child command (both GUI apps
 /// and remote PTYs) without forcing toolkit backend overrides.
 pub fn apply_session_env(cmd: &mut Command, wayland_override: Option<&OsStr>) {
+    let info = SESSION_INFO
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .map(|info| info.clone());
+    apply_env(cmd, info.as_ref(), wayland_override);
+}
+
+/// [`apply_session_env`] for the session described by `info`.
+fn apply_env(cmd: &mut Command, info: Option<&SessionEnvInfo>, wayland_override: Option<&OsStr>) {
     cmd.env_remove("DISPLAY")
         .env_remove("XAUTHORITY")
         .env("XDG_SESSION_TYPE", "wayland")
@@ -2125,43 +2152,39 @@ pub fn apply_session_env(cmd: &mut Command, wayland_override: Option<&OsStr>) {
         .env("PULSE_SINK", crate::audio::VIRTUAL_SINK_NAME)
         .env("PULSE_SOURCE", crate::audio::VIRTUAL_MIC_NAME);
 
-    if let Some(lock) = SESSION_INFO.get() {
-        if let Ok(info) = lock.lock() {
-            cmd.env("XDG_RUNTIME_DIR", &info.runtime_dir);
-            if let Some(ws) = wayland_override.or(info.wayland_socket.as_deref()) {
-                cmd.env("WAYLAND_DISPLAY", ws);
+    if let Some(info) = info {
+        cmd.env("XDG_RUNTIME_DIR", &info.runtime_dir);
+        if let Some(ws) = wayland_override.or(info.wayland_socket.as_deref()) {
+            cmd.env("WAYLAND_DISPLAY", ws);
+        }
+        if let Some(disp) = &info.x11_display {
+            cmd.env("DISPLAY", disp);
+        }
+        if let Some(xauth) = &info.xauthority {
+            cmd.env("XAUTHORITY", xauth);
+        }
+        if let Some(desk) = &info.xdg_current_desktop {
+            cmd.env("XDG_CURRENT_DESKTOP", desk);
+            if desktop_list_has(desk, "kde") && std::env::var_os("QT_QPA_PLATFORMTHEME").is_none() {
+                cmd.env("QT_QPA_PLATFORMTHEME", "kde");
             }
-            if let Some(disp) = &info.x11_display {
-                cmd.env("DISPLAY", disp);
-            }
-            if let Some(xauth) = &info.xauthority {
-                cmd.env("XAUTHORITY", xauth);
-            }
-            if let Some(desk) = &info.xdg_current_desktop {
-                cmd.env("XDG_CURRENT_DESKTOP", desk);
-                if desktop_list_has(desk, "kde")
-                    && std::env::var_os("QT_QPA_PLATFORMTHEME").is_none()
-                {
-                    cmd.env("QT_QPA_PLATFORMTHEME", "kde");
-                }
-            }
-            if let Some(mods) = &info.gtk_modules {
-                cmd.env("GTK_MODULES", mods);
-            }
-            // Prepend our isolated portal-config dir to XDG_CONFIG_DIRS so Qt/KDE apps
-            // pick up the synced BreezeDark/BreezeLight kdeglobals without mutating ~/.config.
-            let mut config_dirs = OsString::from(&info.portal_config_dir);
-            config_dirs.push(":");
-            match std::env::var_os("XDG_CONFIG_DIRS").filter(|v| !v.is_empty()) {
-                Some(existing) => config_dirs.push(existing),
-                None => config_dirs.push("/etc/xdg"),
-            }
-            cmd.env("XDG_CONFIG_DIRS", config_dirs);
-            if let Some(addr) = &info.dbus_address {
-                cmd.env("DBUS_SESSION_BUS_ADDRESS", addr);
-            } else {
-                cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
-            }
+        }
+        if let Some(mods) = &info.gtk_modules {
+            cmd.env("GTK_MODULES", mods);
+        }
+        // Prepend our isolated portal-config dir to XDG_CONFIG_DIRS so Qt/KDE apps
+        // pick up the synced BreezeDark/BreezeLight kdeglobals without mutating ~/.config.
+        let mut config_dirs = OsString::from(&info.portal_config_dir);
+        config_dirs.push(":");
+        match std::env::var_os("XDG_CONFIG_DIRS").filter(|v| !v.is_empty()) {
+            Some(existing) => config_dirs.push(existing),
+            None => config_dirs.push("/etc/xdg"),
+        }
+        cmd.env("XDG_CONFIG_DIRS", config_dirs);
+        if let Some(addr) = &info.dbus_address {
+            cmd.env("DBUS_SESSION_BUS_ADDRESS", addr);
+        } else {
+            cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
         }
     } else if let Some(ws) = wayland_override {
         cmd.env("WAYLAND_DISPLAY", ws);
@@ -2730,6 +2753,75 @@ mod tests {
         assert_eq!(entries, vec![OsString::from("keyfile")]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn test_session_info(dbus_address: Option<&str>) -> SessionEnvInfo {
+        SessionEnvInfo {
+            runtime_dir: PathBuf::from("/run/user/1000/oriel/session-test"),
+            portal_config_dir: PathBuf::from("/run/user/1000/oriel/session-test/portal-config"),
+            dbus_address: dbus_address.map(str::to_owned),
+            wayland_socket: Some(OsString::from("wayland-test")),
+            x11_display: None,
+            xauthority: None,
+            xdg_current_desktop: Some("ORIEL:KDE".to_owned()),
+            gtk_modules: None,
+            color_scheme: None,
+            button_layout: None,
+            accent_color: None,
+            contrast: None,
+        }
+    }
+
+    fn env_of<'a>(cmd: &'a Command, name: &str) -> Option<Option<&'a OsStr>> {
+        cmd.get_envs()
+            .find(|(key, _)| *key == OsStr::new(name))
+            .map(|(_, value)| value)
+    }
+
+    #[test]
+    fn session_env_hides_the_user_manager_and_user_bus() {
+        let host_bus = "unix:path=/run/user/1000/bus";
+        let info = test_session_info(Some("unix:path=/run/user/1000/oriel/session-test/bus"));
+        let mut cmd = Command::new("true");
+        cmd.env("XDG_RUNTIME_DIR", "/run/user/1000")
+            .env("DBUS_SESSION_BUS_ADDRESS", host_bus);
+        apply_env(&mut cmd, Some(&info), None);
+        // `systemctl --user` and sd-bus find the user manager and the user bus through
+        // these two.
+        assert_eq!(
+            env_of(&cmd, "XDG_RUNTIME_DIR"),
+            Some(Some(info.runtime_dir.as_os_str()))
+        );
+        assert_eq!(
+            env_of(&cmd, "DBUS_SESSION_BUS_ADDRESS"),
+            Some(info.dbus_address.as_deref().map(OsStr::new))
+        );
+
+        // Without a private bus, apps get no bus rather than the user's.
+        let info = test_session_info(None);
+        let mut cmd = Command::new("true");
+        cmd.env("DBUS_SESSION_BUS_ADDRESS", host_bus);
+        apply_env(&mut cmd, Some(&info), None);
+        assert_eq!(env_of(&cmd, "DBUS_SESSION_BUS_ADDRESS"), Some(None));
+    }
+
+    #[test]
+    fn activation_env_update_reaches_only_the_private_bus() {
+        assert!(activation_env_command(&test_session_info(None)).is_none());
+
+        let info = test_session_info(Some("unix:path=/run/user/1000/oriel/session-test/bus"));
+        let cmd = activation_env_command(&info).unwrap();
+        assert_eq!(cmd.get_program(), "dbus-update-activation-environment");
+        // No `--systemd` (which updates the user manager) and no `--all`.
+        let options: Vec<_> = cmd
+            .get_args()
+            .filter(|arg| arg.as_bytes().starts_with(b"-"))
+            .collect();
+        assert!(options.is_empty(), "unexpected options {options:?}");
+        assert_eq!(
+            env_of(&cmd, "DBUS_SESSION_BUS_ADDRESS"),
+            Some(info.dbus_address.as_deref().map(OsStr::new))
+        );
     }
 
     #[test]
