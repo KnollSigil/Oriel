@@ -77,6 +77,14 @@ const fn service(
 ///   (`~/.local/share/keyrings`), and the wallet backends of the Secret portal. Only
 ///   forwarded to a wallet already running on the user bus, normally the one a desktop
 ///   login unlocked; with none running, calls fail. Its prompts show on that desktop.
+///
+/// The document portal (`org.freedesktop.portal.Documents`) stays the session's own. It
+/// tells apps apart by the caller's process, and every forwarded call comes from this
+/// one, so a sandboxed app would pass for a host app and could grant itself other apps'
+/// documents. Sharing its state needs no forwarding anyway: it reads the `documents`
+/// table at startup and saves every change through the permission store, which is
+/// forwarded. It doesn't see documents the host's portal adds or revokes until the next
+/// session starts, nor the host's portal see the session's.
 pub const FORWARDED_SERVICES: &[ForwardedService] = &[
     service(
         "org.freedesktop.impl.portal.PermissionStore",
