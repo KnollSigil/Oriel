@@ -657,16 +657,8 @@ const SYSTEM_SESSION_BUS_CONFIGS: [&str; 2] =
 /// - `org.kde.ActivityManager`: activities and recent-file database in
 ///   `~/.local/share/kactivitymanagerd`.
 ///
-/// Per-user daemons that own a store other sessions use too. A second copy writing the
-/// same files loses one copy's writes. Until calls to them are forwarded to the copy on
-/// the user's own session bus (`dbus_forward`), a remote app gets an error instead of a
-/// second copy:
-///
-/// - Secret Service and its implementations: KWallet (`ksecretd`, `kwalletd5`/`6`,
-///   `~/.local/share/kwalletd`), gnome-keyring (`~/.local/share/keyrings`), and the
-///   wallet backends of the Secret portal. oo7-daemon only takes `org.freedesktop.secrets`.
-///
-/// The services already forwarded are in `dbus_forward::FORWARDED_SERVICES`.
+/// Per-user daemons that own a store other sessions use too are forwarded to the copy on
+/// the user's own session bus instead: see `dbus_forward::FORWARDED_SERVICES`.
 const BLOCKED_DBUS_SERVICES: &[&str] = &[
     "org.freedesktop.Notifications",
     "org.kde.KSplash",
@@ -679,14 +671,6 @@ const BLOCKED_DBUS_SERVICES: &[&str] = &[
     "org.freedesktop.Tracker3.Writeback",
     "org.kde.kdeconnect",
     "org.kde.ActivityManager",
-    "org.freedesktop.secrets",
-    "org.kde.secretservicecompat",
-    "org.kde.ksecretd",
-    "org.kde.kwalletd5",
-    "org.kde.kwalletd6",
-    "org.gnome.keyring",
-    "org.freedesktop.impl.portal.desktop.kwallet",
-    "org.freedesktop.impl.portal.desktop.oo7",
 ];
 
 /// The forwarded services (see `dbus_forward`) the private bus must not start itself:
@@ -694,8 +678,10 @@ const BLOCKED_DBUS_SERVICES: &[&str] = &[
 fn forwarded_services_held_back(user_bus: bool) -> Vec<&'static str> {
     crate::dbus_forward::FORWARDED_SERVICES
         .iter()
-        .filter(|(_, without)| user_bus || *without == crate::dbus_forward::WithoutUserBus::Block)
-        .map(|(name, _)| *name)
+        .filter(|service| {
+            user_bus || service.without_user_bus == crate::dbus_forward::WithoutUserBus::Block
+        })
+        .map(|service| service.name)
         .collect()
 }
 
@@ -704,17 +690,15 @@ fn forwarded_services_held_back(user_bus: bool) -> Vec<&'static str> {
 fn forward_per_user_services(runtime_dir: &Path, private_address: &str, user_bus: Option<&str>) {
     use crate::dbus_forward::{WithoutUserBus, FORWARDED_SERVICES};
     let started = match user_bus {
-        Some(user_bus) => {
-            let names: Vec<_> = FORWARDED_SERVICES.iter().map(|(name, _)| *name).collect();
-            crate::dbus_forward::start(private_address, user_bus, &names)
-        }
+        Some(user_bus) => crate::dbus_forward::start(private_address, user_bus, FORWARDED_SERVICES),
         None => Vec::new(),
     };
-    for (name, without) in FORWARDED_SERVICES {
-        if started.contains(name) {
+    for service in FORWARDED_SERVICES {
+        let name = service.name;
+        if started.contains(&name) {
             continue;
         }
-        match without {
+        match service.without_user_bus {
             WithoutUserBus::Activate => {
                 warn!(
                     name,
@@ -2799,9 +2783,10 @@ mod tests {
 
     #[test]
     fn forwarded_services_are_not_also_blocked() {
-        for (name, _) in crate::dbus_forward::FORWARDED_SERVICES {
+        for service in crate::dbus_forward::FORWARDED_SERVICES {
+            let name = service.name;
             assert!(
-                !BLOCKED_DBUS_SERVICES.contains(name),
+                !BLOCKED_DBUS_SERVICES.contains(&name),
                 "{name} is forwarded and blocked"
             );
         }
@@ -2810,13 +2795,19 @@ mod tests {
     #[test]
     fn forwarded_services_are_held_back_from_the_private_bus() {
         use crate::dbus_forward::{WithoutUserBus, FORWARDED_SERVICES};
-        let all: Vec<_> = FORWARDED_SERVICES.iter().map(|(name, _)| *name).collect();
+        let all: Vec<_> = FORWARDED_SERVICES
+            .iter()
+            .map(|service| service.name)
+            .collect();
         assert_eq!(forwarded_services_held_back(true), all);
         // Without a user bus, the portal still gets a permission store.
         let held = forwarded_services_held_back(false);
         assert!(!held.contains(&"org.freedesktop.impl.portal.PermissionStore"));
-        for (name, without) in FORWARDED_SERVICES {
-            assert_eq!(held.contains(name), *without == WithoutUserBus::Block);
+        for service in FORWARDED_SERVICES {
+            assert_eq!(
+                held.contains(&service.name),
+                service.without_user_bus == WithoutUserBus::Block
+            );
         }
     }
 

@@ -43,6 +43,28 @@ pub enum WithoutUserBus {
     Block,
 }
 
+/// A service forwarded to the user bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForwardedService {
+    pub name: &'static str,
+    pub without_user_bus: WithoutUserBus,
+    /// Whether a call may start the service on the user bus. Wallets must not be: one
+    /// started there has no display for its prompts, or the wrong one.
+    pub start_upstream: bool,
+}
+
+const fn service(
+    name: &'static str,
+    without_user_bus: WithoutUserBus,
+    start_upstream: bool,
+) -> ForwardedService {
+    ForwardedService {
+        name,
+        without_user_bus,
+        start_upstream,
+    }
+}
+
 /// The services forwarded to the user bus.
 ///
 /// - `org.freedesktop.impl.portal.PermissionStore`: portal and Flatpak permissions in
@@ -50,13 +72,35 @@ pub enum WithoutUserBus {
 /// - `org.gtk.vfs.Metadata`: GIO file metadata in `~/.local/share/gvfs-metadata`.
 /// - `ca.desrt.dconf`: the one writer of `~/.config/dconf/user`. Apps read settings from
 ///   the file themselves; without a writer, changing them fails.
-pub const FORWARDED_SERVICES: &[(&str, WithoutUserBus)] = &[
-    (
+/// - The wallet: the Secret Service and its implementations, KWallet (`ksecretd`,
+///   `kwalletd5`/`6`, `~/.local/share/kwalletd`) and gnome-keyring
+///   (`~/.local/share/keyrings`), and the wallet backends of the Secret portal. Only
+///   forwarded to a wallet already running on the user bus, normally the one a desktop
+///   login unlocked; with none running, calls fail. Its prompts show on that desktop.
+pub const FORWARDED_SERVICES: &[ForwardedService] = &[
+    service(
         "org.freedesktop.impl.portal.PermissionStore",
         WithoutUserBus::Activate,
+        true,
     ),
-    ("org.gtk.vfs.Metadata", WithoutUserBus::Block),
-    ("ca.desrt.dconf", WithoutUserBus::Block),
+    service("org.gtk.vfs.Metadata", WithoutUserBus::Block, true),
+    service("ca.desrt.dconf", WithoutUserBus::Block, true),
+    service("org.freedesktop.secrets", WithoutUserBus::Block, false),
+    service("org.kde.secretservicecompat", WithoutUserBus::Block, false),
+    service("org.kde.ksecretd", WithoutUserBus::Block, false),
+    service("org.kde.kwalletd5", WithoutUserBus::Block, false),
+    service("org.kde.kwalletd6", WithoutUserBus::Block, false),
+    service("org.gnome.keyring", WithoutUserBus::Block, false),
+    service(
+        "org.freedesktop.impl.portal.desktop.kwallet",
+        WithoutUserBus::Block,
+        false,
+    ),
+    service(
+        "org.freedesktop.impl.portal.desktop.oo7",
+        WithoutUserBus::Block,
+        false,
+    ),
 ];
 
 /// How long [`start`] waits for the forwarders to own their names.
@@ -83,12 +127,12 @@ pub fn user_bus_address(host_runtime_dir: &Path) -> Option<String> {
 pub fn start(
     private_address: &str,
     user_address: &str,
-    names: &[&'static str],
+    services: &[ForwardedService],
 ) -> Vec<&'static str> {
     let (done_tx, done_rx) = std_mpsc::channel();
     let private_address = private_address.to_owned();
     let user_address = user_address.to_owned();
-    let names = names.to_vec();
+    let services = services.to_vec();
     let spawned = std::thread::Builder::new()
         .name("dbus-forward".into())
         .spawn(move || {
@@ -105,8 +149,13 @@ pub fn start(
             };
             runtime.block_on(async move {
                 let mut started = Vec::new();
-                for name in names {
-                    match forward(name, &private_address, &user_address).await {
+                for ForwardedService {
+                    name,
+                    start_upstream,
+                    ..
+                } in services
+                {
+                    match forward(name, start_upstream, &private_address, &user_address).await {
                         Ok(()) => started.push(name),
                         Err(err) => warn!(
                             name,
@@ -141,8 +190,14 @@ pub fn start(
 }
 
 /// Own `name` on the private bus and relay it to the user bus, on the current tokio
-/// runtime. Returns once the name is owned.
-pub async fn forward(name: &'static str, private_address: &str, user_address: &str) -> Result<()> {
+/// runtime. Returns once the name is owned. Without `start_upstream`, calls only reach
+/// a copy already running on the user bus.
+pub async fn forward(
+    name: &'static str,
+    start_upstream: bool,
+    private_address: &str,
+    user_address: &str,
+) -> Result<()> {
     let user_address: Arc<str> = user_address.into();
     // Check the user bus first, so a host without one keeps its fallback.
     let signals = connect(&user_address)
@@ -181,6 +236,7 @@ pub async fn forward(name: &'static str, private_address: &str, user_address: &s
     ));
     tokio::spawn(dispatch_calls(
         name,
+        start_upstream,
         private,
         calls,
         callers_gone,
@@ -197,6 +253,7 @@ async fn connect(address: &str) -> zbus::Result<Connection> {
 /// Hand each call to `name` on the private bus to its caller's relay.
 async fn dispatch_calls(
     name: &'static str,
+    start_upstream: bool,
     private: Connection,
     mut calls: MessageStream,
     mut callers_gone: zbus::fdo::NameOwnerChangedStream,
@@ -234,6 +291,7 @@ async fn dispatch_calls(
                     let _ = tx.send(msg);
                     tokio::spawn(relay_caller(
                         name,
+                        start_upstream,
                         private.clone(),
                         sender.clone(),
                         user_address.clone(),
@@ -262,6 +320,7 @@ async fn dispatch_calls(
 /// caller leaves.
 async fn relay_caller(
     name: &'static str,
+    start_upstream: bool,
     private: Connection,
     caller: OwnedUniqueName,
     user_address: Arc<str>,
@@ -300,7 +359,7 @@ async fn relay_caller(
             .primary_header()
             .flags()
             .contains(Flags::NoReplyExpected);
-        let up = match upstream_call(name, &call) {
+        let up = match upstream_call(name, start_upstream, &call) {
             Ok(up) => up,
             Err(err) => {
                 debug!(name, error = %err, "call not forwardable");
@@ -444,7 +503,7 @@ async fn relay_signals(
 }
 
 /// The call to make on the user bus for `call`.
-fn upstream_call(name: &str, call: &Message) -> Result<Message> {
+fn upstream_call(name: &str, start_upstream: bool, call: &Message) -> Result<Message> {
     let header = call.header();
     let (Some(path), Some(member)) = (header.path(), header.member()) else {
         bail!("method call without a path or member");
@@ -454,7 +513,10 @@ fn upstream_call(name: &str, call: &Message) -> Result<Message> {
     if let Some(interface) = header.interface() {
         builder = builder.interface(interface.to_owned())?;
     }
-    let flags = call.primary_header().flags();
+    let mut flags = call.primary_header().flags();
+    if !start_upstream {
+        flags |= Flags::NoAutoStart;
+    }
     for flag in [
         Flags::NoReplyExpected,
         Flags::NoAutoStart,
@@ -543,6 +605,11 @@ mod tests {
 
     impl TestBus {
         fn start(label: &str) -> Option<Self> {
+            Self::start_with(label, |_| String::new())
+        }
+
+        /// A bus whose configuration also has `extra(dir)`, for the bus's directory.
+        fn start_with(label: &str, extra: impl FnOnce(&Path) -> String) -> Option<Self> {
             use std::io::BufRead;
             use std::sync::atomic::{AtomicU32, Ordering};
             static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -555,6 +622,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let config = dir.join("bus.conf");
+            let extra = extra(&dir);
             // An abstract socket: temporary directories can be too deep for a socket path.
             std::fs::write(
                 &config,
@@ -564,7 +632,7 @@ mod tests {
                      <busconfig><type>session</type><listen>unix:abstract={id}</listen>\
                      <auth>EXTERNAL</auth><policy context=\"default\">\
                      <allow send_destination=\"*\" eavesdrop=\"true\"/><allow eavesdrop=\"true\"/>\
-                     <allow own=\"*\"/></policy></busconfig>\n"
+                     <allow own=\"*\"/></policy>{extra}</busconfig>\n"
                 ),
             )
             .unwrap();
@@ -654,7 +722,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        forward(SERVICE, &private.address, &user.address)
+        forward(SERVICE, true, &private.address, &user.address)
             .await
             .unwrap();
         Some((user, private, service))
@@ -758,12 +826,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_service_not_started_upstream_is_never_activated_there() {
+        let marker = std::cell::RefCell::new(PathBuf::new());
+        let Some(user) = TestBus::start_with("user-activatable", |dir| {
+            let services = dir.join("services");
+            std::fs::create_dir_all(&services).unwrap();
+            *marker.borrow_mut() = dir.join("activated");
+            std::fs::write(
+                services.join(format!("{SERVICE}.service")),
+                format!(
+                    "[D-BUS Service]\nName={SERVICE}\nExec=/bin/touch {}\n",
+                    marker.borrow().display()
+                ),
+            )
+            .unwrap();
+            format!("<servicedir>{}</servicedir>", services.display())
+        }) else {
+            return;
+        };
+        let marker = marker.into_inner();
+        let Some(private) = TestBus::start("private-wallet") else {
+            return;
+        };
+        forward(SERVICE, false, &private.address, &user.address)
+            .await
+            .unwrap();
+        let app = connect(&private.address).await.unwrap();
+        match call(&app, "Echo", &("hello",)).await {
+            // dbus-daemon says NameHasNoOwner; other buses may say ServiceUnknown.
+            Err(zbus::Error::MethodError(name, _, _)) => assert!(
+                matches!(
+                    name.as_str(),
+                    "org.freedesktop.DBus.Error.NameHasNoOwner"
+                        | "org.freedesktop.DBus.Error.ServiceUnknown"
+                ),
+                "unexpected error {name}"
+            ),
+            other => panic!("expected an error for a service not running, got {other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!marker.exists(), "the service was started on the user bus");
+
+        // The same call from a forwarder that may start it does start it.
+        let Some(private) = TestBus::start("private-start") else {
+            return;
+        };
+        forward(SERVICE, true, &private.address, &user.address)
+            .await
+            .unwrap();
+        let app = connect(&private.address).await.unwrap();
+        // The fake service never takes the name, so the bus would hold the reply until
+        // its activation timeout: don't wait for it.
+        let pending = tokio::spawn(async move { call(&app, "Echo", &("hello",)).await });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the bus never tried to start the service"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        pending.abort();
+    }
+
+    #[tokio::test]
     async fn forwarding_fails_without_a_user_bus() {
         let Some(private) = TestBus::start("private-alone") else {
             return;
         };
         let missing = "unix:abstract=oriel-forward-test-no-such-bus";
-        assert!(forward(SERVICE, &private.address, missing).await.is_err());
+        assert!(forward(SERVICE, true, &private.address, missing)
+            .await
+            .is_err());
         // The name stays free for the fallback.
         let app = connect(&private.address).await.unwrap();
         let dbus = DBusProxy::new(&app).await.unwrap();
