@@ -579,6 +579,27 @@ struct ClientApp {
     exit: bool,
 }
 
+impl Drop for ClientApp {
+    fn drop(&mut self) {
+        self.popups.clear();
+        self.windows.clear();
+        self.surface_to_remote.clear();
+        self.incoming_drag = None;
+        self.finishing_drags.clear();
+        self.outgoing_drag = None;
+        self.copy_paste_source = None;
+        self.primary_selection_source = None;
+        if let Some(vp) = self.custom_cursor_viewport.take() {
+            vp.destroy();
+        }
+        if let Some(surf) = self.custom_cursor_surface.take() {
+            surf.destroy();
+        }
+        let _ = self.conn.flush();
+        crate::xfer::unregister_live_sources(&self.conn);
+    }
+}
+
 impl ClientApp {
     fn apply_active_cursor(&mut self) {
         let Some(tp) = &self.themed_pointer else {
@@ -3235,10 +3256,9 @@ pub fn run_event_loop(
         .map_err(|e| anyhow::anyhow!("failed to insert WaylandSource: {e:?}"))?;
 
     loop_handle
-        .insert_source(ui_rx, |event, _, app| {
-            if let channel::Event::Msg(ui_ev) = event {
-                app.handle_ui_event(ui_ev);
-            }
+        .insert_source(ui_rx, |event, _, app| match event {
+            channel::Event::Msg(ui_ev) => app.handle_ui_event(ui_ev),
+            channel::Event::Closed => app.exit = true,
         })
         .map_err(|e| anyhow::anyhow!("failed to insert UI event channel: {e:?}"))?;
 

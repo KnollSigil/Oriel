@@ -219,6 +219,14 @@ pub fn register_live_source(
     });
 }
 
+/// Drop all live selection sources belonging to `conn` so a closing Wayland session does
+/// not stay pinned in [`LIVE_SOURCES`] (which would keep its socket open and leave its
+/// windows frozen on the compositor).
+pub fn unregister_live_sources(conn: &wayland_client::Connection) {
+    let mut sources = LIVE_SOURCES.lock().unwrap();
+    sources.retain(|s| s.conn != *conn);
+}
+
 /// Ask the owner of live source `offer_id` for type `mime`: the read end of the pipe it
 /// writes to. `None` for an unknown offer. A replaced offer has been destroyed, so the
 /// request is ignored and the pipe ends empty.
@@ -448,5 +456,45 @@ mod tests {
         assert!(!visible("/usr/share/a"));
         assert!(!visible("/home/../etc/passwd"));
         assert!(host_path_visible(Path::new("/tmp/a"), false));
+    }
+
+    #[test]
+    fn unregister_live_sources_releases_wayland_socket_for_closed_session() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        use wayland_client::Proxy;
+
+        let (client1, mut peer1) = UnixStream::pair().unwrap();
+        let (client2, mut peer2) = UnixStream::pair().unwrap();
+        peer1.set_nonblocking(true).unwrap();
+        peer2.set_nonblocking(true).unwrap();
+
+        let conn1 = wayland_client::Connection::from_socket(client1).unwrap();
+        let conn2 = wayland_client::Connection::from_socket(client2).unwrap();
+
+        let offer1 = WlDataOffer::inert(conn1.backend().downgrade());
+        let offer2 = WlDataOffer::inert(conn2.backend().downgrade());
+
+        register_live_source(OfferSlot::Clipboard, 1001, offer1.clone(), conn1.clone());
+        register_live_source(OfferSlot::Drag, 1002, offer1, conn1.clone());
+        register_live_source(OfferSlot::Clipboard, 2001, offer2, conn2.clone());
+
+        // Unregistering conn1 drops its entries while leaving conn2 intact.
+        unregister_live_sources(&conn1);
+        drop(conn1);
+
+        // Peer 1 must see EOF because LIVE_SOURCES no longer holds conn1.
+        let mut buf = [0u8; 1];
+        assert_eq!(peer1.read(&mut buf).unwrap(), 0);
+
+        // Peer 2 is still alive (conn2 and its LIVE_SOURCES entry remain open).
+        assert_eq!(
+            peer2.read(&mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        unregister_live_sources(&conn2);
+        drop(conn2);
+        assert_eq!(peer2.read(&mut buf).unwrap(), 0);
     }
 }
