@@ -625,10 +625,12 @@ impl XdgEnv {
 }
 
 struct KonsoleProfileOverlay {
+    overlay_root: PathBuf,
     config_home: PathBuf,
     config_dirs: String,
     data_home: PathBuf,
     data_dirs: String,
+    parent_profile: String,
 }
 
 fn quote_konsole_arg(arg: &str) -> String {
@@ -680,7 +682,11 @@ fn escape_kconfig_value(val: &str) -> String {
     out
 }
 
-fn format_konsole_command_with_prefix(cmd_prefix: &[String], socket_path: &Path) -> Result<String> {
+fn format_konsole_command_for_pty(
+    cmd_prefix: &[String],
+    socket_path: &Path,
+    pty_id: Option<u64>,
+) -> Result<String> {
     if cmd_prefix.is_empty() {
         bail!("Konsole command prefix cannot be empty");
     }
@@ -692,14 +698,76 @@ fn format_konsole_command_with_prefix(cmd_prefix: &[String], socket_path: &Path)
             bail!("path contains control characters unsupported in Konsole profile");
         }
     }
-    let shell_cmd = cmd_prefix
+    let id_str = pty_id.map(|id| id.to_string());
+    let mut parts: Vec<&str> = cmd_prefix
         .iter()
         .map(String::as_str)
         .chain(["pty-attach", "--socket", sock_str])
+        .collect();
+    if let Some(ref id) = id_str {
+        parts.push("--pty-id");
+        parts.push(id.as_str());
+    }
+    let shell_cmd = parts
+        .into_iter()
         .map(quote_konsole_arg)
         .collect::<Vec<_>>()
         .join(" ");
     Ok(escape_kconfig_value(&shell_cmd))
+}
+
+fn format_konsole_command_with_prefix(cmd_prefix: &[String], socket_path: &Path) -> Result<String> {
+    format_konsole_command_for_pty(cmd_prefix, socket_path, None)
+}
+
+/// Format a Konsole `--tabs-from-file` configuration with one tab per `pty_id`.
+///
+/// Unlike `.profile` INI files, `--tabs-from-file` is read as plain text (no KConfig
+/// backslash unescaping) and splits fields on `;;` before passing `command:` to
+/// `KShell::splitArgs`.
+fn format_konsole_tabs_file(
+    cmd_prefix: &[String],
+    socket_path: &Path,
+    pty_ids: &[u64],
+    profile: Option<&str>,
+) -> Result<String> {
+    if cmd_prefix.is_empty() {
+        bail!("Konsole command prefix cannot be empty");
+    }
+    if pty_ids.is_empty() {
+        bail!("no detached terminals to reattach");
+    }
+    let sock_str = socket_path
+        .to_str()
+        .context("PTY socket path is not valid UTF-8")?;
+    for token in cmd_prefix
+        .iter()
+        .map(String::as_str)
+        .chain([sock_str])
+        .chain(profile)
+    {
+        if token.chars().any(|c| matches!(c, '\0' | '\n' | '\r')) || token.contains(";;") {
+            bail!("argument contains characters unsupported in Konsole tabs file");
+        }
+    }
+
+    let mut out = String::new();
+    for &pty_id in pty_ids {
+        let id_str = pty_id.to_string();
+        let shell_cmd = cmd_prefix
+            .iter()
+            .map(String::as_str)
+            .chain(["pty-attach", "--socket", sock_str, "--pty-id", &id_str])
+            .map(quote_konsole_arg)
+            .collect::<Vec<_>>()
+            .join(" ");
+        if let Some(profile) = profile {
+            out.push_str(&format!("profile: {profile};; command: {shell_cmd}\n"));
+        } else {
+            out.push_str(&format!("command: {shell_cmd}\n"));
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -908,10 +976,12 @@ fn prepare_konsole_remote_profile_with_env(
     );
 
     Ok(KonsoleProfileOverlay {
+        overlay_root,
         config_home,
         config_dirs,
         data_home,
         data_dirs,
+        parent_profile,
     })
 }
 
@@ -1119,6 +1189,166 @@ fn konsole_overlay_attach_prefix(attach_prefix: &[String], is_flatpak: bool) -> 
     wrapped
 }
 
+fn resolve_konsole_binary(terminal_env: Option<&str>) -> String {
+    terminal_candidates_with(terminal_env)
+        .into_iter()
+        .find(|c| terminal_basename(c) == "konsole")
+        .unwrap_or_else(|| "konsole".to_string())
+}
+
+fn spawn_terminal_command(
+    term: &str,
+    term_args: &[String],
+    env_overrides: &[(String, String)],
+    is_flatpak: bool,
+) -> std::io::Result<std::process::Child> {
+    let mut proc = if is_flatpak {
+        let mut cmd = Command::new("flatpak-spawn");
+        cmd.arg("--host");
+        for (k, v) in env_overrides {
+            cmd.arg(format!("--env={k}={v}"));
+        }
+        cmd.arg("--").arg(term).args(term_args);
+        cmd
+    } else {
+        let mut cmd = Command::new(term);
+        for (k, v) in env_overrides {
+            cmd.env(k, v);
+        }
+        cmd.args(term_args);
+        cmd
+    };
+    proc.spawn()
+}
+
+/// Spawn a single Konsole window with one tab for each detached `pty_id` in chronological
+/// order (ascending PTY ID), reattaching all of them over `socket_path`.
+pub fn spawn_konsole_pty_tabs(
+    socket_path: &Path,
+    pty_ids: &[u64],
+) -> Result<std::process::Child> {
+    if pty_ids.is_empty() {
+        bail!("no detached terminals to reattach");
+    }
+
+    let mut sorted_ids = pty_ids.to_vec();
+    sorted_ids.sort_unstable();
+    sorted_ids.dedup();
+
+    let fp_id = flatpak_app_id();
+    let is_flatpak = fp_id.is_some();
+    let env_term = std::env::var("TERMINAL").ok();
+    let konsole_bin = resolve_konsole_binary(env_term.as_deref());
+    let konsole_found = if is_flatpak {
+        !host_existing_executables(std::slice::from_ref(&konsole_bin)).is_empty()
+    } else {
+        executable_exists(&konsole_bin)
+    };
+    if !konsole_found {
+        bail!("terminal emulator 'konsole' not found");
+    }
+
+    if sorted_ids.len() == 1 {
+        return spawn_local_terminal_pty_socket_with_terminal(
+            socket_path,
+            Some(sorted_ids[0]),
+            None,
+            Some(&konsole_bin),
+        );
+    }
+
+    let (&last_id, leading_ids) = sorted_ids
+        .split_last()
+        .expect("sorted_ids is non-empty");
+    let attach_prefix = client_attach_prefix(fp_id.as_deref())?;
+    let konsole_prefix = konsole_overlay_attach_prefix(&attach_prefix, is_flatpak);
+
+    let mut env_overrides: Vec<(String, String)> = Vec::new();
+    let mut term_args: Vec<String> = vec!["--separate".to_string()];
+
+    match prepare_konsole_remote_profile(&konsole_prefix, socket_path, is_flatpak) {
+        Ok(overlay) => {
+            // Konsole creates the tabs from `--tabs-from-file` first and then appends an
+            // extra tab using `--profile` (or `DefaultProfile`). Put the leading detached
+            // PTYs in `--tabs-from-file` and point `--profile` at the newest one so tabs
+            // open in exact chronological order without spawning an extra shell, while
+            // keeping `DefaultProfile=Oriel.profile` for New Tab.
+            let last_cmd =
+                format_konsole_command_for_pty(&konsole_prefix, socket_path, Some(last_id))?;
+            let last_profile_contents = format!(
+                "[General]\nCommand={last_cmd}\nName=OrielReattachLast\nParent={}\n\
+                 LocalTabTitleFormat={KONSOLE_TITLE_FORMAT}\nRemoteTabTitleFormat={KONSOLE_TITLE_FORMAT}\n",
+                overlay.parent_profile
+            );
+            write_private_file_atomic(
+                &overlay
+                    .data_home
+                    .join("konsole")
+                    .join("OrielReattachLast.profile"),
+                last_profile_contents.as_bytes(),
+            )?;
+
+            let tabs_contents = format_konsole_tabs_file(
+                &konsole_prefix,
+                socket_path,
+                leading_ids,
+                Some("Oriel"),
+            )?;
+            let tabs_path = overlay.overlay_root.join("reattach-tabs.txt");
+            write_private_file_atomic(&tabs_path, tabs_contents.as_bytes())?;
+
+            env_overrides.push((
+                "XDG_CONFIG_HOME".to_string(),
+                overlay.config_home.to_string_lossy().into_owned(),
+            ));
+            env_overrides.push(("XDG_CONFIG_DIRS".to_string(), overlay.config_dirs));
+            env_overrides.push((
+                "XDG_DATA_HOME".to_string(),
+                overlay.data_home.to_string_lossy().into_owned(),
+            ));
+            env_overrides.push(("XDG_DATA_DIRS".to_string(), overlay.data_dirs));
+            term_args.push("--profile".to_string());
+            term_args.push("OrielReattachLast".to_string());
+            term_args.push("--tabs-from-file".to_string());
+            term_args.push(tabs_path.to_string_lossy().into_owned());
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to prepare Konsole remote profile overlay; falling back to default profile"
+            );
+            let parent_dir = socket_path
+                .parent()
+                .context("PTY socket path has no parent directory")?;
+            verify_private_dir(parent_dir)?;
+            let stem = socket_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("default");
+            let tabs_contents =
+                format_konsole_tabs_file(&attach_prefix, socket_path, leading_ids, None)?;
+            let tabs_path = parent_dir.join(format!("konsole-{stem}-reattach-tabs.txt"));
+            write_private_file_atomic(&tabs_path, tabs_contents.as_bytes())?;
+
+            term_args.extend(konsole_title_property_args());
+            term_args.push("--tabs-from-file".to_string());
+            term_args.push(tabs_path.to_string_lossy().into_owned());
+            term_args.push("-e".to_string());
+            term_args.extend(attach_prefix.iter().cloned());
+            term_args.extend([
+                "pty-attach".to_string(),
+                "--socket".to_string(),
+                socket_path.to_string_lossy().into_owned(),
+                "--pty-id".to_string(),
+                last_id.to_string(),
+            ]);
+        }
+    }
+
+    spawn_terminal_command(&konsole_bin, &term_args, &env_overrides, is_flatpak)
+        .map_err(|err| anyhow::anyhow!("failed to launch terminal emulator '{konsole_bin}': {err}"))
+}
+
 fn spawn_local_terminal_with_args(
     attach_args: &[String],
     new_tab_socket: Option<&Path>,
@@ -1209,24 +1439,7 @@ fn spawn_local_terminal_with_args(
             }
         }
 
-        let mut proc = if is_flatpak {
-            let mut cmd = Command::new("flatpak-spawn");
-            cmd.arg("--host");
-            for (k, v) in &env_overrides {
-                cmd.arg(format!("--env={k}={v}"));
-            }
-            cmd.arg("--").arg(&term).args(&term_args);
-            cmd
-        } else {
-            let mut cmd = Command::new(&term);
-            for (k, v) in &env_overrides {
-                cmd.env(k, v);
-            }
-            cmd.args(&term_args);
-            cmd
-        };
-
-        match proc.spawn() {
+        match spawn_terminal_command(&term, &term_args, &env_overrides, is_flatpak) {
             Ok(child) => return Ok(child),
             Err(err) => last_err = Some((term, err)),
         }
@@ -1277,6 +1490,16 @@ mod tests {
         assert!(
             format_konsole_command(Path::new("/bin/oriel\nevil"), Path::new("/tmp/a.sock"))
                 .is_err()
+        );
+        // Optional --pty-id is appended when formatting a reattach profile command.
+        assert_eq!(
+            format_konsole_command_for_pty(
+                &["/usr/bin/oriel-client".to_string()],
+                Path::new("/run/user/1000/oriel/pty-a.sock"),
+                Some(42),
+            )
+            .unwrap(),
+            "/usr/bin/oriel-client pty-attach --socket /run/user/1000/oriel/pty-a.sock --pty-id 42"
         );
     }
 
@@ -1551,5 +1774,53 @@ name=other
         )));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_konsole_tabs_file_formats_profiles_quoting_and_validates() {
+        let sock = Path::new("/run/user/1000/oriel/pty-a.sock");
+        let prefix = vec!["/usr/bin/oriel-client".to_string()];
+        assert_eq!(
+            format_konsole_tabs_file(&prefix, sock, &[3, 7], Some("Oriel")).unwrap(),
+            "profile: Oriel;; command: /usr/bin/oriel-client pty-attach --socket /run/user/1000/oriel/pty-a.sock --pty-id 3\n\
+             profile: Oriel;; command: /usr/bin/oriel-client pty-attach --socket /run/user/1000/oriel/pty-a.sock --pty-id 7\n"
+        );
+
+        // No KConfig backslash doubling in --tabs-from-file (plain text, not INI).
+        let spaced_prefix = vec!["/tmp/my app/oriel-client".to_string()];
+        let quoted_sock = Path::new("/run/user/1000/a'b.sock");
+        assert_eq!(
+            format_konsole_tabs_file(&spaced_prefix, quoted_sock, &[1], None).unwrap(),
+            "command: '/tmp/my app/oriel-client' pty-attach --socket '/run/user/1000/a'\\''b.sock' --pty-id 1\n"
+        );
+
+        // Flatpak overlay prefix works as expected.
+        let fp_prefix = konsole_overlay_attach_prefix(
+            &client_attach_prefix(Some("dev.knoll.Oriel")).unwrap(),
+            true,
+        );
+        assert_eq!(
+            format_konsole_tabs_file(&fp_prefix, sock, &[5], Some("Oriel")).unwrap(),
+            "profile: Oriel;; command: env -u XDG_CONFIG_HOME -u XDG_CONFIG_DIRS -u XDG_DATA_HOME flatpak run --command=oriel-client dev.knoll.Oriel pty-attach --socket /run/user/1000/oriel/pty-a.sock --pty-id 5\n"
+        );
+
+        // Validation: empty pty_ids, empty prefix, `;;` delimiter, or control chars fail.
+        assert!(format_konsole_tabs_file(&prefix, sock, &[], Some("Oriel")).is_err());
+        assert!(format_konsole_tabs_file(&[], sock, &[1], Some("Oriel")).is_err());
+        assert!(format_konsole_tabs_file(&prefix, Path::new("/tmp/a;;b.sock"), &[1], None).is_err());
+        assert!(format_konsole_tabs_file(&prefix, sock, &[1], Some("Oriel;;bad")).is_err());
+        assert!(
+            format_konsole_tabs_file(&["/bin/oriel\nevil".to_string()], sock, &[1], None).is_err()
+        );
+    }
+
+    #[test]
+    fn resolve_konsole_binary_respects_custom_konsole_terminal_env() {
+        assert_eq!(resolve_konsole_binary(None), "konsole");
+        assert_eq!(resolve_konsole_binary(Some("alacritty")), "konsole");
+        assert_eq!(
+            resolve_konsole_binary(Some("  /opt/kde/bin/konsole  ")),
+            "/opt/kde/bin/konsole"
+        );
     }
 }

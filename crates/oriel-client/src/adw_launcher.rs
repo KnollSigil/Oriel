@@ -380,6 +380,10 @@ impl TransferRow {
 /// Every visible, sensitive button in `root`, in order: each transfer's pause and cancel
 /// buttons, then each program's reattach and close buttons. Insensitive ones (a
 /// cancelled transfer's) are skipped: focus cannot land on them.
+fn has_konsole(terminals: &[String]) -> bool {
+    terminals.iter().any(|t| terminal_basename(t) == "konsole")
+}
+
 fn collect_kill_buttons(root: &impl IsA<gtk::Widget>) -> Vec<gtk::Button> {
     fn walk(w: &gtk::Widget, out: &mut Vec<gtk::Button>) {
         if !w.is_visible() || !w.is_sensitive() {
@@ -1127,10 +1131,12 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
     };
 
     // Each program row's traffic label, by launch id; updated every second in place.
+    let last_term_list: Rc<RefCell<Option<Vec<String>>>> = Rc::new(RefCell::new(None));
     let program_rate_lbls: Rc<RefCell<HashMap<u64, gtk::Label>>> = Rc::default();
     let refresh_programs_ui: Rc<dyn Fn()> = {
         let state = Rc::clone(&state);
         let program_rate_lbls = Rc::clone(&program_rate_lbls);
+        let last_term_list = Rc::clone(&last_term_list);
         let status_pills_box = status_pills_box.clone();
         let status_count_lbl = status_count_lbl.clone();
         let programs_list = programs_list.clone();
@@ -1178,6 +1184,44 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
             };
 
             status_count_lbl.set_text(&format!("{} active", sess.programs.len()));
+
+            let detached_count = if sess.status == ConnStatus::Connected {
+                sess.detached_pty_launch_ids().len()
+            } else {
+                0
+            };
+            let konsole_available = last_term_list
+                .borrow()
+                .as_deref()
+                .is_some_and(has_konsole);
+            if detached_count >= 2 && konsole_available {
+                let reattach_all_btn = gtk::Button::builder()
+                    .label(format!("Reattach all in Konsole ({detached_count})"))
+                    .tooltip_text(
+                        "Open all detached terminals as tabs in a single Konsole window",
+                    )
+                    .halign(gtk::Align::Fill)
+                    .build();
+                let state_c = Rc::clone(&state);
+                let toasts_c = toasts.clone();
+                let popover_c = programs_popover.clone();
+                let target_c = target.to_string();
+                reattach_all_btn.connect_clicked(move |_| {
+                    popover_c.popdown();
+                    if let Err(err) = state_c
+                        .borrow()
+                        .sessions
+                        .reattach_all_terminals_in_konsole(&target_c)
+                    {
+                        show_toast(
+                            &toasts_c,
+                            &format!("Couldn't reattach terminals in Konsole: {err}"),
+                        );
+                    }
+                });
+                programs_list.append(&reattach_all_btn);
+                programs_list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            }
 
             for prog in &sess.programs {
                 if prog.state == LaunchState::Launching {
@@ -2071,16 +2115,53 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
     });
     window.add_action(&launch_term_action);
 
-    let last_term_list: Rc<RefCell<Option<Vec<String>>>> = Rc::new(RefCell::new(None));
+    let reattach_all_konsole_action = gio::SimpleAction::new("reattach-all-konsole", None);
+    reattach_all_konsole_action.connect_activate({
+        let state = Rc::clone(&state);
+        let search_entry = search_entry.clone();
+        let toasts = toasts.clone();
+        move |_, _| {
+            let res = {
+                let st = state.borrow();
+                match st.sessions.active_target() {
+                    Some(target) => st.sessions.reattach_all_terminals_in_konsole(target),
+                    None => Err(anyhow::anyhow!("not connected")),
+                }
+            };
+            if let Err(err) = res {
+                show_toast(
+                    &toasts,
+                    &format!("Couldn't reattach terminals in Konsole: {err}"),
+                );
+            }
+            search_entry.grab_focus();
+        }
+    });
+    window.add_action(&reattach_all_konsole_action);
+
+    let last_term_detached_count = Rc::new(Cell::new(usize::MAX));
     let populate_term_menu: Rc<dyn Fn()> = Rc::new({
+        let state = Rc::clone(&state);
         let term_menu = term_menu.clone();
         let last_term_list = Rc::clone(&last_term_list);
+        let last_term_detached_count = Rc::clone(&last_term_detached_count);
         move || {
             let terminals = available_local_terminals();
-            if last_term_list.borrow().as_deref() == Some(terminals.as_slice()) {
+            let detached_count = {
+                let st = state.borrow();
+                st.sessions
+                    .active_target()
+                    .and_then(|t| st.sessions.session(t))
+                    .filter(|s| s.status == ConnStatus::Connected)
+                    .map_or(0, |s| s.detached_pty_launch_ids().len())
+            };
+            if last_term_list.borrow().as_deref() == Some(terminals.as_slice())
+                && last_term_detached_count.get() == detached_count
+            {
                 return;
             }
             *last_term_list.borrow_mut() = Some(terminals.clone());
+            last_term_detached_count.set(detached_count);
             term_menu.remove_all();
             if terminals.is_empty() {
                 term_menu.append_item(&gio::MenuItem::new(
@@ -2089,6 +2170,7 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
                 ));
                 return;
             }
+            let konsole_available = has_konsole(&terminals);
             for (idx, term) in terminals.into_iter().enumerate() {
                 let display_name = terminal_basename(&term);
                 let raw_label = if idx == 0 {
@@ -2103,6 +2185,16 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
                     Some(&term.to_variant()),
                 );
                 term_menu.append_item(&item);
+            }
+            if detached_count > 0 && konsole_available {
+                let detached_section = gio::Menu::new();
+                let label = if detached_count == 1 {
+                    "Reattach detached terminal in Konsole".to_string()
+                } else {
+                    format!("Reattach all detached in Konsole ({detached_count})")
+                };
+                detached_section.append(Some(&label), Some("win.reattach-all-konsole"));
+                term_menu.append_section(None, &detached_section);
             }
         }
     });

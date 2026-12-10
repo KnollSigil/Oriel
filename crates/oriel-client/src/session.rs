@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use oriel_proto::{
     ControlMessage, LaunchState, RemoteAppEntry, SecretsServiceState, WindowId, PTY_LAUNCH_ID_BASE,
 };
@@ -36,7 +36,9 @@ use crate::hosts::{
     load_client_settings, load_hosts, parse_uri, save_client_settings, save_hosts,
     ssh_bootstrap_with_session, ClientSettings, HostProfile, RenderScaleCap,
 };
-use crate::pty::{pty_tunnel_socket_path, spawn_local_terminal_pty_socket_with_terminal};
+use crate::pty::{
+    pty_tunnel_socket_path, spawn_konsole_pty_tabs, spawn_local_terminal_pty_socket_with_terminal,
+};
 use crate::quic::{self, LauncherNetEvent, SourceRate, TransferStatus};
 use crate::traffic::Source;
 use crate::window::{self, ClientUiEvent};
@@ -148,6 +150,19 @@ impl HostSession {
             Source::Window(id) => !self.programs.iter().any(|p| p.window_id() == Some(id)),
             Source::Audio(_) => true,
         })
+    }
+
+    /// Launch IDs of all currently detached persistent PTYs on this host, in chronological
+    /// creation order (ascending PTY ID).
+    pub fn detached_pty_launch_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self
+            .programs
+            .iter()
+            .filter(|p| p.is_detached_pty())
+            .map(|p| p.launch_id)
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// Whether this host can show a disconnect control (connected, connecting, or
@@ -946,6 +961,26 @@ impl SessionManager {
         )
     }
 
+    /// Reattach all detached persistent PTYs of `target` as tabs in a single Konsole window.
+    pub fn reattach_all_terminals_in_konsole(&self, target: &str) -> Result<usize> {
+        let sess = self
+            .session(target)
+            .ok_or_else(|| anyhow!("not connected"))?;
+        let sock = sess.connected_pty_socket()?;
+        let pty_ids: Vec<u64> = sess
+            .detached_pty_launch_ids()
+            .into_iter()
+            .map(|id| id & !PTY_LAUNCH_ID_BASE)
+            .collect();
+        if pty_ids.is_empty() {
+            bail!("no detached terminals to reattach");
+        }
+        let count = pty_ids.len();
+        let child = spawn_konsole_pty_tabs(sock, &pty_ids)?;
+        reap_child(child)?;
+        Ok(count)
+    }
+
     // --- Settings & saved hosts --------------------------------------------------------
 
     /// Change the global render scale cap, save it, and apply it to open connections.
@@ -1214,20 +1249,23 @@ fn track_program_state(
 }
 
 /// Spawn a local terminal attached to a remote PTY and reap it in the background.
-fn spawn_terminal(
-    socket: &Path,
-    pty_id: Option<u64>,
-    command: Option<&str>,
-    terminal: Option<&str>,
-) -> Result<()> {
-    let mut child =
-        spawn_local_terminal_pty_socket_with_terminal(socket, pty_id, command, terminal)?;
+fn reap_child(mut child: std::process::Child) -> Result<()> {
     std::thread::Builder::new()
         .name("oriel-pty-reap".into())
         .spawn(move || {
             let _ = child.wait();
         })?;
     Ok(())
+}
+
+fn spawn_terminal(
+    socket: &Path,
+    pty_id: Option<u64>,
+    command: Option<&str>,
+    terminal: Option<&str>,
+) -> Result<()> {
+    let child = spawn_local_terminal_pty_socket_with_terminal(socket, pty_id, command, terminal)?;
+    reap_child(child)
 }
 
 #[cfg(test)]
@@ -1358,6 +1396,60 @@ mod tests {
         assert!(is_detached_pty(pty_id, "bash (detached)"));
         assert!(!is_detached_pty(pty_id, "bash"));
         assert!(!is_detached_pty(42, "bash (detached)"));
+    }
+
+    #[test]
+    fn detached_pty_launch_ids_filters_and_sorts_chronologically() {
+        let (mut mgr, _events) = manager(&["a@h"]);
+        let _ = started(&mut mgr, "a@h", false);
+        let sess = mgr.sessions.get_mut("a@h").unwrap();
+        sess.programs = vec![
+            TrackedProgram {
+                launch_id: 1,
+                name: "Firefox".into(),
+                state: LaunchState::Running,
+                term_sent: false,
+                claimed_window: None,
+            },
+            TrackedProgram {
+                launch_id: PTY_LAUNCH_ID_BASE | 12,
+                name: "fish (detached)".into(),
+                state: LaunchState::Running,
+                term_sent: false,
+                claimed_window: None,
+            },
+            TrackedProgram {
+                launch_id: PTY_LAUNCH_ID_BASE | 11,
+                name: "zsh".into(),
+                state: LaunchState::Running,
+                term_sent: false,
+                claimed_window: None,
+            },
+            TrackedProgram {
+                launch_id: PTY_LAUNCH_ID_BASE | 5,
+                name: "bash (detached)".into(),
+                state: LaunchState::Running,
+                term_sent: false,
+                claimed_window: None,
+            },
+        ];
+        assert_eq!(
+            sess.detached_pty_launch_ids(),
+            vec![PTY_LAUNCH_ID_BASE | 5, PTY_LAUNCH_ID_BASE | 12]
+        );
+    }
+
+    #[test]
+    fn reattach_all_terminals_in_konsole_rejects_disconnected_and_empty() {
+        let (mut mgr, _events) = manager(&["a@h"]);
+        assert!(mgr.reattach_all_terminals_in_konsole("a@h").is_err());
+
+        let _ = started(&mut mgr, "a@h", false);
+        let sess = mgr.sessions.get_mut("a@h").unwrap();
+        sess.status = ConnStatus::Connected;
+        sess.pty_socket = Some(PathBuf::from("/tmp/fake.sock"));
+        let err = mgr.reattach_all_terminals_in_konsole("a@h").unwrap_err();
+        assert!(err.to_string().contains("no detached terminals"));
     }
 
     #[test]
