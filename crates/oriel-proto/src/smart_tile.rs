@@ -8750,7 +8750,7 @@ mod tests {
                 for x in 0..w {
                     let i = ((y * w + x) * 4) as usize;
                     buf[i] = ((x * 7 + y * 3) & 0xFF) as u8;
-                    buf[i + 1] = ((x * 5 ^ y * 11) & 0xFF) as u8;
+                    buf[i + 1] = (((x * 5) ^ (y * 11)) & 0xFF) as u8;
                     buf[i + 2] = ((x + y * 13) & 0xFF) as u8;
                     buf[i + 3] = 255;
                 }
