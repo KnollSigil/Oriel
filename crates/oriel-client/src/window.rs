@@ -14,7 +14,8 @@ use oriel_proto::xfer::{
 };
 use oriel_proto::{ControlMessage, FrameRect, WindowId, MAX_CURSOR_DIM, SUPPORTED_TEXT_MIMES};
 use smithay_client_toolkit::reexports::calloop::channel::{self, Channel, Sender as CalloopSender};
-use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle};
+use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle, RegistrationToken};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::{
     activation::{ActivationHandler, ActivationState},
@@ -36,7 +37,7 @@ use smithay_client_toolkit::{
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
-        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers, RepeatInfo},
         pointer::{
             CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer,
             BTN_LEFT,
@@ -550,6 +551,13 @@ struct ClientApp {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     /// Drives the local key repeat timer (see `ControlMessage::KeyRepeat`).
     loop_handle: LoopHandle<'static, ClientApp>,
+    /// The local compositor's `repeat_info` reported repeat as disabled (rate 0). KDE
+    /// Plasma does this even with key repeat enabled, and the toolkit then never repeats.
+    local_repeat_disabled: bool,
+    /// Repeat keys ourselves when `local_repeat_disabled`; `ORIEL_FORCE_KEY_REPEAT=0` opts out.
+    fallback_repeat_enabled: bool,
+    /// Our own repeat timer for the held key (evdev code), used in that case.
+    fallback_repeat: Option<(u32, RegistrationToken)>,
     themed_pointer: Option<ThemedPointer>,
     custom_cursor_surface: Option<wl_surface::WlSurface>,
     custom_cursor_viewport: Option<WpViewport>,
@@ -2051,6 +2059,33 @@ impl SeatHandler for ClientApp {
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
 }
 
+/// Fallback repeat timing (KDE's defaults).
+const FALLBACK_REPEAT_DELAY: Duration = Duration::from_millis(600);
+const FALLBACK_REPEAT_INTERVAL: Duration = Duration::from_millis(40);
+
+impl ClientApp {
+    fn start_fallback_repeat(&mut self, keycode: u32) {
+        self.stop_fallback_repeat();
+        let timer = Timer::from_duration(FALLBACK_REPEAT_DELAY);
+        let token = self.loop_handle.insert_source(timer, move |_, _, app| {
+            let _ = app.ctrl_tx.send(ControlMessage::KeyRepeat {
+                window_id: app.focused_window_id,
+                keycode,
+            });
+            TimeoutAction::ToDuration(FALLBACK_REPEAT_INTERVAL)
+        });
+        if let Ok(token) = token {
+            self.fallback_repeat = Some((keycode, token));
+        }
+    }
+
+    fn stop_fallback_repeat(&mut self) {
+        if let Some((_, token)) = self.fallback_repeat.take() {
+            self.loop_handle.remove(token);
+        }
+    }
+}
+
 impl KeyboardHandler for ClientApp {
     fn enter(
         &mut self,
@@ -2090,6 +2125,7 @@ impl KeyboardHandler for ClientApp {
         let _ = self
             .ctrl_tx
             .send(ControlMessage::KeyboardLeave { window_id });
+        self.stop_fallback_repeat();
     }
 
     fn press_key(
@@ -2106,6 +2142,9 @@ impl KeyboardHandler for ClientApp {
             keycode: event.raw_code,
             pressed: true,
         });
+        if self.fallback_repeat_enabled && self.local_repeat_disabled {
+            self.start_fallback_repeat(event.raw_code);
+        }
     }
 
     fn release_key(
@@ -2122,6 +2161,19 @@ impl KeyboardHandler for ClientApp {
             keycode: event.raw_code,
             pressed: false,
         });
+        if self.fallback_repeat.as_ref().is_some_and(|(k, _)| *k == event.raw_code) {
+            self.stop_fallback_repeat();
+        }
+    }
+
+    fn update_repeat_info(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        info: RepeatInfo,
+    ) {
+        self.local_repeat_disabled = matches!(info, RepeatInfo::Disable);
     }
 
     // Local key repeats are sent from the `get_keyboard_with_repeat` callback instead.
@@ -3391,6 +3443,9 @@ pub fn run_event_loop(
         seat: None,
         keyboard: None,
         loop_handle: loop_handle.clone(),
+        local_repeat_disabled: false,
+        fallback_repeat_enabled: std::env::var_os("ORIEL_FORCE_KEY_REPEAT").is_none_or(|v| v != "0"),
+        fallback_repeat: None,
         themed_pointer: None,
         custom_cursor_surface: None,
         custom_cursor_viewport: None,
