@@ -308,6 +308,7 @@ pub enum CompositorCommand {
         fullscreen: bool,
         activated: bool,
         tiled: bool,
+        resizing: bool,
     },
     SetDisplayScale {
         scale_factor: f64,
@@ -1850,6 +1851,7 @@ impl AppState {
         fullscreen: bool,
         activated: bool,
         tiled: bool,
+        resizing: bool,
     ) {
         if activated {
             self.note_activated(window_id);
@@ -1873,6 +1875,7 @@ impl AppState {
                     fullscreen,
                     activated,
                     tiled,
+                    resizing,
                     "ConfigureWindow -> remote toplevel"
                 );
                 toplevel.with_pending_state(|state| {
@@ -1891,6 +1894,11 @@ impl AppState {
                         state.states.set(xdg_toplevel::State::Activated);
                     } else {
                         state.states.unset(xdg_toplevel::State::Activated);
+                    }
+                    if resizing {
+                        state.states.set(xdg_toplevel::State::Resizing);
+                    } else {
+                        state.states.unset(xdg_toplevel::State::Resizing);
                     }
                     for edge in [
                         xdg_toplevel::State::TiledLeft,
@@ -2127,6 +2135,7 @@ impl AppState {
                 fullscreen,
                 activated,
                 tiled,
+                resizing,
             } => self.configure_window(
                 serial,
                 window_id,
@@ -2137,6 +2146,7 @@ impl AppState {
                 fullscreen,
                 activated,
                 tiled,
+                resizing,
             ),
             CompositorCommand::SessionReady => {
                 self.initial_session_ready = true;

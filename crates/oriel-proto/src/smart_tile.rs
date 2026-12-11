@@ -2084,11 +2084,18 @@ pub struct SmartTileEncoder {
     no_scroll_streak: u8,
     /// Timestamp of the last window dimension change, used to detect active drag-resizing.
     last_resize: Option<Instant>,
+    /// True while the client compositor reports `xdg_toplevel::State::Resizing` (interactive drag).
+    resizing: bool,
 }
 
 impl SmartTileEncoder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Update whether the client is actively performing an interactive resize drag.
+    pub fn set_resizing(&mut self, resizing: bool) {
+        self.resizing = resizing;
     }
 
     /// Returns `true` if any tile is currently displaying lossy DCT pixels and awaits idle refresh.
@@ -2200,8 +2207,9 @@ impl SmartTileEncoder {
             || self.tiles.len() != total_tiles;
 
         let quality = quality.clamp(20, 95);
-        let lossy_keyframe =
-            is_keyframe && is_resize && (rapid_resize || quality <= RESIZE_CONGESTED_QUALITY);
+        let lossy_keyframe = is_keyframe
+            && is_resize
+            && (self.resizing || rapid_resize || quality <= RESIZE_CONGESTED_QUALITY);
 
         let old_expected_len = (old_w as usize) * (old_h as usize) * 4;
         let preserve_overlap = is_resize
@@ -2697,8 +2705,9 @@ impl SmartTileEncoder {
         }
 
         let quality = quality.clamp(20, 95);
-        let lossy_keyframe =
-            is_keyframe && is_resize && (rapid_resize || quality <= RESIZE_CONGESTED_QUALITY);
+        let lossy_keyframe = is_keyframe
+            && is_resize
+            && (self.resizing || rapid_resize || quality <= RESIZE_CONGESTED_QUALITY);
 
         let preserve_overlap = is_resize
             && self.vram_resident
@@ -8785,5 +8794,44 @@ mod tests {
             latest = dec.decode(270, 200, &rpkt.payload).unwrap().to_vec();
         }
         assert_eq!(latest, f3, "idle refresh after overlap-preserving lossy resize must be bit-exact");
+    }
+
+    #[test]
+    fn explicit_resizing_hint_makes_first_resize_lossy_even_at_high_quality() {
+        let make_frame = |w: u32, h: u32, seed: u32| -> Vec<u8> {
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = ((y * w + x) * 4) as usize;
+                    buf[i] = ((x * 3 + seed) & 0xFF) as u8;
+                    buf[i + 1] = ((y * 5 + seed) & 0xFF) as u8;
+                    buf[i + 2] = (((x ^ y) + seed) & 0xFF) as u8;
+                    buf[i + 3] = 255;
+                }
+            }
+            buf
+        };
+
+        let mut enc = SmartTileEncoder::new();
+        let mut dec = SmartTileDecoder::new();
+        let f0 = make_frame(256, 192, 0);
+        let p0 = enc.encode(256, 192, &f0, 80);
+        assert!(!p0.used_lossy);
+        let _ = dec.decode(256, 192, &p0.payload).unwrap();
+
+        enc.set_resizing(true);
+        let f1 = make_frame(320, 256, 17);
+        let p1 = enc.encode(320, 256, &f1, 80);
+        assert!(p1.is_keyframe);
+        assert!(
+            p1.used_lossy,
+            "first resize while resizing=true should immediately use lossy DCT intra"
+        );
+        let mut latest = dec.decode(320, 256, &p1.payload).unwrap().to_vec();
+        enc.set_resizing(false);
+        while let Some(rpkt) = enc.encode_lossless_refresh(64, 512 * 1024) {
+            latest = dec.decode(320, 256, &rpkt.payload).unwrap().to_vec();
+        }
+        assert_eq!(latest, f1);
     }
 }

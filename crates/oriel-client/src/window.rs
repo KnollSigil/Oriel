@@ -356,6 +356,12 @@ struct PendingFrame {
     damage: Vec<(i32, i32, i32, i32)>,
 }
 
+/// Minimum interval between intermediate resize `WindowConfigured` messages during a drag (~30 Hz).
+const RESIZE_CONFIGURE_MIN_INTERVAL: Duration = Duration::from_millis(33);
+
+/// Safety ceiling for holding a deferred resize configure while waiting for a previous resize frame.
+const RESIZE_CONFIGURE_MAX_WAIT: Duration = Duration::from_millis(120);
+
 struct RemoteWindow {
     window: Window,
     viewport: Option<WpViewport>,
@@ -373,6 +379,10 @@ struct RemoteWindow {
     fullscreen: bool,
     activated: bool,
     tiled: bool,
+    resizing: bool,
+    last_configure_sent: Option<Instant>,
+    awaiting_resize_frame: bool,
+    deferred_configure: Option<ControlMessage>,
     pending_frame: Option<PendingFrame>,
     pending_resize_prev: Option<((u32, u32), Instant)>,
     /// Logical size of the last frame shown, and the window and input rectangles inside
@@ -919,6 +929,10 @@ impl ClientApp {
                         fullscreen: false,
                         activated: true,
                         tiled: false,
+                        resizing: false,
+                        last_configure_sent: None,
+                        awaiting_resize_frame: false,
+                        deferred_configure: None,
                         pending_frame: None,
                         pending_resize_prev: None,
                         frame_size: (0, 0),
@@ -1224,6 +1238,18 @@ impl ClientApp {
                             damage,
                         });
                     } else {
+                        win.awaiting_resize_frame = false;
+                        if win.deferred_configure.is_some()
+                            && win
+                                .last_configure_sent
+                                .is_none_or(|t| t.elapsed() >= RESIZE_CONFIGURE_MIN_INTERVAL)
+                        {
+                            if let Some(msg) = win.deferred_configure.take() {
+                                let _ = self.ctrl_tx.send(msg);
+                                win.last_configure_sent = Some(Instant::now());
+                                win.awaiting_resize_frame = win.resizing;
+                            }
+                        }
                         let lw = logical_width.max(1);
                         let lh = logical_height.max(1);
                         // The configured size is the window geometry, without the shadow.
@@ -1434,6 +1460,8 @@ impl ClientApp {
                     effective_scale = new_effective,
                     "window scale changed -> WindowConfigured"
                 );
+                win.deferred_configure = None;
+                win.last_configure_sent = Some(Instant::now());
                 let _ = self.ctrl_tx.send(ControlMessage::WindowConfigured {
                     window_id,
                     width: win.width,
@@ -1443,6 +1471,7 @@ impl ClientApp {
                     fullscreen: win.fullscreen,
                     activated: win.activated,
                     tiled: win.tiled,
+                    resizing: win.resizing,
                 });
             }
         }
@@ -1461,6 +1490,8 @@ impl ClientApp {
                         effective_scale = new_effective,
                         "scale cap changed -> WindowConfigured"
                     );
+                    win.deferred_configure = None;
+                    win.last_configure_sent = Some(Instant::now());
                     let _ = self.ctrl_tx.send(ControlMessage::WindowConfigured {
                         window_id,
                         width: win.width,
@@ -1470,11 +1501,33 @@ impl ClientApp {
                         fullscreen: win.fullscreen,
                         activated: win.activated,
                         tiled: win.tiled,
+                        resizing: win.resizing,
                     });
                 }
             }
         }
         self.maybe_send_display_scale();
+    }
+
+    fn flush_pending_resizes(&mut self) {
+        let now = Instant::now();
+        for win in self.windows.values_mut() {
+            if win.deferred_configure.is_none() {
+                continue;
+            }
+            let elapsed = win
+                .last_configure_sent
+                .map_or(RESIZE_CONFIGURE_MAX_WAIT, |t| now.saturating_duration_since(t));
+            let ready = (!win.awaiting_resize_frame && elapsed >= RESIZE_CONFIGURE_MIN_INTERVAL)
+                || elapsed >= RESIZE_CONFIGURE_MAX_WAIT;
+            if ready {
+                if let Some(msg) = win.deferred_configure.take() {
+                    let _ = self.ctrl_tx.send(msg);
+                    win.last_configure_sent = Some(now);
+                    win.awaiting_resize_frame = win.resizing;
+                }
+            }
+        }
     }
 }
 
@@ -1747,14 +1800,15 @@ impl WindowHandler for ClientApp {
         let fullscreen = configure.is_fullscreen();
         let activated = configure.is_activated();
         let tiled = configure.is_tiled();
+        let resizing = configure.is_resizing();
 
         let old_size = (win.width, win.height);
         let size_changed = new_w != win.width || new_h != win.height;
-        let state_changed = size_changed
-            || maximized != win.maximized
+        let non_size_changed = maximized != win.maximized
             || fullscreen != win.fullscreen
             || activated != win.activated
-            || tiled != win.tiled;
+            || tiled != win.tiled
+            || resizing != win.resizing;
 
         win.width = new_w;
         win.height = new_h;
@@ -1762,6 +1816,7 @@ impl WindowHandler for ClientApp {
         win.fullscreen = fullscreen;
         win.activated = activated;
         win.tiled = tiled;
+        win.resizing = resizing;
 
         let first = !win.configured;
         win.configured = true;
@@ -1810,19 +1865,8 @@ impl WindowHandler for ClientApp {
         }
 
         let scale_factor = win.effective_scale;
-        if state_changed || first {
-            debug!(
-                window_id,
-                new_w,
-                new_h,
-                scale_factor,
-                maximized,
-                fullscreen,
-                activated,
-                tiled,
-                "host configure -> WindowConfigured"
-            );
-            let _ = self.ctrl_tx.send(ControlMessage::WindowConfigured {
+        if non_size_changed || size_changed || first {
+            let msg = ControlMessage::WindowConfigured {
                 window_id,
                 width: new_w,
                 height: new_h,
@@ -1831,7 +1875,35 @@ impl WindowHandler for ClientApp {
                 fullscreen,
                 activated,
                 tiled,
-            });
+                resizing,
+            };
+            let now = Instant::now();
+            let send_now = first
+                || non_size_changed
+                || (!win.awaiting_resize_frame
+                    && win
+                        .last_configure_sent
+                        .is_none_or(|t| now.saturating_duration_since(t) >= RESIZE_CONFIGURE_MIN_INTERVAL));
+            if send_now {
+                debug!(
+                    window_id,
+                    new_w,
+                    new_h,
+                    scale_factor,
+                    maximized,
+                    fullscreen,
+                    activated,
+                    tiled,
+                    resizing,
+                    "host configure -> WindowConfigured"
+                );
+                win.deferred_configure = None;
+                win.last_configure_sent = Some(now);
+                win.awaiting_resize_frame = size_changed && resizing;
+                let _ = self.ctrl_tx.send(msg);
+            } else {
+                win.deferred_configure = Some(msg);
+            }
         }
         if first {
             // Mapped now: dialogs waiting for this window can be attached to it.
@@ -3338,6 +3410,7 @@ pub fn run_event_loop(
 
     while !app.exit {
         event_loop.dispatch(Duration::from_millis(16), &mut app)?;
+        app.flush_pending_resizes();
     }
 
     Ok(())

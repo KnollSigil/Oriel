@@ -1296,6 +1296,7 @@ mod tests {
                 fullscreen: false,
                 activated: true,
                 tiled: false,
+                resizing: false,
             })
             .unwrap();
         let mut resized = false;

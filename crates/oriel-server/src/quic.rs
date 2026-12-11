@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1351,7 +1351,9 @@ async fn run_display_session(
                         fullscreen,
                         activated,
                         tiled,
+                        resizing,
                     }) => {
+                        fwd.set_window_resizing(window_id, resizing);
                         let _ = cmd_tx.send(CompositorCommand::ConfigureWindow {
                             window_id,
                             width,
@@ -1361,6 +1363,7 @@ async fn run_display_session(
                             fullscreen,
                             activated,
                             tiled,
+                            resizing,
                         });
                     }
                     Some(ControlMessage::DisplayScale { scale_factor }) => {
@@ -1885,6 +1888,12 @@ impl EventForwarder {
         }
     }
 
+    fn set_window_resizing(&self, window_id: WindowId, resizing: bool) {
+        if let Some(pipeline) = self.video_pipelines.get(&window_id) {
+            pipeline.set_resizing(resizing);
+        }
+    }
+
     /// Bring the client in line with `snapshot`: retract what it shows that no longer
     /// exists, then replay the snapshot (re-announcing what already exists is idempotent).
     async fn apply_snapshot(
@@ -2213,6 +2222,7 @@ impl EventForwarder {
                         fullscreen: false,
                         activated: true,
                         tiled: false,
+                        resizing: false,
                     },
                 )
                 .await?;
@@ -2415,6 +2425,7 @@ struct WindowVideoPipeline {
     latest_frame: Arc<Mutex<Option<RawVideoFrame>>>,
     notify: Arc<Notify>,
     ack_tx: watch::Sender<u64>,
+    resizing: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -2444,6 +2455,14 @@ impl WindowVideoPipeline {
             }
         });
     }
+
+    fn set_resizing(&self, resizing: bool) {
+        let was_resizing = self.resizing.swap(resizing, Ordering::Relaxed);
+        if was_resizing && !resizing {
+            // Wake the idle loop so pending lossless refinement arms right after a resize drag ends.
+            self.notify.notify_one();
+        }
+    }
 }
 
 fn spawn_window_video_pipeline(
@@ -2455,6 +2474,7 @@ fn spawn_window_video_pipeline(
     let latest_frame = Arc::new(Mutex::new(None));
     let notify = Arc::new(Notify::new());
     let (ack_tx, ack_rx) = watch::channel(0u64);
+    let resizing = Arc::new(AtomicBool::new(false));
     let task = tokio::spawn(run_window_video_pipeline(
         window_id,
         conn,
@@ -2463,11 +2483,13 @@ fn spawn_window_video_pipeline(
         latest_frame.clone(),
         notify.clone(),
         ack_rx,
+        resizing.clone(),
     ));
     WindowVideoPipeline {
         latest_frame,
         notify,
         ack_tx,
+        resizing,
         task,
     }
 }
@@ -2486,6 +2508,7 @@ async fn run_window_video_pipeline(
     latest_frame: Arc<Mutex<Option<RawVideoFrame>>>,
     notify: Arc<Notify>,
     mut ack_rx: watch::Receiver<u64>,
+    resizing: Arc<AtomicBool>,
 ) {
     let mut stream = match conn.open_uni().await {
         Ok(s) => s,
@@ -2539,9 +2562,10 @@ async fn run_window_video_pipeline(
                 refining_idle = false;
                 break;
             }
-            let needs_refresh = encoder
-                .as_ref()
-                .is_some_and(|e| e.has_pending_lossless_refresh())
+            let needs_refresh = !resizing.load(Ordering::Relaxed)
+                && encoder
+                    .as_ref()
+                    .is_some_and(|e| e.has_pending_lossless_refresh())
                 && last_dims.is_some();
             if needs_refresh && refining_idle {
                 do_idle_refresh = true;
@@ -2578,7 +2602,12 @@ async fn run_window_video_pipeline(
         let mut experienced_backpressure = false;
         let mut ack_timed_out = false;
         let ack_wait_start = Instant::now();
-        while in_flight_pts.len() >= MAX_IN_FLIGHT_FRAMES {
+        let max_in_flight = if resizing.load(Ordering::Relaxed) {
+            1
+        } else {
+            MAX_IN_FLIGHT_FRAMES
+        };
+        while in_flight_pts.len() >= max_in_flight {
             experienced_backpressure = true;
             match tokio::time::timeout(FRAME_ACK_TIMEOUT, ack_rx.changed()).await {
                 Ok(Ok(())) => {
@@ -2662,6 +2691,7 @@ async fn run_window_video_pipeline(
 
             // 4. Encode off the async runtime thread so control/input latency stays unaffected.
             let mut enc = encoder.take().unwrap();
+            enc.set_resizing(resizing.load(Ordering::Relaxed));
             let q = quality;
             let damage = if damage_valid {
                 raw.damage

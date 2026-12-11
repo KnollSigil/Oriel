@@ -39,6 +39,12 @@ impl WindowVideoEncoder {
         }
     }
 
+    pub fn set_resizing(&mut self, resizing: bool) {
+        if let Self::SmartTile(enc) = self {
+            enc.set_resizing(resizing);
+        }
+    }
+
     pub fn encode_frame(
         &mut self,
         width: u32,
