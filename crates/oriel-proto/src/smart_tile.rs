@@ -121,6 +121,14 @@ const MODE_FLAG_ALPHA: u8 = 1 << 7;
 /// Window after a tile's last change during which a subsequent change increments its motion streak.
 const MOTION_WINDOW: Duration = Duration::from_millis(220);
 
+/// Window after a dimension change during which a subsequent resize switches to lossy DCT intra
+/// keyframes so drag-resizing stays responsive on slower connections (refined losslessly when idle).
+const RESIZE_LOSSY_WINDOW: Duration = Duration::from_millis(600);
+
+/// Quality threshold at or below which even a single resize uses a lossy DCT intra keyframe
+/// (adaptive congestion control has already detected a slow/congested link).
+const RESIZE_CONGESTED_QUALITY: u8 = 68;
+
 /// Number of consecutive motion updates before an opaque tile switches to lossy DCT.
 const MOTION_STREAK_THRESHOLD: u8 = 2;
 
@@ -2007,6 +2015,8 @@ pub struct SmartTileEncoder {
     /// Consecutive full-screen (>= 80% dirty) frames with no scroll detected;
     /// throttles scroll probing to 1-in-8 frames during full-screen video playback.
     no_scroll_streak: u8,
+    /// Timestamp of the last window dimension change, used to detect active drag-resizing.
+    last_resize: Option<Instant>,
 }
 
 impl SmartTileEncoder {
@@ -2105,10 +2115,24 @@ impl SmartTileEncoder {
             self.vram_resident = false;
         }
 
+        let is_resize =
+            self.width != 0 && self.height != 0 && (width != self.width || height != self.height);
+        let rapid_resize = is_resize
+            && self
+                .last_resize
+                .is_some_and(|t| now.duration_since(t) <= RESIZE_LOSSY_WINDOW);
+        if is_resize {
+            self.last_resize = Some(now);
+        }
+
         let is_keyframe = width != self.width
             || height != self.height
             || self.ref_bgra.len() != expected_len
             || self.tiles.len() != total_tiles;
+
+        let quality = quality.clamp(20, 95);
+        let lossy_keyframe =
+            is_keyframe && is_resize && (rapid_resize || quality <= RESIZE_CONGESTED_QUALITY);
 
         if is_keyframe {
             self.width = width;
@@ -2119,8 +2143,10 @@ impl SmartTileEncoder {
             self.source_bgra.clear();
             self.tiles.clear();
             self.tiles.resize(total_tiles, TileTrack::default());
-            self.in_half_res = false;
-            self.in_quarter_res = false;
+            if !lossy_keyframe {
+                self.in_half_res = false;
+                self.in_quarter_res = false;
+            }
             self.no_scroll_streak = 0;
         }
 
@@ -2216,23 +2242,24 @@ impl SmartTileEncoder {
         let is_hidpi = width >= 1600 || height >= 1000;
         let full_screen_video =
             !is_keyframe && frame_mv.is_none() && dirty_tiles.len() * 2 >= total_tiles;
+        let allow_scaled_dct = massive_motion || lossy_keyframe;
+        let full_screen_lossy = full_screen_video || lossy_keyframe;
 
-        let quality = quality.clamp(20, 95);
         // Congestion-driven half-res (with hysteresis): keep uncongested scrolling at crisp full-res,
-        // and drop to half-res on full-screen HiDPI video or moderate congestion (`quality <= 56`).
-        if !is_hidpi || !massive_motion {
+        // and drop to half-res on full-screen HiDPI video, active resizes, or moderate congestion (`quality <= 56`).
+        if !is_hidpi || !allow_scaled_dct {
             self.in_half_res = false;
-        } else if quality <= 56 || (full_screen_video && quality <= 68) {
+        } else if quality <= 56 || (full_screen_lossy && quality <= 68) {
             self.in_half_res = true;
-        } else if quality >= 68 && !full_screen_video {
+        } else if quality >= 68 && !full_screen_lossy {
             self.in_half_res = false;
         }
         let prefer_half_res = self.in_half_res;
 
-        // Under sustained Wi-Fi congestion on large HiDPI video/motion frames, drop to 4x4 quarter-res
+        // Under sustained Wi-Fi congestion on large HiDPI video/motion/resize frames, drop to 4x4 quarter-res
         // DCT (6 blocks per 64x64 tile) with hysteresis (enter <= 28, exit >= 40) so we don't
         // oscillate across the quarter-res <-> half-res bandwidth cliff every few frames.
-        if !is_hidpi || !massive_motion {
+        if !is_hidpi || !allow_scaled_dct {
             self.in_quarter_res = false;
         } else if quality <= 28 {
             self.in_quarter_res = true;
@@ -2391,6 +2418,7 @@ impl SmartTileEncoder {
                                 tidx_offset,
                                 &items,
                                 is_keyframe,
+                                lossy_keyframe,
                                 massive_motion,
                                 prefer_half_res,
                                 prefer_quarter_res,
@@ -2431,6 +2459,7 @@ impl SmartTileEncoder {
                     0,
                     &dirty_tiles,
                     is_keyframe,
+                    lossy_keyframe,
                     massive_motion,
                     prefer_half_res,
                     prefer_quarter_res,
@@ -2532,6 +2561,16 @@ impl SmartTileEncoder {
         let total_tiles = cols * rows;
         let now = Instant::now();
 
+        let is_resize =
+            self.width != 0 && self.height != 0 && (width != self.width || height != self.height);
+        let rapid_resize = is_resize
+            && self
+                .last_resize
+                .is_some_and(|t| now.duration_since(t) <= RESIZE_LOSSY_WINDOW);
+        if is_resize {
+            self.last_resize = Some(now);
+        }
+
         let mut is_keyframe =
             width != self.width || height != self.height || self.tiles.len() != total_tiles;
 
@@ -2560,13 +2599,19 @@ impl SmartTileEncoder {
             }
         }
 
+        let quality = quality.clamp(20, 95);
+        let lossy_keyframe =
+            is_keyframe && is_resize && (rapid_resize || quality <= RESIZE_CONGESTED_QUALITY);
+
         if is_keyframe {
             self.width = width;
             self.height = height;
             self.tiles.clear();
             self.tiles.resize(total_tiles, TileTrack::default());
-            self.in_half_res = false;
-            self.in_quarter_res = false;
+            if !lossy_keyframe {
+                self.in_half_res = false;
+                self.in_quarter_res = false;
+            }
             self.no_scroll_streak = 0;
         }
         // Release any CPU-side full-frame buffers once VRAM-resident.
@@ -2662,18 +2707,19 @@ impl SmartTileEncoder {
         let is_hidpi = width >= 1600 || height >= 1000;
         let full_screen_video =
             !is_keyframe && frame_mv.is_none() && dirty_tiles.len() * 2 >= total_tiles;
+        let allow_scaled_dct = massive_motion || lossy_keyframe;
+        let full_screen_lossy = full_screen_video || lossy_keyframe;
 
-        let quality = quality.clamp(20, 95);
-        if !is_hidpi || !massive_motion {
+        if !is_hidpi || !allow_scaled_dct {
             self.in_half_res = false;
-        } else if quality <= 56 || (full_screen_video && quality <= 68) {
+        } else if quality <= 56 || (full_screen_lossy && quality <= 68) {
             self.in_half_res = true;
-        } else if quality >= 68 && !full_screen_video {
+        } else if quality >= 68 && !full_screen_lossy {
             self.in_half_res = false;
         }
         let prefer_half_res = self.in_half_res;
 
-        if !is_hidpi || !massive_motion {
+        if !is_hidpi || !allow_scaled_dct {
             self.in_quarter_res = false;
         } else if quality <= 28 {
             self.in_quarter_res = true;
@@ -2801,11 +2847,14 @@ impl SmartTileEncoder {
         for (i, &(_tx, _ty, x0, y0, tw, th, tidx, sflags, _solid_px)) in
             dirty_tiles.iter().enumerate()
         {
-            let wants_lossy = !is_keyframe
-                && i < num_changed
-                && (self.tiles[tidx].motion_streak >= MOTION_STREAK_THRESHOLD || massive_motion);
             let is_opaque = (sflags & vram::SCAN_FLAG_OPAQUE) != 0;
             let is_solid = (sflags & vram::SCAN_FLAG_SOLID) != 0;
+            let wants_lossy = if is_keyframe {
+                lossy_keyframe && !is_solid
+            } else {
+                i < num_changed
+                    && (self.tiles[tidx].motion_streak >= MOTION_STREAK_THRESHOLD || massive_motion)
+            };
 
             let mut cflags = 0u32;
             if wants_lossy {
@@ -2816,6 +2865,9 @@ impl SmartTileEncoder {
             }
             if is_solid {
                 cflags |= vram::CMD_FLAG_SOLID;
+            }
+            if is_keyframe {
+                cflags |= vram::CMD_FLAG_INTRA_ONLY;
             }
 
             let (batch_idx, extract_idx) = if wants_lossy && is_opaque {
@@ -3010,7 +3062,8 @@ impl SmartTileEncoder {
                             0,
                             0,
                             &[(tx, ty, 0, 0, tw, th, 0)],
-                            false,
+                            is_keyframe,
+                            lossy_keyframe,
                             massive_motion,
                             prefer_half_res,
                             prefer_quarter_res,
@@ -3670,6 +3723,7 @@ fn encode_tiles_with_gpu(
                         tidx_offset,
                         std::slice::from_ref(&item),
                         false,
+                        false,
                         massive_motion,
                         false,
                         false,
@@ -3819,6 +3873,7 @@ fn encode_tile_batch(
     tidx_offset: usize,
     items: &[(usize, usize, u32, u32, u32, u32, usize)],
     is_keyframe: bool,
+    lossy_keyframe: bool,
     massive_motion: bool,
     prefer_half_res: bool,
     prefer_quarter_res: bool,
@@ -3899,8 +3954,11 @@ fn encode_tile_batch(
             }
         }
 
-        let wants_lossy = !is_keyframe
-            && (tiles[local_tidx].motion_streak >= MOTION_STREAK_THRESHOLD || massive_motion);
+        let wants_lossy = if is_keyframe {
+            lossy_keyframe
+        } else {
+            tiles[local_tidx].motion_streak >= MOTION_STREAK_THRESHOLD || massive_motion
+        };
         let has_alpha = wants_lossy && !tile_is_opaque(cur_bgra, fb_w, x0, local_y0, tw, th);
         let alpha_flag = if has_alpha { MODE_FLAG_ALPHA } else { 0 };
 
@@ -3970,23 +4028,27 @@ fn encode_tile_batch(
                 &mut cur_qcb,
                 &mut cur_qcr,
             );
-            bgra_tile_to_ycbcr420_quarter(
-                pred_buf,
-                fb_w,
-                pred_x,
-                pred_y,
-                tw,
-                th,
-                &mut ref_qy,
-                &mut ref_qcb,
-                &mut ref_qcr,
-            );
+            if !is_keyframe {
+                bgra_tile_to_ycbcr420_quarter(
+                    pred_buf,
+                    fb_w,
+                    pred_x,
+                    pred_y,
+                    tw,
+                    th,
+                    &mut ref_qy,
+                    &mut ref_qcb,
+                    &mut ref_qcr,
+                );
+            }
             if has_alpha {
                 bgra_tile_to_alpha_quarter(cur_bgra, fb_w, x0, local_y0, tw, th, &mut cur_qa);
-                bgra_tile_to_alpha_quarter(pred_buf, fb_w, pred_x, pred_y, tw, th, &mut ref_qa);
+                if !is_keyframe {
+                    bgra_tile_to_alpha_quarter(pred_buf, fb_w, pred_x, pred_y, tw, th, &mut ref_qa);
+                }
             }
 
-            let use_inter = should_use_inter_tile_quarter(&cur_qy, &ref_qy);
+            let use_inter = !is_keyframe && should_use_inter_tile_quarter(&cur_qy, &ref_qy);
             let qw = (tw as usize).div_ceil(4);
             let qh = (th as usize).div_ceil(4);
             let luma_bx = qw.div_ceil(8);
@@ -4115,23 +4177,27 @@ fn encode_tile_batch(
                 &mut cur_hcb,
                 &mut cur_hcr,
             );
-            bgra_tile_to_ycbcr420_half(
-                pred_buf,
-                fb_w,
-                pred_x,
-                pred_y,
-                tw,
-                th,
-                &mut ref_hy,
-                &mut ref_hcb,
-                &mut ref_hcr,
-            );
+            if !is_keyframe {
+                bgra_tile_to_ycbcr420_half(
+                    pred_buf,
+                    fb_w,
+                    pred_x,
+                    pred_y,
+                    tw,
+                    th,
+                    &mut ref_hy,
+                    &mut ref_hcb,
+                    &mut ref_hcr,
+                );
+            }
             if has_alpha {
                 bgra_tile_to_alpha_half(cur_bgra, fb_w, x0, local_y0, tw, th, &mut cur_ha);
-                bgra_tile_to_alpha_half(pred_buf, fb_w, pred_x, pred_y, tw, th, &mut ref_ha);
+                if !is_keyframe {
+                    bgra_tile_to_alpha_half(pred_buf, fb_w, pred_x, pred_y, tw, th, &mut ref_ha);
+                }
             }
 
-            let use_inter = should_use_inter_tile_half(&cur_hy, &ref_hy);
+            let use_inter = !is_keyframe && should_use_inter_tile_half(&cur_hy, &ref_hy);
             let hw = (tw as usize).div_ceil(2);
             let hh = (th as usize).div_ceil(2);
             let luma_bx = hw.div_ceil(8);
@@ -4260,31 +4326,35 @@ fn encode_tile_batch(
                 &mut cur_cb,
                 &mut cur_cr,
             );
-            bgra_tile_to_ycbcr420_hpel(
-                pred_buf,
-                fb_w,
-                pred_x_hpel,
-                pred_y_hpel,
-                tw,
-                th,
-                &mut ref_y,
-                &mut ref_cb,
-                &mut ref_cr,
-            );
-            if has_alpha {
-                bgra_tile_to_alpha(cur_bgra, fb_w, x0, local_y0, tw, th, &mut cur_a);
-                bgra_tile_to_alpha_hpel(
+            if !is_keyframe {
+                bgra_tile_to_ycbcr420_hpel(
                     pred_buf,
                     fb_w,
                     pred_x_hpel,
                     pred_y_hpel,
                     tw,
                     th,
-                    &mut ref_a,
+                    &mut ref_y,
+                    &mut ref_cb,
+                    &mut ref_cr,
                 );
             }
+            if has_alpha {
+                bgra_tile_to_alpha(cur_bgra, fb_w, x0, local_y0, tw, th, &mut cur_a);
+                if !is_keyframe {
+                    bgra_tile_to_alpha_hpel(
+                        pred_buf,
+                        fb_w,
+                        pred_x_hpel,
+                        pred_y_hpel,
+                        tw,
+                        th,
+                        &mut ref_a,
+                    );
+                }
+            }
 
-            let use_inter = should_use_inter_tile(&cur_y, &ref_y);
+            let use_inter = !is_keyframe && should_use_inter_tile(&cur_y, &ref_y);
             let luma_bx = (tw as usize).div_ceil(8);
             let luma_by = (th as usize).div_ceil(8);
             let chroma_bx = ((tw as usize).div_ceil(2)).div_ceil(8);
@@ -8454,5 +8524,80 @@ mod tests {
                 "VRAM idle lossless refresh failed to converge bit-identically on {label}"
             );
         }
+    }
+
+    #[test]
+    fn lossy_resize_keyframes_shrink_bandwidth_and_refine_losslessly() {
+        let make_textured_frame = |w: u32, h: u32, seed: u32| -> Vec<u8> {
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = ((y * w + x) * 4) as usize;
+                    // Smooth gradients + fine texture so lossless is large while DCT compresses well.
+                    let wave = (((x + seed) * 3) ^ ((y + seed) * 5)) & 0x3F;
+                    buf[i] = ((x * 255 / w.max(1)) as u8).wrapping_add(wave as u8);
+                    buf[i + 1] = ((y * 255 / h.max(1)) as u8).wrapping_add((wave / 2) as u8);
+                    buf[i + 2] = (((x + y) * 127 / (w + h).max(1)) as u8).wrapping_add(30);
+                    buf[i + 3] = 255;
+                }
+            }
+            buf
+        };
+
+        // 1. Congested single resize (quality <= RESIZE_CONGESTED_QUALITY) immediately uses lossy DCT intra.
+        let mut enc = SmartTileEncoder::new();
+        let mut dec = SmartTileDecoder::new();
+        let f0 = make_textured_frame(320, 240, 0);
+        let p0 = enc.encode(320, 240, &f0, 80);
+        assert!(p0.is_keyframe && !p0.used_lossy);
+        assert_eq!(dec.decode(320, 240, &p0.payload).unwrap().as_slice(), f0.as_slice());
+
+        let f1 = make_textured_frame(384, 256, 7);
+        let p_congested = enc.encode(384, 256, &f1, 48);
+        assert!(p_congested.is_keyframe);
+        assert!(
+            p_congested.used_lossy,
+            "congested resize should use lossy DCT intra"
+        );
+        let dec1 = dec.decode(384, 256, &p_congested.payload).unwrap().to_vec();
+        assert_eq!(dec1.len(), f1.len());
+
+        // Compare payload size against a fresh lossless keyframe of the same frame.
+        let mut lossless_enc = SmartTileEncoder::new();
+        let p_lossless = lossless_enc.encode(384, 256, &f1, 80);
+        assert!(
+            p_congested.payload.len() * 2 < p_lossless.payload.len(),
+            "lossy resize keyframe ({} B) should be much smaller than lossless ({} B)",
+            p_congested.payload.len(),
+            p_lossless.payload.len()
+        );
+
+        // Idle lossless refresh must converge to bit-identical pixels.
+        assert!(enc.has_pending_lossless_refresh());
+        let mut latest = dec1;
+        while let Some(rpkt) = enc.encode_lossless_refresh(64, 512 * 1024) {
+            latest = dec.decode(384, 256, &rpkt.payload).unwrap().to_vec();
+        }
+        assert_eq!(latest, f1, "idle refresh after lossy resize must be bit-exact");
+
+        // 2. Rapid consecutive resizes even at high quality (80) switch to lossy DCT intra.
+        let mut enc2 = SmartTileEncoder::new();
+        let mut dec2 = SmartTileDecoder::new();
+        let a = make_textured_frame(256, 192, 1);
+        let b = make_textured_frame(320, 240, 2);
+        let c = make_textured_frame(384, 288, 3);
+        let pa = enc2.encode(256, 192, &a, 80);
+        let pb = enc2.encode(320, 240, &b, 80);
+        let pc = enc2.encode(384, 288, &c, 80);
+        assert!(!pa.used_lossy);
+        assert!(!pb.used_lossy, "first resize at high quality stays lossless");
+        assert!(pc.is_keyframe && pc.used_lossy, "rapid second resize becomes lossy");
+        let _ = dec2.decode(256, 192, &pa.payload).unwrap();
+        let _ = dec2.decode(320, 240, &pb.payload).unwrap();
+        let mut latest2 = dec2.decode(384, 288, &pc.payload).unwrap().to_vec();
+        while let Some(rpkt) = enc2.encode_lossless_refresh(64, 512 * 1024) {
+            latest2 = dec2.decode(384, 288, &rpkt.payload).unwrap().to_vec();
+        }
+        assert_eq!(latest2, c);
     }
 }

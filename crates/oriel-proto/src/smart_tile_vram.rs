@@ -39,6 +39,7 @@ pub const fn qblocks_words_per_tile(scale: u32) -> usize {
 pub const CMD_FLAG_WANTS_LOSSY: u32 = 1 << 0;
 pub const CMD_FLAG_OPAQUE: u32 = 1 << 1;
 pub const CMD_FLAG_SOLID: u32 = 1 << 2;
+pub const CMD_FLAG_INTRA_ONLY: u32 = 1 << 3;
 
 pub const MV_RESULT_SKIP: u32 = 1 << 31;
 
@@ -518,6 +519,7 @@ fn prepare_vram_tile_mvs(
     let wants_lossy = (cmd.flags & 1u) != 0u;
     let is_opaque = (cmd.flags & 2u) != 0u;
     let is_solid = (cmd.flags & 4u) != 0u;
+    let intra_only = (cmd.flags & 8u) != 0u;
     let is_gpu_lossy = wants_lossy && is_opaque;
 
     if (lane == 0u) {
@@ -752,7 +754,7 @@ fn prepare_vram_tile_mvs(
         if (is_gpu_lossy) {
             prep_descs[cmd.batch_idx] = VramTileDesc(
                 cmd.x0, cmd.y0, cmd.tw, cmd.th,
-                pred_x_h, pred_y_h, pred_from_prev, 1u,
+                pred_x_h, pred_y_h, pred_from_prev, select(1u, 0u, intra_only),
             );
         }
     }
