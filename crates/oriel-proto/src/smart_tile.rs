@@ -94,6 +94,10 @@ const FLAG_FRAME_MV: u8 = 1 << 1;
 /// At least one tile in this frame uses `MODE_FLAG_LOCAL_MV` against the previous reference frame,
 /// so the decoder must snapshot `bgra` before decoding tiles.
 const FLAG_PREV_REF: u8 = 1 << 2;
+/// Resize keyframe that preserves the 2D overlapping rectangle `(0..min_w, 0..min_h)` from the
+/// previous frame's reference buffer (zero-filling newly exposed right/bottom strips) so unchanged
+/// top-left tiles can be skipped (0 bytes) across window resizes.
+const FLAG_RESIZE_OVERLAP: u8 = 1 << 3;
 
 const MODE_LOSSLESS_RAW: u8 = 0;
 const MODE_LOSSLESS_XOR: u8 = 1;
@@ -1988,6 +1992,69 @@ pub struct SmartTilePacket {
     pub payload: Vec<u8>,
 }
 
+/// Resize a tightly-packed `BGRA` framebuffer from `(old_w, old_h)` to `(new_w, new_h)` while
+/// preserving the 2D overlapping rectangle `(0..old_w.min(new_w), 0..old_h.min(new_h))` and
+/// zero-filling any newly exposed right/bottom strips.
+fn resize_bgra_preserve_overlap(
+    old: &[u8],
+    old_w: u32,
+    old_h: u32,
+    new_w: u32,
+    new_h: u32,
+) -> Vec<u8> {
+    let expected_new = (new_w as usize) * (new_h as usize) * 4;
+    let mut out = vec![0u8; expected_new];
+    let expected_old = (old_w as usize) * (old_h as usize) * 4;
+    if old_w == 0 || old_h == 0 || old.len() != expected_old {
+        return out;
+    }
+    let copy_row_bytes = (old_w.min(new_w) as usize) * 4;
+    let copy_h = old_h.min(new_h) as usize;
+    let old_stride = (old_w as usize) * 4;
+    let new_stride = (new_w as usize) * 4;
+    for y in 0..copy_h {
+        let src = y * old_stride;
+        let dst = y * new_stride;
+        out[dst..dst + copy_row_bytes].copy_from_slice(&old[src..src + copy_row_bytes]);
+    }
+    out
+}
+
+/// Remap per-tile tracking state across a resize that preserves `(0..old_w, 0..old_h)`.
+/// Only tiles lying completely inside the previous bounds keep their prior tracking state;
+/// edge/newly-exposed tiles reset to default so they are compared cleanly against `ref_bgra`.
+fn remap_tiles_preserve_overlap(
+    old: &[TileTrack],
+    old_w: u32,
+    old_h: u32,
+    new_w: u32,
+    new_h: u32,
+) -> Vec<TileTrack> {
+    let old_cols = old_w.div_ceil(TILE_SIZE) as usize;
+    let old_rows = old_h.div_ceil(TILE_SIZE) as usize;
+    let new_cols = new_w.div_ceil(TILE_SIZE) as usize;
+    let new_rows = new_h.div_ceil(TILE_SIZE) as usize;
+    let mut out = vec![TileTrack::default(); new_cols * new_rows];
+    if old.len() != old_cols * old_rows {
+        return out;
+    }
+    for ty in 0..new_rows {
+        let y0 = (ty as u32) * TILE_SIZE;
+        let th = (new_h - y0).min(TILE_SIZE);
+        if ty >= old_rows || y0 + th > old_h {
+            continue;
+        }
+        for tx in 0..new_cols {
+            let x0 = (tx as u32) * TILE_SIZE;
+            let tw = (new_w - x0).min(TILE_SIZE);
+            if tx < old_cols && x0 + tw <= old_w {
+                out[ty * new_cols + tx] = old[ty * old_cols + tx];
+            }
+        }
+    }
+    out
+}
+
 /// Per-window adaptive `SmartTile` encoder.
 #[derive(Default)]
 pub struct SmartTileEncoder {
@@ -2115,8 +2182,10 @@ impl SmartTileEncoder {
             self.vram_resident = false;
         }
 
+        let old_w = self.width;
+        let old_h = self.height;
         let is_resize =
-            self.width != 0 && self.height != 0 && (width != self.width || height != self.height);
+            old_w != 0 && old_h != 0 && (width != old_w || height != old_h);
         let rapid_resize = is_resize
             && self
                 .last_resize
@@ -2125,8 +2194,8 @@ impl SmartTileEncoder {
             self.last_resize = Some(now);
         }
 
-        let is_keyframe = width != self.width
-            || height != self.height
+        let is_keyframe = width != old_w
+            || height != old_h
             || self.ref_bgra.len() != expected_len
             || self.tiles.len() != total_tiles;
 
@@ -2134,15 +2203,38 @@ impl SmartTileEncoder {
         let lossy_keyframe =
             is_keyframe && is_resize && (rapid_resize || quality <= RESIZE_CONGESTED_QUALITY);
 
+        let old_expected_len = (old_w as usize) * (old_h as usize) * 4;
+        let preserve_overlap = is_resize
+            && !self.vram_resident
+            && self.ref_bgra.len() == old_expected_len;
+
         if is_keyframe {
             self.width = width;
             self.height = height;
             self.vram_resident = false;
-            self.ref_bgra.resize(expected_len, 0);
+            if preserve_overlap {
+                self.ref_bgra =
+                    resize_bgra_preserve_overlap(&self.ref_bgra, old_w, old_h, width, height);
+                if self.source_bgra.len() == old_expected_len {
+                    self.source_bgra = resize_bgra_preserve_overlap(
+                        &self.source_bgra,
+                        old_w,
+                        old_h,
+                        width,
+                        height,
+                    );
+                } else {
+                    self.source_bgra.clear();
+                }
+                self.tiles =
+                    remap_tiles_preserve_overlap(&self.tiles, old_w, old_h, width, height);
+            } else {
+                self.ref_bgra.resize(expected_len, 0);
+                self.source_bgra.clear();
+                self.tiles.clear();
+                self.tiles.resize(total_tiles, TileTrack::default());
+            }
             self.prev_ref_bgra.clear();
-            self.source_bgra.clear();
-            self.tiles.clear();
-            self.tiles.resize(total_tiles, TileTrack::default());
             if !lossy_keyframe {
                 self.in_half_res = false;
                 self.in_quarter_res = false;
@@ -2151,10 +2243,11 @@ impl SmartTileEncoder {
         }
 
         // 1. Identify dirty 64x64 tiles and update per-tile motion streaks.
-        let source_valid = !is_keyframe && self.source_bgra.len() == expected_len;
+        let source_valid = (!is_keyframe || preserve_overlap) && self.source_bgra.len() == expected_len;
         let damaged = damage
             .filter(|_| !is_keyframe)
             .map(|rects| damaged_tile_mask(rects, width, height, cols, rows));
+        let force_all_dirty = is_keyframe && !preserve_overlap;
         let mut dirty_tiles = Vec::new();
         for ty in 0..rows {
             let y0 = (ty as u32) * TILE_SIZE;
@@ -2173,7 +2266,7 @@ impl SmartTileEncoder {
                     &self.ref_bgra
                 };
                 let maybe_changed = damaged.as_ref().is_none_or(|mask| mask[tidx]);
-                let dirty = is_keyframe
+                let dirty = force_all_dirty
                     || (maybe_changed && !tile_equals(cmp_base, bgra, width, x0, y0, tw, th));
                 if dirty {
                     let tr = &mut self.tiles[tidx];
@@ -2276,6 +2369,9 @@ impl SmartTileEncoder {
         let mut flags = 0u8;
         if is_keyframe {
             flags |= FLAG_KEYFRAME;
+        }
+        if preserve_overlap {
+            flags |= FLAG_RESIZE_OVERLAP;
         }
         if frame_mv.is_some() {
             flags |= FLAG_FRAME_MV;
@@ -2561,8 +2657,9 @@ impl SmartTileEncoder {
         let total_tiles = cols * rows;
         let now = Instant::now();
 
-        let is_resize =
-            self.width != 0 && self.height != 0 && (width != self.width || height != self.height);
+        let old_w = self.width;
+        let old_h = self.height;
+        let is_resize = old_w != 0 && old_h != 0 && (width != old_w || height != old_h);
         let rapid_resize = is_resize
             && self
                 .last_resize
@@ -2572,7 +2669,7 @@ impl SmartTileEncoder {
         }
 
         let mut is_keyframe =
-            width != self.width || height != self.height || self.tiles.len() != total_tiles;
+            width != old_w || height != old_h || self.tiles.len() != total_tiles;
 
         // `cur_buf` only holds the previous frame's source if the last frame was VRAM-encoded too.
         let cur_holds_prev_source = self.vram_resident;
@@ -2603,11 +2700,24 @@ impl SmartTileEncoder {
         let lossy_keyframe =
             is_keyframe && is_resize && (rapid_resize || quality <= RESIZE_CONGESTED_QUALITY);
 
+        let preserve_overlap = is_resize
+            && self.vram_resident
+            && self
+                .vram_state
+                .as_mut()
+                .unwrap()
+                .resize_preserve_overlap(width, height);
+
         if is_keyframe {
             self.width = width;
             self.height = height;
-            self.tiles.clear();
-            self.tiles.resize(total_tiles, TileTrack::default());
+            if preserve_overlap {
+                self.tiles =
+                    remap_tiles_preserve_overlap(&self.tiles, old_w, old_h, width, height);
+            } else {
+                self.tiles.clear();
+                self.tiles.resize(total_tiles, TileTrack::default());
+            }
             if !lossy_keyframe {
                 self.in_half_res = false;
                 self.in_quarter_res = false;
@@ -2629,12 +2739,13 @@ impl SmartTileEncoder {
         let probe_scroll =
             !is_keyframe && (self.no_scroll_streak < 3 || self.no_scroll_streak >= 10);
         let enable_fast_ui = !is_keyframe && !self.in_half_res && !self.in_quarter_res;
+        let force_all_dirty = is_keyframe && !preserve_overlap;
 
         let Some((scan_words_slice, gpu_scroll_mv, fast_extract_slice)) = self
             .vram_state
             .as_mut()
             .unwrap()
-            .ingest_and_scan(frame, is_keyframe, probe_scroll, enable_fast_ui)
+            .ingest_and_scan(frame, force_all_dirty, probe_scroll, enable_fast_ui)
         else {
             self.vram_resident = false;
             let cpu_bgra = frame
@@ -2659,7 +2770,7 @@ impl SmartTileEncoder {
                 } else {
                     vram::SCAN_FLAG_DIRTY
                 };
-                let dirty = is_keyframe || (flags & dirty_flag) != 0;
+                let dirty = force_all_dirty || (flags & dirty_flag) != 0;
                 if dirty {
                     let tr = &mut self.tiles[tidx];
                     if is_keyframe {
@@ -2761,6 +2872,9 @@ impl SmartTileEncoder {
         let mut pkt_flags = 0u8;
         if is_keyframe {
             pkt_flags |= FLAG_KEYFRAME;
+        }
+        if preserve_overlap {
+            pkt_flags |= FLAG_RESIZE_OVERLAP;
         }
         if frame_mv.is_some() {
             pkt_flags |= FLAG_FRAME_MV;
@@ -5416,9 +5530,18 @@ impl SmartTileDecoder {
             || height != self.height
             || bgra_mut.len() != expected_len;
         if full_damage {
+            let preserve_overlap = (flags & FLAG_RESIZE_OVERLAP) != 0
+                && self.width > 0
+                && self.height > 0
+                && bgra_mut.len() == (self.width as usize) * (self.height as usize) * 4;
+            if preserve_overlap {
+                *bgra_mut =
+                    resize_bgra_preserve_overlap(bgra_mut, self.width, self.height, width, height);
+            } else {
+                bgra_mut.resize(expected_len, 0);
+            }
             self.width = width;
             self.height = height;
-            bgra_mut.resize(expected_len, 0);
         }
 
         let mut damage = Vec::new();
@@ -8599,5 +8722,68 @@ mod tests {
             latest2 = dec2.decode(384, 288, &rpkt.payload).unwrap().to_vec();
         }
         assert_eq!(latest2, c);
+    }
+
+    #[test]
+    fn resize_preserves_unchanged_2d_overlap_on_grow_and_shrink() {
+        // Generate a deterministic textured canvas so cropping/expanding preserves exact top-left pixels.
+        let sample_canvas = |w: u32, h: u32| -> Vec<u8> {
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = ((y * w + x) * 4) as usize;
+                    buf[i] = ((x * 7 + y * 3) & 0xFF) as u8;
+                    buf[i + 1] = ((x * 5 ^ y * 11) & 0xFF) as u8;
+                    buf[i + 2] = ((x + y * 13) & 0xFF) as u8;
+                    buf[i + 3] = 255;
+                }
+            }
+            buf
+        };
+
+        let mut enc = SmartTileEncoder::new();
+        let mut dec = SmartTileDecoder::new();
+
+        // Initial 256x192 (4x3 = 12 tiles)
+        let f0 = sample_canvas(256, 192);
+        let p0 = enc.encode(256, 192, &f0, 80);
+        assert_eq!(p0.dirty_tiles, 12);
+        assert_eq!(dec.decode(256, 192, &p0.payload).unwrap().as_slice(), f0.as_slice());
+
+        // Grow to 320x256 (5x4 = 20 tiles): top-left 12 tiles are identical -> only 8 new tiles sent!
+        let f1 = sample_canvas(320, 256);
+        let p1 = enc.encode(320, 256, &f1, 80);
+        assert!(p1.is_keyframe);
+        assert_eq!(
+            p1.dirty_tiles, 8,
+            "unchanged top-left 4x3 tiles should be skipped on grow"
+        );
+        assert_eq!(dec.decode(320, 256, &p1.payload).unwrap().as_slice(), f1.as_slice());
+
+        // Shrink to 200x150 (non-64-aligned, 4x3 = 12 tiles): every remaining pixel is unchanged -> 0 dirty tiles!
+        let f2 = sample_canvas(200, 150);
+        let p2 = enc.encode(200, 150, &f2, 80);
+        assert!(p2.is_keyframe);
+        assert_eq!(
+            p2.dirty_tiles, 0,
+            "shrinking to an unchanged top-left crop should send 0 tiles"
+        );
+        assert_eq!(dec.decode(200, 150, &p2.payload).unwrap().as_slice(), f2.as_slice());
+
+        // Grow back from non-64-aligned 200x150 to 270x200 (5x4 = 20 tiles) at congested Q=45:
+        // top-left 3x2 = 6 full tiles inside (0..200, 0..150) are unchanged and skipped,
+        // while newly exposed + partial edge tiles are lossy DCT intra and refine bit-identically.
+        let f3 = sample_canvas(270, 200);
+        let p3 = enc.encode(270, 200, &f3, 45);
+        assert!(p3.is_keyframe && p3.used_lossy);
+        assert_eq!(
+            p3.dirty_tiles, 14,
+            "only newly exposed and partial edge tiles (20 - 6 = 14) should be sent"
+        );
+        let mut latest = dec.decode(270, 200, &p3.payload).unwrap().to_vec();
+        while let Some(rpkt) = enc.encode_lossless_refresh(64, 512 * 1024) {
+            latest = dec.decode(270, 200, &rpkt.payload).unwrap().to_vec();
+        }
+        assert_eq!(latest, f3, "idle refresh after overlap-preserving lossy resize must be bit-exact");
     }
 }

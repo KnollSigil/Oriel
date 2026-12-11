@@ -2538,6 +2538,80 @@ impl VramWindowState {
         true
     }
 
+    /// Resize VRAM `ref_buf` and `cur_buf` from `(self.width, self.height)` to `(new_w, new_h)`
+    /// while preserving the 2D overlapping rectangle `(0..min_w, 0..min_h)` and zero-filling any
+    /// newly exposed right/bottom strips. Returns `false` if there is no prior VRAM frame to preserve.
+    pub fn resize_preserve_overlap(&mut self, new_w: u32, new_h: u32) -> bool {
+        if self.width == 0 || self.height == 0 || new_w == 0 || new_h == 0 {
+            return false;
+        }
+        if self.width == new_w && self.height == new_h {
+            return self.ref_buf.is_some() && self.cur_buf.is_some();
+        }
+        let (Some(old_ref), Some(old_cur)) = (self.ref_buf.clone(), self.cur_buf.clone()) else {
+            return false;
+        };
+        let old_w = self.width;
+        let old_h = self.height;
+        if !self.ensure_dimensions(new_w, new_h) {
+            return false;
+        }
+        let (Some(new_ref), Some(new_cur), Some(scratch)) = (
+            self.ref_buf.as_ref(),
+            self.cur_buf.as_ref(),
+            self.prev_ref_buf.as_ref(),
+        ) else {
+            return false;
+        };
+
+        let copy_row_bytes = (old_w.min(new_w) as u64) * 4;
+        let copy_h = old_h.min(new_h) as u64;
+        let old_stride = (old_w as u64) * 4;
+        let new_stride = (new_w as u64) * 4;
+        let old_bytes = old_stride * (old_h as u64);
+        let new_bytes = new_stride * (new_h as u64);
+
+        let dev = self.engine.device();
+        let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("vram_resize_overlap_enc"),
+        });
+
+        let copy_2d = |enc: &mut wgpu::CommandEncoder,
+                       old_buf: &wgpu::Buffer,
+                       new_buf: &wgpu::Buffer,
+                       scratch: &wgpu::Buffer| {
+            if old_buf == new_buf {
+                enc.copy_buffer_to_buffer(old_buf, 0, scratch, 0, old_bytes);
+                enc.clear_buffer(new_buf, 0, Some(new_bytes));
+                for y in 0..copy_h {
+                    enc.copy_buffer_to_buffer(
+                        scratch,
+                        y * old_stride,
+                        new_buf,
+                        y * new_stride,
+                        copy_row_bytes,
+                    );
+                }
+            } else {
+                enc.clear_buffer(new_buf, 0, Some(new_bytes));
+                for y in 0..copy_h {
+                    enc.copy_buffer_to_buffer(
+                        old_buf,
+                        y * old_stride,
+                        new_buf,
+                        y * new_stride,
+                        copy_row_bytes,
+                    );
+                }
+            }
+        };
+
+        copy_2d(&mut enc, &old_ref, new_ref, scratch);
+        copy_2d(&mut enc, &old_cur, new_cur, scratch);
+        self.engine.queue().submit(Some(enc.finish()));
+        true
+    }
+
     /// Upload CPU `ref_bgra` into VRAM `ref_buf` (used only if switching from `wl_shm` to `dmabuf`).
     pub fn upload_ref_bgra(&mut self, width: u32, height: u32, ref_bgra: &[u8]) -> bool {
         if !self.ensure_dimensions(width, height) {
