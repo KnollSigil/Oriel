@@ -250,6 +250,8 @@ pub fn pty_tunnel_socket_path(session_key: &str) -> Result<PathBuf> {
 enum BridgeOutcome {
     /// Remote shell exited cleanly with this exit code (or user closed tab).
     Exited(i32),
+    /// Server intentionally detached this terminal stream (keeping the remote PTY alive).
+    Detached,
     /// Server rejected attach because another terminal is already attached to this PTY.
     Busy,
     /// Transport dropped unexpectedly; caller may reconnect with `pty_id`.
@@ -312,6 +314,9 @@ where
                         *received_bytes = received_bytes.saturating_add(bytes.len() as u64);
                         let _ = stdout.write_all(&bytes);
                         let _ = stdout.flush();
+                    }
+                    Ok(Some(PtyMessage::Detached)) => {
+                        return BridgeOutcome::Detached;
                     }
                     Ok(Some(PtyMessage::Exit(code))) => {
                         return BridgeOutcome::Exited(code);
@@ -377,6 +382,7 @@ pub async fn run_pty_attach(
         oriel_proto::ClientRole::PtyOnly,
         false,
         1.0,
+        false,
     )
     .await?;
 
@@ -406,6 +412,7 @@ pub async fn run_pty_attach(
     .await
     {
         BridgeOutcome::Exited(code) => Ok(code),
+        BridgeOutcome::Detached => Ok(0),
         BridgeOutcome::Busy => {
             drop(_raw_guard);
             eprintln!("oriel: PTY is already attached to another terminal");
@@ -478,6 +485,7 @@ pub async fn run_pty_attach_socket(
 
         match outcome {
             BridgeOutcome::Exited(code) => return Ok(code),
+            BridgeOutcome::Detached => return Ok(0),
             BridgeOutcome::Busy => {
                 if !ever_attached {
                     // Fresh terminal trying to attach to an already-attached PTY: reject immediately.

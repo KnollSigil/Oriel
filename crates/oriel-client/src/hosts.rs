@@ -172,6 +172,10 @@ pub struct HostProfile {
     pub max_scale: Option<RenderScaleCap>,
     #[serde(default)]
     pub session_mode: SessionMode,
+    /// When `true`, existing remote GUI windows start detached on connect until
+    /// explicitly attached from the launcher.
+    #[serde(default)]
+    pub start_detached: bool,
 }
 
 fn default_true() -> bool {

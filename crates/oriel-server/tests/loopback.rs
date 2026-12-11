@@ -77,6 +77,13 @@ fn run_fake_compositor(
                     let _ = reply.send(window_events());
                     let _ = event_tx.send(CompositorEvent::SnapshotTaken { sync_id });
                 }
+                channel::Event::Msg(CompositorCommand::SnapshotWindow { window_id, reply }) => {
+                    if window_id == WINDOW {
+                        let _ = reply.send(window_events());
+                    } else {
+                        let _ = reply.send(Vec::new());
+                    }
+                }
                 channel::Event::Msg(_) => {}
                 channel::Event::Closed => *closed = true,
             })
@@ -155,6 +162,7 @@ async fn auth(server: &TestServer, token: String) -> anyhow::Result<quinn::Conne
         ClientRole::PtyOnly,
         false,
         1.0,
+        false,
     )
     .await
     .map(|(conn, ..)| conn)
@@ -172,6 +180,7 @@ async fn client_sees_the_window_and_its_frame() {
         server.token(None),
         false,
         1.0,
+        false,
         ui_tx,
         ctrl_rx,
         None,
@@ -266,6 +275,7 @@ async fn wrong_server_certificate_is_refused() {
         ClientRole::PtyOnly,
         false,
         1.0,
+        false,
     )
     .await;
     assert!(
@@ -468,6 +478,7 @@ async fn rejected_peers_that_never_read_the_rejection_time_out() {
             supported_codecs: Vec::new(),
             enable_audio_bridge: false,
             initial_scale: 1.0,
+            start_detached: false,
         },
     )
     .await
@@ -598,4 +609,364 @@ async fn sources_holding_equally_many_are_evicted_oldest_first() {
     for (conn, _) in &others {
         assert!(conn.close_reason().is_none(), "a newer peer was evicted");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn window_detach_and_attach_roundtrip() {
+    use oriel_client::quic::LauncherNetEvent;
+    use oriel_proto::ControlMessage;
+
+    let server = start_server(AuthLimits::default()).await;
+    let (ui_tx, ui_rx) = create_ui_channel();
+    let (events, frames) = ui_rx.into_headless();
+    let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+    let (net_tx, mut net_rx) = mpsc::unbounded_channel();
+    let client = tokio::spawn(oriel_client::quic::run_client(
+        server.addr,
+        server.fingerprint.clone(),
+        server.token(None),
+        false,
+        1.0,
+        false,
+        ui_tx,
+        ctrl_rx,
+        Some(net_tx),
+        None,
+    ));
+
+    // Wait for initial window creation + frame (drain mailbox just like the real UI loop).
+    let events = tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_created = false;
+        while Instant::now() < deadline {
+            match events.recv_timeout(Duration::from_millis(100)) {
+                Ok(ClientUiEvent::WindowCreated { window_id, .. }) if window_id == WINDOW => {
+                    saw_created = true;
+                }
+                Ok(ClientUiEvent::FrameReady { window_id })
+                    if window_id == WINDOW && saw_created =>
+                {
+                    return Some(events);
+                }
+                _ => {}
+            }
+        }
+        None
+    })
+    .await
+    .unwrap()
+    .expect("initial window and frame did not arrive");
+    let _ = frames.take(WINDOW);
+
+    // Detach the window: client should close the local window and learn it is detached.
+    ctrl_tx
+        .send(ControlMessage::DetachWindow { window_id: WINDOW })
+        .unwrap();
+
+    let events = tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(ClientUiEvent::WindowClosed { window_id }) =
+                events.recv_timeout(Duration::from_millis(100))
+            {
+                if window_id == WINDOW {
+                    return Some(events);
+                }
+            }
+        }
+        None
+    })
+    .await
+    .unwrap()
+    .expect("local window did not close on detach");
+    let _ = frames.take(WINDOW);
+
+    let mut saw_detached = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(Some(LauncherNetEvent::WindowDetached {
+            window_id,
+            detached: true,
+        })) = tokio::time::timeout(Duration::from_millis(200), net_rx.recv()).await
+        {
+            if window_id == WINDOW {
+                saw_detached = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_detached, "did not receive WindowDetached(true)");
+
+    // Reattach the window: client should recreate it and receive a fresh frame.
+    ctrl_tx
+        .send(ControlMessage::AttachWindow { window_id: WINDOW })
+        .unwrap();
+
+    let mut saw_attached = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(Some(LauncherNetEvent::WindowDetached {
+            window_id,
+            detached: false,
+        })) = tokio::time::timeout(Duration::from_millis(200), net_rx.recv()).await
+        {
+            if window_id == WINDOW {
+                saw_attached = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_attached, "did not receive WindowDetached(false)");
+
+    let recreated = tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_created = false;
+        while Instant::now() < deadline {
+            match events.recv_timeout(Duration::from_millis(100)) {
+                Ok(ClientUiEvent::WindowCreated { window_id, .. }) if window_id == WINDOW => {
+                    saw_created = true;
+                }
+                Ok(ClientUiEvent::FrameReady { window_id })
+                    if window_id == WINDOW && saw_created =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    assert!(recreated, "window did not recreate and paint after attach");
+
+    client.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn start_detached_hides_existing_windows_and_persists_across_reconnect() {
+    use oriel_client::quic::LauncherNetEvent;
+    use oriel_proto::ControlMessage;
+
+    let server = start_server(AuthLimits::default()).await;
+
+    // 1. Connect with start_detached = true: WINDOW must be reported detached and not created.
+    let (ui_tx, ui_rx) = create_ui_channel();
+    let (events, _frames) = ui_rx.into_headless();
+    let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+    let (net_tx, mut net_rx) = mpsc::unbounded_channel();
+    let client1 = tokio::spawn(oriel_client::quic::run_client(
+        server.addr,
+        server.fingerprint.clone(),
+        server.token(None),
+        false,
+        1.0,
+        true,
+        ui_tx,
+        ctrl_rx,
+        Some(net_tx),
+        None,
+    ));
+
+    let mut saw_detached = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(Some(LauncherNetEvent::WindowDetached {
+            window_id,
+            detached: true,
+        })) = tokio::time::timeout(Duration::from_millis(200), net_rx.recv()).await
+        {
+            if window_id == WINDOW {
+                saw_detached = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_detached,
+        "start_detached did not report existing window as detached"
+    );
+
+    // Ensure no WindowCreated was sent while detached.
+    let unexpected_create = tokio::task::spawn_blocking(move || {
+        while let Ok(ev) = events.recv_timeout(Duration::from_millis(200)) {
+            if matches!(ev, ClientUiEvent::WindowCreated { window_id, .. } if window_id == WINDOW)
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    assert!(
+        !unexpected_create,
+        "WindowCreated was sent despite start_detached=true"
+    );
+
+    drop(ctrl_tx);
+    client1.abort();
+
+    // 2. Reconnect with start_detached = false: server remembers WINDOW is detached.
+    let (ui_tx2, ui_rx2) = create_ui_channel();
+    let (events2, _frames2) = ui_rx2.into_headless();
+    let (ctrl_tx2, ctrl_rx2) = mpsc::unbounded_channel();
+    let (net_tx2, mut net_rx2) = mpsc::unbounded_channel();
+    let client2 = tokio::spawn(oriel_client::quic::run_client(
+        server.addr,
+        server.fingerprint.clone(),
+        server.token(None),
+        false,
+        1.0,
+        false,
+        ui_tx2,
+        ctrl_rx2,
+        Some(net_tx2),
+        None,
+    ));
+
+    let mut still_detached = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(Some(LauncherNetEvent::WindowDetached {
+            window_id,
+            detached: true,
+        })) = tokio::time::timeout(Duration::from_millis(200), net_rx2.recv()).await
+        {
+            if window_id == WINDOW {
+                still_detached = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        still_detached,
+        "server did not preserve detached window across reconnect"
+    );
+
+    // Attach it now and verify it appears.
+    ctrl_tx2
+        .send(ControlMessage::AttachWindow { window_id: WINDOW })
+        .unwrap();
+    let appeared = tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(ClientUiEvent::WindowCreated { window_id, .. }) =
+                events2.recv_timeout(Duration::from_millis(100))
+            {
+                if window_id == WINDOW {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    assert!(appeared, "detached window did not appear after AttachWindow");
+
+    client2.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn detach_pty_sends_detached_and_allows_reattach() {
+    use oriel_proto::{
+        read_pty_message, write_bidi_stream_header, write_control_message, BidiStreamHeader,
+        ControlMessage, PtyMessage,
+    };
+
+    let server = start_server(AuthLimits::default()).await;
+    let (conn, mut ctrl_send, _ctrl_recv, _codec) = oriel_client::quic::connect_and_auth(
+        server.addr,
+        server.fingerprint.clone(),
+        server.token(None),
+        ClientRole::Display,
+        false,
+        1.0,
+        false,
+    )
+    .await
+    .unwrap();
+
+    // Spawn a persistent remote PTY running a sleeping shell.
+    let (mut pty_send, mut pty_recv) = conn.open_bi().await.unwrap();
+    write_bidi_stream_header(
+        &mut pty_send,
+        &BidiStreamHeader::Pty {
+            pty_id: None,
+            resume_offset: 0,
+            cols: 80,
+            rows: 24,
+            command: Some("sleep 30".into()),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (pty_id, stream_offset) = match tokio::time::timeout(
+        Duration::from_secs(5),
+        read_pty_message(&mut pty_recv),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    {
+        Some(PtyMessage::Attached {
+            pty_id,
+            stream_offset,
+        }) => (pty_id, stream_offset),
+        other => panic!("expected PtyMessage::Attached, got {other:?}"),
+    };
+
+    // Request intentional detach over the display control stream.
+    write_control_message(&mut ctrl_send, &ControlMessage::DetachPty { pty_id })
+        .await
+        .unwrap();
+
+    // The PTY stream should receive PtyMessage::Detached (not Exit).
+    let mut got_detached = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(2), read_pty_message(&mut pty_recv)).await {
+            Ok(Ok(Some(PtyMessage::Detached))) => {
+                got_detached = true;
+                break;
+            }
+            Ok(Ok(Some(PtyMessage::Data(_)))) => continue,
+            other => panic!("expected PtyMessage::Detached, got {other:?}"),
+        }
+    }
+    assert!(got_detached, "PTY stream did not receive PtyMessage::Detached");
+
+    // Reattach to the same PTY id and verify the remote shell is still alive.
+    let (mut pty_send2, mut pty_recv2) = conn.open_bi().await.unwrap();
+    write_bidi_stream_header(
+        &mut pty_send2,
+        &BidiStreamHeader::Pty {
+            pty_id: Some(pty_id),
+            resume_offset: stream_offset,
+            cols: 80,
+            rows: 24,
+            command: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    match tokio::time::timeout(Duration::from_secs(5), read_pty_message(&mut pty_recv2))
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        Some(PtyMessage::Attached {
+            pty_id: reattached_id,
+            ..
+        }) => assert_eq!(reattached_id, pty_id),
+        other => panic!("expected reattach PtyMessage::Attached, got {other:?}"),
+    }
+
+    // Clean up the remote PTY.
+    oriel_proto::write_pty_message(&mut pty_send2, &PtyMessage::Close)
+        .await
+        .unwrap();
 }

@@ -1241,11 +1241,16 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
                     .hexpand(true)
                     .ellipsize(gtk::pango::EllipsizeMode::End)
                     .build();
+                let is_detached = sess.is_program_detached(prog);
                 let state_lbl = gtk::Label::builder()
-                    .label(match prog.state {
-                        LaunchState::Launching => "Launching",
-                        LaunchState::Running => "Running",
-                        LaunchState::Exited(_) => "Exited",
+                    .label(if is_detached {
+                        "Detached"
+                    } else {
+                        match prog.state {
+                            LaunchState::Launching => "Launching",
+                            LaunchState::Running => "Running",
+                            LaunchState::Exited(_) => "Exited",
+                        }
                     })
                     .css_classes(["dim-label", "caption"])
                     .build();
@@ -1261,26 +1266,74 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
                 row.append(&rate_lbl);
                 row.append(&state_lbl);
 
-                if prog.is_detached_pty() && sess.status == ConnStatus::Connected {
-                    let reattach_btn = gtk::Button::builder()
-                        .icon_name("utilities-terminal-symbolic")
-                        .tooltip_text("Reattach detached terminal")
-                        .css_classes(["flat"])
-                        .build();
-                    let state_c = Rc::clone(&state);
-                    let toasts = toasts.clone();
-                    let target_c = target.to_string();
-                    let launch_id = prog.launch_id;
-                    reattach_btn.connect_clicked(move |_| {
-                        let res = state_c
-                            .borrow()
-                            .sessions
-                            .reattach_terminal(&target_c, launch_id);
-                        if let Err(err) = res {
-                            show_toast(&toasts, &format!("Couldn't reattach the terminal: {err}"));
-                        }
-                    });
-                    row.append(&reattach_btn);
+                if sess.status == ConnStatus::Connected {
+                    if prog.is_detached_pty() {
+                        let reattach_btn = gtk::Button::builder()
+                            .icon_name("utilities-terminal-symbolic")
+                            .tooltip_text("Attach detached terminal")
+                            .css_classes(["flat"])
+                            .build();
+                        let state_c = Rc::clone(&state);
+                        let toasts = toasts.clone();
+                        let target_c = target.to_string();
+                        let launch_id = prog.launch_id;
+                        reattach_btn.connect_clicked(move |_| {
+                            let res = state_c
+                                .borrow()
+                                .sessions
+                                .reattach_terminal(&target_c, launch_id);
+                            if let Err(err) = res {
+                                show_toast(
+                                    &toasts,
+                                    &format!("Couldn't attach the terminal: {err}"),
+                                );
+                            }
+                        });
+                        row.append(&reattach_btn);
+                    } else if let Some(wid) =
+                        prog.window_id().filter(|&w| sess.is_window_detached(w))
+                    {
+                        let attach_btn = gtk::Button::builder()
+                            .icon_name("view-reveal-symbolic")
+                            .tooltip_text("Attach window")
+                            .css_classes(["flat"])
+                            .build();
+                        let state_c = Rc::clone(&state);
+                        let toasts = toasts.clone();
+                        let target_c = target.to_string();
+                        attach_btn.connect_clicked(move |_| {
+                            let res = state_c.borrow().sessions.attach_window(&target_c, wid);
+                            if let Err(err) = res {
+                                show_toast(&toasts, &format!("Couldn't attach the window: {err}"));
+                            }
+                        });
+                        row.append(&attach_btn);
+                    } else if sess.is_program_detachable(prog) {
+                        let tooltip = if prog.is_pty() {
+                            "Detach terminal (keep running)"
+                        } else {
+                            "Detach window (keep running)"
+                        };
+                        let detach_btn = gtk::Button::builder()
+                            .icon_name("view-conceal-symbolic")
+                            .tooltip_text(tooltip)
+                            .css_classes(["flat"])
+                            .build();
+                        let state_c = Rc::clone(&state);
+                        let toasts = toasts.clone();
+                        let target_c = target.to_string();
+                        let launch_id = prog.launch_id;
+                        detach_btn.connect_clicked(move |_| {
+                            let res = state_c
+                                .borrow()
+                                .sessions
+                                .detach_program(&target_c, launch_id);
+                            if let Err(err) = res {
+                                show_toast(&toasts, &format!("Couldn't detach: {err}"));
+                            }
+                        });
+                        row.append(&detach_btn);
+                    }
                 }
 
                 let kill_btn = if prog.term_sent {
@@ -2578,6 +2631,14 @@ fn host_session_mode_row(selected: SessionMode) -> adw::ComboRow {
         .build()
 }
 
+fn host_start_detached_row(active: bool) -> adw::SwitchRow {
+    adw::SwitchRow::builder()
+        .title("Start Windows Detached")
+        .subtitle("Keep existing windows hidden on connect until attached")
+        .active(active)
+        .build()
+}
+
 fn optional_text(row: &adw::EntryRow) -> Option<String> {
     let text = row.text().trim().to_string();
     (!text.is_empty()).then_some(text)
@@ -2608,12 +2669,14 @@ fn open_manage_connections_dialog(ctx: ManageCtx) {
         .build();
     let add_scale = host_scale_row(None);
     let add_session = host_session_mode_row(SessionMode::Auto);
+    let add_start_detached = host_start_detached_row(false);
     add_group.add(&add_label);
     add_group.add(&add_target);
     add_group.add(&add_port);
     add_group.add(&add_bin);
     add_group.add(&add_scale);
     add_group.add(&add_session);
+    add_group.add(&add_start_detached);
 
     add_target.connect_changed({
         let add_btn = add_btn.clone();
@@ -2628,6 +2691,7 @@ fn open_manage_connections_dialog(ctx: ManageCtx) {
         let add_bin = add_bin.clone();
         let add_scale = add_scale.clone();
         let add_session = add_session.clone();
+        let add_start_detached = add_start_detached.clone();
         move || {
             let target = add_target.text().trim().to_string();
             if target.is_empty() {
@@ -2649,6 +2713,7 @@ fn open_manage_connections_dialog(ctx: ManageCtx) {
                 audio_enabled: true,
                 max_scale: RenderScaleCap::option_from_index(add_scale.selected() as usize),
                 session_mode: SessionMode::from_index(add_session.selected() as usize),
+                start_detached: add_start_detached.is_active(),
             };
             let added = ctx.state.borrow_mut().sessions.add_host(profile);
             let changes = match added {
@@ -2664,6 +2729,7 @@ fn open_manage_connections_dialog(ctx: ManageCtx) {
             add_port.set_text("");
             add_scale.set_selected(0);
             add_session.set_selected(0);
+            add_start_detached.set_active(false);
             populate_saved_connections(&ctx);
             (ctx.apply_changes)(changes);
             ctx.dialog.add_toast(
@@ -2746,12 +2812,14 @@ fn saved_connection_row(ctx: &ManageCtx, profile: &HostProfile) -> adw::Expander
         .build();
     let scale_row = host_scale_row(profile.max_scale);
     let session_row = host_session_mode_row(profile.session_mode);
+    let start_detached_row = host_start_detached_row(profile.start_detached);
     expander.add_row(&label_row);
     expander.add_row(&target_row);
     expander.add_row(&port);
     expander.add_row(&bin_row);
     expander.add_row(&scale_row);
     expander.add_row(&session_row);
+    expander.add_row(&start_detached_row);
 
     // The host's key in the session manager; follows SSH target edits.
     let current_target = Rc::new(RefCell::new(profile.ssh_target.clone()));
@@ -2765,6 +2833,7 @@ fn saved_connection_row(ctx: &ManageCtx, profile: &HostProfile) -> adw::Expander
         let bin_row = bin_row.clone();
         let scale_row = scale_row.clone();
         let session_row = session_row.clone();
+        let start_detached_row = start_detached_row.clone();
         let current_target = Rc::clone(&current_target);
         move || {
             let orig_target = current_target.borrow().clone();
@@ -2783,6 +2852,7 @@ fn saved_connection_row(ctx: &ManageCtx, profile: &HostProfile) -> adw::Expander
             profile.server_bin = optional_text(&bin_row);
             profile.max_scale = RenderScaleCap::option_from_index(scale_row.selected() as usize);
             profile.session_mode = SessionMode::from_index(session_row.selected() as usize);
+            profile.start_detached = start_detached_row.is_active();
             let (new_label, new_target) = (profile.label.clone(), profile.ssh_target.clone());
 
             let updated = ctx
@@ -2816,6 +2886,10 @@ fn saved_connection_row(ctx: &ManageCtx, profile: &HostProfile) -> adw::Expander
         move |_| save()
     });
     session_row.connect_selected_notify({
+        let save = Rc::clone(&save);
+        move |_| save()
+    });
+    start_detached_row.connect_active_notify({
         let save = Rc::clone(&save);
         move |_| save()
     });

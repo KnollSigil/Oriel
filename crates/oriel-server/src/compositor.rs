@@ -406,6 +406,12 @@ pub enum CompositorCommand {
         sync_id: u64,
         reply: tokio::sync::oneshot::Sender<Vec<CompositorEvent>>,
     },
+    /// Reply with the events needed to re-create and paint a single announced window
+    /// (and any of its open popups) when a client reattaches it.
+    SnapshotWindow {
+        window_id: WindowId,
+        reply: tokio::sync::oneshot::Sender<Vec<CompositorEvent>>,
+    },
     /// Release every held pointer button and key and clear keyboard focus, e.g. when the
     /// client that was driving input goes away mid-press.
     ReleaseInput,
@@ -2433,6 +2439,9 @@ impl AppState {
                     .send(CompositorEvent::SnapshotTaken { sync_id });
                 let _ = reply.send(events);
             }
+            CompositorCommand::SnapshotWindow { window_id, reply } => {
+                let _ = reply.send(self.window_snapshot_events(window_id));
+            }
             CompositorCommand::NotificationClicked {
                 pid,
                 default_action,
@@ -2466,6 +2475,131 @@ impl AppState {
                 }
             }
         }
+    }
+
+    /// Events that re-create and paint a single announced toplevel window (Wayland or
+    /// X11) and any open popups attached to it, used when a client reattaches a detached
+    /// window.
+    fn window_snapshot_events(&self, window_id: WindowId) -> Vec<CompositorEvent> {
+        let mut events = Vec::new();
+        if let Some(tracked) = self.windows.get(&window_id) {
+            if tracked.announced {
+                events.push(CompositorEvent::WindowCreated {
+                    window_id: tracked.window_id,
+                    title: tracked.last_title.clone(),
+                    app_id: tracked.last_app_id.clone(),
+                    width: tracked.last_width,
+                    height: tracked.last_height,
+                });
+                events.push(CompositorEvent::SetDecorationMode {
+                    window_id: tracked.window_id,
+                    server_side: tracked.server_side_decoration,
+                });
+                if tracked.dialog_of.parent_id.is_some() || tracked.dialog_of.modal {
+                    events.push(CompositorEvent::WindowParent {
+                        window_id: tracked.window_id,
+                        parent_id: tracked.dialog_of.parent_id,
+                        modal: tracked.dialog_of.modal,
+                    });
+                }
+                if let Some(frame) = &tracked.latest_bgra {
+                    events.push(CompositorEvent::FrameCommitted {
+                        window_id: tracked.window_id,
+                        width: frame.width,
+                        height: frame.height,
+                        logical_width: frame.logical_width,
+                        logical_height: frame.logical_height,
+                        geometry: frame.geometry,
+                        input_bounds: frame.input_bounds,
+                        pixels: frame.pixels.clone(),
+                        damage: FrameDamage::Full,
+                    });
+                }
+                for popup in self.popup_windows.values() {
+                    if popup.announced && popup.parent_id == window_id {
+                        if let Some(frame) = &popup.latest_bgra {
+                            events.push(CompositorEvent::PopupCreated {
+                                window_id: popup.window_id,
+                                parent_id: popup.parent_id,
+                                x: popup.geo.loc.x,
+                                y: popup.geo.loc.y,
+                                width: frame.logical_width,
+                                height: frame.logical_height,
+                            });
+                            events.push(CompositorEvent::PopupFrame {
+                                window_id: popup.window_id,
+                                width: frame.width,
+                                height: frame.height,
+                                logical_width: frame.logical_width,
+                                logical_height: frame.logical_height,
+                                geometry: frame.geometry,
+                                input_bounds: frame.input_bounds,
+                                bgra: (*frame.pixels.to_cpu_bgra()).clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        } else if let Some(xwin) = self.x11_windows.get(&window_id) {
+            if xwin.announced {
+                events.push(CompositorEvent::WindowCreated {
+                    window_id: xwin.window_id,
+                    title: xwin.last_title.clone(),
+                    app_id: xwin.last_app_id.clone(),
+                    width: xwin.last_width,
+                    height: xwin.last_height,
+                });
+                events.push(CompositorEvent::SetDecorationMode {
+                    window_id: xwin.window_id,
+                    server_side: xwin.server_side_decoration,
+                });
+                if xwin.dialog_of.parent_id.is_some() || xwin.dialog_of.modal {
+                    events.push(CompositorEvent::WindowParent {
+                        window_id: xwin.window_id,
+                        parent_id: xwin.dialog_of.parent_id,
+                        modal: xwin.dialog_of.modal,
+                    });
+                }
+                if let Some(frame) = &xwin.latest_bgra {
+                    events.push(CompositorEvent::FrameCommitted {
+                        window_id: xwin.window_id,
+                        width: frame.width,
+                        height: frame.height,
+                        logical_width: frame.logical_width,
+                        logical_height: frame.logical_height,
+                        geometry: frame.geometry,
+                        input_bounds: frame.input_bounds,
+                        pixels: frame.pixels.clone(),
+                        damage: FrameDamage::Full,
+                    });
+                }
+                for xpop in self.x11_popups.values() {
+                    if xpop.announced && xpop.parent_id == window_id {
+                        if let Some(frame) = &xpop.latest_bgra {
+                            events.push(CompositorEvent::PopupCreated {
+                                window_id: xpop.window_id,
+                                parent_id: xpop.parent_id,
+                                x: xpop.rel_pos.0,
+                                y: xpop.rel_pos.1,
+                                width: frame.logical_width,
+                                height: frame.logical_height,
+                            });
+                            events.push(CompositorEvent::PopupFrame {
+                                window_id: xpop.window_id,
+                                width: frame.width,
+                                height: frame.height,
+                                logical_width: frame.logical_width,
+                                logical_height: frame.logical_height,
+                                geometry: frame.geometry,
+                                input_bounds: frame.input_bounds,
+                                bgra: (*frame.pixels.to_cpu_bgra()).clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        events
     }
 
     /// Events that bring a freshly connected (or resyncing) client up to date: every

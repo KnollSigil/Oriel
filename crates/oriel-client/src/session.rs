@@ -18,7 +18,7 @@
 //! once the manager has accepted the worker's result, so an abandoned attempt never
 //! touches the network or the host's PTY tunnel socket.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::ops::{BitOr, BitOrAssign};
 use std::panic::AssertUnwindSafe;
@@ -93,9 +93,19 @@ impl TrackedProgram {
         oriel_proto::program_window(self.launch_id, self.claimed_window)
     }
 
+    /// Whether this program entry represents a persistent remote PTY.
+    pub fn is_pty(&self) -> bool {
+        (self.launch_id & PTY_LAUNCH_ID_BASE) != 0
+    }
+
     /// A persistent remote PTY with no attached local terminal, which can be reattached.
     pub fn is_detached_pty(&self) -> bool {
         is_detached_pty(self.launch_id, &self.name)
+    }
+
+    /// A persistent remote PTY currently attached to a local terminal, which can be detached.
+    pub fn is_attached_pty(&self) -> bool {
+        self.is_pty() && !self.is_detached_pty() && self.state == LaunchState::Running
     }
 }
 
@@ -107,6 +117,8 @@ pub struct HostSession {
     /// Set once the server has answered `ListApps`, so an empty list means "no apps".
     pub apps_loaded: bool,
     pub programs: Vec<TrackedProgram>,
+    /// Remote GUI windows currently detached on the server.
+    pub detached_windows: HashSet<WindowId>,
     pub rtt_ms: Option<u32>,
     pub congested: bool,
     /// Bytes per second received and sent, once measured.
@@ -122,6 +134,10 @@ pub struct HostSession {
     /// Reconnect automatically after an unexpected disconnect. Armed once a QUIC session
     /// is established; cleared by an explicit disconnect.
     pub auto_reconnect: bool,
+    /// Whether this connection attempt should ask the server to start existing GUI windows
+    /// detached (true on user-initiated connect when the host profile enables it; false on
+    /// auto-reconnect so attached windows stay attached).
+    start_detached_on_connect: bool,
     attempt_id: u64,
     reconnect_backoff_secs: u64,
     pty_socket: Option<PathBuf>,
@@ -150,6 +166,29 @@ impl HostSession {
             Source::Window(id) => !self.programs.iter().any(|p| p.window_id() == Some(id)),
             Source::Audio(_) => true,
         })
+    }
+
+    /// Whether GUI window `window_id` is currently detached on the server.
+    pub fn is_window_detached(&self, window_id: WindowId) -> bool {
+        self.detached_windows.contains(&window_id)
+    }
+
+    /// Whether `prog` is currently detached (either a detached PTY or a detached GUI window).
+    pub fn is_program_detached(&self, prog: &TrackedProgram) -> bool {
+        prog.is_detached_pty()
+            || prog
+                .window_id()
+                .is_some_and(|wid| self.detached_windows.contains(&wid))
+    }
+
+    /// Whether `prog` is currently attached and can be detached (an attached PTY or an
+    /// attached running GUI window).
+    pub fn is_program_detachable(&self, prog: &TrackedProgram) -> bool {
+        prog.is_attached_pty()
+            || (prog.state == LaunchState::Running
+                && prog
+                    .window_id()
+                    .is_some_and(|wid| !self.detached_windows.contains(&wid)))
     }
 
     /// Launch IDs of all currently detached persistent PTYs on this host, in chronological
@@ -182,6 +221,7 @@ impl HostSession {
         self.apps.clear();
         self.apps_loaded = false;
         self.programs.clear();
+        self.detached_windows.clear();
         self.rtt_ms = None;
         self.congested = false;
         self.rates = None;
@@ -550,6 +590,10 @@ impl SessionManager {
         };
         let attempt_id = self.next_attempt_id;
         self.next_attempt_id = self.next_attempt_id.wrapping_add(1).max(1);
+        let start_detached_on_connect = !is_auto_reconnect
+            && self
+                .host(target)
+                .is_some_and(|profile| profile.start_detached);
         self.sessions.insert(
             target.to_string(),
             HostSession {
@@ -558,6 +602,7 @@ impl SessionManager {
                 apps: Vec::new(),
                 apps_loaded: false,
                 programs: Vec::new(),
+                detached_windows: HashSet::new(),
                 rtt_ms: None,
                 congested: false,
                 rates: None,
@@ -566,6 +611,7 @@ impl SessionManager {
                 secrets_state: None,
                 secrets_error: None,
                 auto_reconnect: is_auto_reconnect && prev_auto,
+                start_detached_on_connect,
                 attempt_id,
                 reconnect_backoff_secs: if is_auto_reconnect {
                     prev_backoff
@@ -644,6 +690,10 @@ impl SessionManager {
         let host = self.host(target);
         let max_scale = self.effective_max_scale(host.and_then(|h| h.max_scale));
         let audio_enabled = host.is_none_or(|h| h.audio_enabled);
+        let start_detached = self
+            .sessions
+            .get(target)
+            .is_some_and(|s| s.start_detached_on_connect);
 
         let (ui_tx, ui_rx) = window::create_ui_channel();
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
@@ -684,6 +734,7 @@ impl SessionManager {
                 token,
                 audio_enabled,
                 1.0,
+                start_detached,
                 ui_tx_net.clone(),
                 ctrl_rx,
                 Some(net_tx.clone()),
@@ -771,8 +822,19 @@ impl SessionManager {
                     p.claimed_window = Some(window_id);
                 }
                 // The program's traffic rate (shown with the transfers) now comes from this
-                // window, and stats only refresh it when the rates change.
-                Changes::TRANSFERS.if_active(is_active)
+                // window, and its detach/attach button depends on knowing its window_id.
+                Changes::PROGRAMS.if_active(is_active) | Changes::TRANSFERS.if_active(is_active)
+            }
+            LauncherNetEvent::WindowDetached {
+                window_id,
+                detached,
+            } => {
+                let changed = if detached {
+                    sess.detached_windows.insert(window_id)
+                } else {
+                    sess.detached_windows.remove(&window_id)
+                };
+                Changes::PROGRAMS.if_active(is_active && changed)
             }
             LauncherNetEvent::NetStats {
                 rtt_ms,
@@ -946,6 +1008,50 @@ impl SessionManager {
             .active_session()
             .ok_or_else(|| anyhow!("not connected"))?;
         spawn_terminal(sess.connected_pty_socket()?, None, Some(exec), None)
+    }
+
+    /// Detach an individual attached program on `target` (either a persistent PTY or a GUI
+    /// window), hiding it locally while keeping it alive on the server.
+    pub fn detach_program(&self, target: &str, launch_id: u64) -> Result<()> {
+        let sess = self
+            .session(target)
+            .filter(|s| s.status == ConnStatus::Connected)
+            .ok_or_else(|| anyhow!("not connected"))?;
+        let ctrl_tx = sess
+            .ctrl_tx
+            .as_ref()
+            .ok_or_else(|| anyhow!("not connected"))?;
+        if (launch_id & PTY_LAUNCH_ID_BASE) != 0 {
+            let pty_id = launch_id & !PTY_LAUNCH_ID_BASE;
+            ctrl_tx
+                .send(ControlMessage::DetachPty { pty_id })
+                .map_err(|_| anyhow!("connection closed"))
+        } else {
+            let window_id = sess
+                .programs
+                .iter()
+                .find(|p| p.launch_id == launch_id)
+                .and_then(TrackedProgram::window_id)
+                .ok_or_else(|| anyhow!("program has no detachable window"))?;
+            ctrl_tx
+                .send(ControlMessage::DetachWindow { window_id })
+                .map_err(|_| anyhow!("connection closed"))
+        }
+    }
+
+    /// Reattach a detached GUI window on `target`.
+    pub fn attach_window(&self, target: &str, window_id: WindowId) -> Result<()> {
+        let sess = self
+            .session(target)
+            .filter(|s| s.status == ConnStatus::Connected)
+            .ok_or_else(|| anyhow!("not connected"))?;
+        let ctrl_tx = sess
+            .ctrl_tx
+            .as_ref()
+            .ok_or_else(|| anyhow!("not connected"))?;
+        ctrl_tx
+            .send(ControlMessage::AttachWindow { window_id })
+            .map_err(|_| anyhow!("connection closed"))
     }
 
     /// Reattach a detached persistent PTY of `target` in the default terminal emulator.
@@ -1281,6 +1387,7 @@ mod tests {
             audio_enabled: true,
             max_scale: None,
             session_mode: Default::default(),
+            start_detached: false,
         }
     }
 
@@ -1825,5 +1932,96 @@ mod tests {
 
         let _ = mgr.handle_event(net("a@h", attempt, LauncherNetEvent::Disconnected(None)));
         assert_eq!(mgr.session("a@h").unwrap().secrets_state, None);
+    }
+
+    #[test]
+    fn detach_and_attach_windows_and_ptys_send_control_messages() {
+        let (mut mgr, _events) = manager(&["a@h"]);
+        let (attempt, mut ctrl_rx) = connected(&mut mgr, "a@h");
+
+        // Announce a GUI app with window 42 and an attached PTY 7.
+        let _ = mgr.handle_event(net(
+            "a@h",
+            attempt,
+            LauncherNetEvent::AppState {
+                launch_id: 10,
+                name: "Editor".into(),
+                state: LaunchState::Running,
+            },
+        ));
+        let changes = mgr.handle_event(net(
+            "a@h",
+            attempt,
+            LauncherNetEvent::AppWindow {
+                launch_id: 10,
+                window_id: 42,
+            },
+        ));
+        assert_eq!(changes, Changes::PROGRAMS | Changes::TRANSFERS);
+
+        let pty_launch = PTY_LAUNCH_ID_BASE | 7;
+        let _ = mgr.handle_event(net(
+            "a@h",
+            attempt,
+            LauncherNetEvent::AppState {
+                launch_id: pty_launch,
+                name: "bash".into(),
+                state: LaunchState::Running,
+            },
+        ));
+
+        let sess = mgr.session("a@h").unwrap();
+        assert!(sess.is_program_detachable(&sess.programs[0]));
+        assert!(!sess.is_program_detached(&sess.programs[0]));
+        assert!(sess.is_program_detachable(&sess.programs[1]));
+        assert!(!sess.is_program_detached(&sess.programs[1]));
+
+        // Detach GUI window.
+        mgr.detach_program("a@h", 10).unwrap();
+        assert_eq!(
+            ctrl_rx.try_recv().unwrap(),
+            ControlMessage::DetachWindow { window_id: 42 }
+        );
+
+        // Detach PTY.
+        mgr.detach_program("a@h", pty_launch).unwrap();
+        assert_eq!(
+            ctrl_rx.try_recv().unwrap(),
+            ControlMessage::DetachPty { pty_id: 7 }
+        );
+
+        // Server confirms window 42 is detached.
+        let changes = mgr.handle_event(net(
+            "a@h",
+            attempt,
+            LauncherNetEvent::WindowDetached {
+                window_id: 42,
+                detached: true,
+            },
+        ));
+        assert_eq!(changes, Changes::PROGRAMS);
+        let sess = mgr.session("a@h").unwrap();
+        assert!(sess.is_window_detached(42));
+        assert!(sess.is_program_detached(&sess.programs[0]));
+        assert!(!sess.is_program_detachable(&sess.programs[0]));
+
+        // Attach GUI window.
+        mgr.attach_window("a@h", 42).unwrap();
+        assert_eq!(
+            ctrl_rx.try_recv().unwrap(),
+            ControlMessage::AttachWindow { window_id: 42 }
+        );
+
+        // Server confirms window 42 is attached again.
+        let changes = mgr.handle_event(net(
+            "a@h",
+            attempt,
+            LauncherNetEvent::WindowDetached {
+                window_id: 42,
+                detached: false,
+            },
+        ));
+        assert_eq!(changes, Changes::PROGRAMS);
+        assert!(!mgr.session("a@h").unwrap().is_window_detached(42));
     }
 }

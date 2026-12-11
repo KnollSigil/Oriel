@@ -300,6 +300,7 @@ fn run_gui_session(
                     token,
                     enable_audio,
                     1.0,
+                    false,
                     ui_tx.clone(),
                     ctrl_rx,
                     None,

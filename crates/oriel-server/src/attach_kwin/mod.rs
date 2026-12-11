@@ -178,9 +178,20 @@ struct AttachedWindow {
     window_id: WindowId,
     info: KwinWindowInfo,
     announced: bool,
+    has_window_entry: bool,
     stream_requested: bool,
     streaming: bool,
     last_frame: Option<CachedFrame>,
+}
+
+fn kwin_window_label(window_id: WindowId, info: &KwinWindowInfo) -> String {
+    if !info.title.is_empty() {
+        info.title.clone()
+    } else if !info.app_id.is_empty() {
+        info.app_id.clone()
+    } else {
+        format!("Window #{window_id}")
+    }
 }
 
 struct LaunchedApp {
@@ -489,6 +500,7 @@ impl AttachState {
                 window_id,
                 info,
                 announced: false,
+                has_window_entry: false,
                 stream_requested: false,
                 streaming: false,
                 last_frame: None,
@@ -548,16 +560,27 @@ impl AttachState {
             scale_factor: 1.0,
         });
 
-        self.claim_launched_app_window(pid, window_id);
+        let claimed = self.claim_launched_app_window(pid, window_id);
+        if !claimed {
+            if let Some(win) = self.windows_by_uuid.get_mut(uuid) {
+                win.has_window_entry = true;
+                let name = kwin_window_label(window_id, &win.info);
+                let _ = self.event_tx.send(CompositorEvent::AppState {
+                    launch_id: WINDOW_LAUNCH_ID_BASE | window_id,
+                    name,
+                    state: LaunchState::Running,
+                });
+            }
+        }
 
         if need_stream {
             self.wl.request_stream(uuid);
         }
     }
 
-    fn claim_launched_app_window(&mut self, pid: u32, window_id: WindowId) {
+    fn claim_launched_app_window(&mut self, pid: u32, window_id: WindowId) -> bool {
         if pid == 0 {
-            return;
+            return false;
         }
         for (&launch_id, app) in &mut self.launched_apps {
             if app.pid == pid && app.claimed_window.is_none() {
@@ -574,9 +597,10 @@ impl AttachState {
                     launch_id,
                     window_id,
                 });
-                break;
+                return true;
             }
         }
+        false
     }
 
     fn on_window_updated(&mut self, info: KwinWindowInfo) {
@@ -591,6 +615,7 @@ impl AttachState {
         let prev_max = (win.info.state & STATE_MAXIMIZED) != 0;
         let prev_fs = (win.info.state & STATE_FULLSCREEN) != 0;
         let prev_parent = win.info.parent_uuid.clone();
+        let prev_label = kwin_window_label(win.window_id, &win.info);
         let was_announced = win.announced;
         let window_id = win.window_id;
         win.info = info;
@@ -607,6 +632,8 @@ impl AttachState {
         let new_max = (win.info.state & STATE_MAXIMIZED) != 0;
         let new_fs = (win.info.state & STATE_FULLSCREEN) != 0;
         let new_parent = win.info.parent_uuid.clone();
+        let new_label = kwin_window_label(window_id, &win.info);
+        let has_window_entry = win.has_window_entry;
         let pid = win.info.pid;
 
         if (new_w != prev_w || new_h != prev_h) && new_w > 0 && new_h > 0 {
@@ -641,7 +668,24 @@ impl AttachState {
                 modal: false,
             });
         }
-        self.claim_launched_app_window(pid, window_id);
+        if self.claim_launched_app_window(pid, window_id) {
+            if has_window_entry {
+                if let Some(win) = self.windows_by_uuid.get_mut(&uuid) {
+                    win.has_window_entry = false;
+                }
+                let _ = self.event_tx.send(CompositorEvent::AppState {
+                    launch_id: WINDOW_LAUNCH_ID_BASE | window_id,
+                    name: new_label,
+                    state: LaunchState::Exited(0),
+                });
+            }
+        } else if has_window_entry && new_label != prev_label {
+            let _ = self.event_tx.send(CompositorEvent::AppState {
+                launch_id: WINDOW_LAUNCH_ID_BASE | window_id,
+                name: new_label,
+                state: LaunchState::Running,
+            });
+        }
     }
 
     fn on_window_closed(&mut self, uuid: &str) {
@@ -652,6 +696,14 @@ impl AttachState {
         self.last_pointer_local.remove(&win.window_id);
         if win.streaming {
             self.capture.remove_stream(win.window_id);
+        }
+        if win.has_window_entry {
+            let name = kwin_window_label(win.window_id, &win.info);
+            let _ = self.event_tx.send(CompositorEvent::AppState {
+                launch_id: WINDOW_LAUNCH_ID_BASE | win.window_id,
+                name,
+                state: LaunchState::Exited(0),
+            });
         }
         if win.announced {
             let _ = self.event_tx.send(CompositorEvent::WindowClosed {
@@ -855,6 +907,9 @@ impl AttachState {
                     .send(CompositorEvent::SnapshotTaken { sync_id });
                 let _ = reply.send(events);
             }
+            CompositorCommand::SnapshotWindow { window_id, reply } => {
+                let _ = reply.send(self.window_snapshot_events(window_id));
+            }
             // Remaining attach items (DnD/scale/downscale/notifications): safely no-op.
             CompositorCommand::SetDisplayScale { .. }
             | CompositorCommand::SetServerDownscale { .. }
@@ -911,70 +966,95 @@ impl AttachState {
             .filter(|w| w.announced)
             .collect();
         wins.sort_by_key(|w| w.window_id);
-        for win in wins {
-            let width = win.info.width.max(1);
-            let height = win.info.height.max(1);
-            events.push(CompositorEvent::WindowCreated {
-                window_id: win.window_id,
-                title: win.info.title.clone(),
-                app_id: win.info.app_id.clone(),
-                width,
-                height,
-            });
-            events.push(CompositorEvent::SetDecorationMode {
-                window_id: win.window_id,
-                server_side: false,
-            });
-            if let Some(p_uuid) = &win.info.parent_uuid {
-                if let Some(parent) = self.windows_by_uuid.get(p_uuid) {
-                    if parent.announced {
-                        events.push(CompositorEvent::WindowParent {
-                            window_id: win.window_id,
-                            parent_id: Some(parent.window_id),
-                            modal: false,
-                        });
-                    }
-                }
-            }
-            events.push(CompositorEvent::WindowConfigured {
-                window_id: win.window_id,
-                width,
-                height,
-                scale_factor: 1.0,
-            });
-            if (win.info.state & STATE_MAXIMIZED) != 0 {
-                events.push(CompositorEvent::SetMaximized {
-                    window_id: win.window_id,
-                    maximized: true,
-                });
-            }
-            if (win.info.state & STATE_FULLSCREEN) != 0 {
-                events.push(CompositorEvent::SetFullscreen {
-                    window_id: win.window_id,
-                    fullscreen: true,
-                });
-            }
-            if let Some(frame) = &win.last_frame {
-                let rect = FrameRect {
-                    x: 0,
-                    y: 0,
-                    width: frame.width,
-                    height: frame.height,
-                };
-                events.push(CompositorEvent::FrameCommitted {
-                    window_id: win.window_id,
-                    width: frame.width,
-                    height: frame.height,
-                    logical_width: frame.width,
-                    logical_height: frame.height,
-                    geometry: rect,
-                    input_bounds: rect,
-                    pixels: frame.pixels.clone(),
-                    damage: FrameDamage::Full,
+        for win in &wins {
+            if win.has_window_entry {
+                events.push(CompositorEvent::AppState {
+                    launch_id: WINDOW_LAUNCH_ID_BASE | win.window_id,
+                    name: kwin_window_label(win.window_id, &win.info),
+                    state: LaunchState::Running,
                 });
             }
         }
+        for win in wins {
+            self.push_window_snapshot(&mut events, win);
+        }
         events
+    }
+
+    fn window_snapshot_events(&self, window_id: WindowId) -> Vec<CompositorEvent> {
+        let mut events = Vec::new();
+        if let Some(uuid) = self.uuid_by_id.get(&window_id) {
+            if let Some(win) = self.windows_by_uuid.get(uuid) {
+                if win.announced {
+                    self.push_window_snapshot(&mut events, win);
+                }
+            }
+        }
+        events
+    }
+
+    fn push_window_snapshot(&self, events: &mut Vec<CompositorEvent>, win: &AttachedWindow) {
+        let width = win.info.width.max(1);
+        let height = win.info.height.max(1);
+        events.push(CompositorEvent::WindowCreated {
+            window_id: win.window_id,
+            title: win.info.title.clone(),
+            app_id: win.info.app_id.clone(),
+            width,
+            height,
+        });
+        events.push(CompositorEvent::SetDecorationMode {
+            window_id: win.window_id,
+            server_side: false,
+        });
+        if let Some(p_uuid) = &win.info.parent_uuid {
+            if let Some(parent) = self.windows_by_uuid.get(p_uuid) {
+                if parent.announced {
+                    events.push(CompositorEvent::WindowParent {
+                        window_id: win.window_id,
+                        parent_id: Some(parent.window_id),
+                        modal: false,
+                    });
+                }
+            }
+        }
+        events.push(CompositorEvent::WindowConfigured {
+            window_id: win.window_id,
+            width,
+            height,
+            scale_factor: 1.0,
+        });
+        if (win.info.state & STATE_MAXIMIZED) != 0 {
+            events.push(CompositorEvent::SetMaximized {
+                window_id: win.window_id,
+                maximized: true,
+            });
+        }
+        if (win.info.state & STATE_FULLSCREEN) != 0 {
+            events.push(CompositorEvent::SetFullscreen {
+                window_id: win.window_id,
+                fullscreen: true,
+            });
+        }
+        if let Some(frame) = &win.last_frame {
+            let rect = FrameRect {
+                x: 0,
+                y: 0,
+                width: frame.width,
+                height: frame.height,
+            };
+            events.push(CompositorEvent::FrameCommitted {
+                window_id: win.window_id,
+                width: frame.width,
+                height: frame.height,
+                logical_width: frame.width,
+                logical_height: frame.height,
+                geometry: rect,
+                input_bounds: rect,
+                pixels: frame.pixels.clone(),
+                damage: FrameDamage::Full,
+            });
+        }
     }
 
     fn apply_attached_session_env(&self, cmd: &mut Command) {

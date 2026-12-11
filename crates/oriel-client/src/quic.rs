@@ -198,6 +198,7 @@ pub async fn connect_and_auth(
     role: ClientRole,
     enable_audio_bridge: bool,
     initial_scale: f64,
+    start_detached: bool,
 ) -> Result<(
     quinn::Connection,
     quinn::SendStream,
@@ -220,6 +221,7 @@ pub async fn connect_and_auth(
             supported_codecs: vec![VideoCodec::SmartTile, VideoCodec::Lz4Delta],
             enable_audio_bridge,
             initial_scale,
+            start_detached,
         },
     )
     .await?;
@@ -293,6 +295,11 @@ pub enum LauncherNetEvent {
     AppWindow {
         launch_id: u64,
         window_id: oriel_proto::WindowId,
+    },
+    /// See [`ControlMessage::WindowDetached`].
+    WindowDetached {
+        window_id: oriel_proto::WindowId,
+        detached: bool,
     },
     /// Sent every second.
     NetStats {
@@ -677,6 +684,7 @@ pub async fn run_client(
     token: String,
     enable_audio_bridge: bool,
     initial_scale: f64,
+    start_detached: bool,
     ui_tx: UiSender,
     mut ctrl_rx: mpsc::UnboundedReceiver<ControlMessage>,
     launcher_tx: Option<mpsc::UnboundedSender<LauncherNetEvent>>,
@@ -689,6 +697,7 @@ pub async fn run_client(
         ClientRole::Display,
         enable_audio_bridge,
         initial_scale,
+        start_detached,
     )
     .await?;
     // Forget the connection's cancelled and paused files however this returns.
@@ -1139,6 +1148,17 @@ pub async fn run_client(
                         let _ = tx.send(LauncherNetEvent::AppWindow {
                             launch_id,
                             window_id,
+                        });
+                    }
+                }
+                ControlMessage::WindowDetached {
+                    window_id,
+                    detached,
+                } => {
+                    if let Some(tx) = &launcher_tx {
+                        let _ = tx.send(LauncherNetEvent::WindowDetached {
+                            window_id,
+                            detached,
                         });
                     }
                 }

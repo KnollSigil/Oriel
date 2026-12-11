@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Current protocol version, sent in the control-stream preamble.
-pub const PROTOCOL_VERSION: u32 = 26;
+pub const PROTOCOL_VERSION: u32 = 27;
 
 /// Whether `layout` is a plausible GNOME `button-layout` (e.g. `appmenu:minimize,maximize,close`,
 /// or `close,minimize` with no `:` for left-side buttons only) for
@@ -337,6 +337,10 @@ pub enum PtyMessage {
     },
     /// Sent by the client on intentional close (e.g., terminal tab closed via SIGHUP).
     Close,
+    /// Sent by the server when the PTY stream is intentionally detached on request
+    /// (`ControlMessage::DetachPty`), so the local terminal exits cleanly without
+    /// auto-reattaching while the remote PTY stays alive.
+    Detached,
     Exit(i32),
 }
 
@@ -419,6 +423,9 @@ pub enum ControlMessage {
         /// Initial effective display scale factor (>= 1.0) so the server can configure
         /// its virtual output and XWayland DPI before the first app launches.
         initial_scale: f64,
+        /// When `true`, any remote GUI windows already open on the server start detached
+        /// (hidden on the client until explicitly attached).
+        start_detached: bool,
     },
     /// Server -> Client authentication result.
     AuthResponse {
@@ -716,6 +723,16 @@ pub enum ControlMessage {
     /// Client -> Server: lock all collections and stop the secrets service hosted by Oriel.
     /// Does nothing when the running service belongs to an external session.
     StopSecretsService,
+    /// Client -> Server: detach an individual remote GUI window (close locally and stop
+    /// streaming frames while keeping the window alive on the server).
+    DetachWindow { window_id: WindowId },
+    /// Client -> Server: reattach a previously detached remote GUI window.
+    AttachWindow { window_id: WindowId },
+    /// Client -> Server: detach an attached persistent remote PTY (close the local terminal
+    /// cleanly while keeping the remote shell alive in detached state).
+    DetachPty { pty_id: u64 },
+    /// Server -> Client: reports whether remote GUI window `window_id` is currently detached.
+    WindowDetached { window_id: WindowId, detached: bool },
 }
 
 /// Availability and running state of the host's `org.freedesktop.secrets` service,

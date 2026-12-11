@@ -71,6 +71,7 @@ mod cli_ui {
                     audio_enabled: true,
                     max_scale: None,
                     session_mode: Default::default(),
+                    start_detached: false,
                 };
                 hosts.push(profile.clone());
                 let _ = save_hosts(&hosts);
@@ -110,6 +111,7 @@ mod cli_ui {
                         token,
                         target.audio_enabled,
                         1.0,
+                        target.start_detached,
                         ui_tx_net.clone(),
                         ctrl_rx,
                         Some(net_tx),

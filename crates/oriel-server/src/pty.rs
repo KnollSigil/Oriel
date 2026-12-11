@@ -32,6 +32,7 @@ const OUTPUT_BUFFER_CAP: usize = 64 * 1024;
 
 enum PtyOutEvent {
     Data(Vec<u8>),
+    Detach,
     Exit(i32),
 }
 
@@ -122,6 +123,30 @@ impl PtyManager {
         if let Some(pty) = pty {
             if pty.pgid > 0 {
                 signal_pty_session(pty.master_raw, pty.pgid, force);
+            }
+        }
+    }
+
+    /// Intentionally detach the currently attached terminal stream for `pty_id`, keeping
+    /// the remote shell alive in detached state.
+    pub fn detach(&self, pty_id: u64) {
+        let tx = {
+            let Ok(map) = self.sessions.lock() else {
+                return;
+            };
+            let Some(pty) = map.get(&pty_id) else {
+                return;
+            };
+            let Ok(st) = pty.shared.lock() else {
+                return;
+            };
+            st.attached.as_ref().map(|(_, tx)| tx.clone())
+        };
+        if let Some(tx) = tx {
+            if let Err(mpsc::error::TrySendError::Full(ev)) = tx.try_send(PtyOutEvent::Detach) {
+                tokio::spawn(async move {
+                    let _ = tx.send(ev).await;
+                });
             }
         }
     }
@@ -396,6 +421,11 @@ impl PtyManager {
                                 break;
                             }
                         }
+                        Some(PtyOutEvent::Detach) => {
+                            let _ = write_pty_message(&mut send, &PtyMessage::Detached).await;
+                            let _ = send.finish();
+                            break;
+                        }
                         Some(PtyOutEvent::Exit(code)) => {
                             let _ = write_pty_message(&mut send, &PtyMessage::Exit(code)).await;
                             let _ = send.finish();
@@ -429,7 +459,8 @@ impl PtyManager {
                         Ok(Some(
                             PtyMessage::Attached { .. }
                             | PtyMessage::Replay(_)
-                            | PtyMessage::Busy,
+                            | PtyMessage::Busy
+                            | PtyMessage::Detached,
                         )) => {}
                     }
                 }

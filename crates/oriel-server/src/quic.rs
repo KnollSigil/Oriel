@@ -489,6 +489,9 @@ struct Shared {
     clipboard_offer: Arc<std::sync::Mutex<Option<ControlMessage>>>,
     /// Optional Oriel-hosted secrets daemon on the host user bus.
     wallet: Arc<crate::wallet::WalletManager>,
+    /// GUI windows currently detached from the display client; remembered across
+    /// disconnects/reconnects until reattached or closed.
+    detached_windows: Arc<std::sync::Mutex<HashSet<WindowId>>>,
 }
 
 /// Handle incoming authenticated client sessions on an endpoint from [`bind_endpoint`].
@@ -550,6 +553,7 @@ pub async fn run_server_with_limits(
         clipboard_offer: Arc::default(),
         xfer_mount,
         wallet,
+        detached_windows: Arc::default(),
     });
     while let Some(incoming) = endpoint.accept().await {
         let pending = match PendingAuth::admit(&shared.pending_auth, &shared.auth_limits, &incoming)
@@ -589,6 +593,7 @@ struct Authenticated {
     supported_codecs: Vec<VideoCodec>,
     enable_audio_bridge: bool,
     initial_scale: f64,
+    start_detached: bool,
 }
 
 async fn handle_connection(
@@ -617,6 +622,7 @@ async fn handle_connection(
         supported_codecs,
         enable_audio_bridge,
         initial_scale,
+        start_detached,
     }) = authenticated
     else {
         return Ok(());
@@ -668,6 +674,7 @@ async fn handle_connection(
                 selected_codec,
                 enable_audio_bridge,
                 initial_scale,
+                start_detached,
             )
             .await
         }
@@ -736,25 +743,28 @@ async fn authenticate(incoming: quinn::Incoming, shared: &Shared) -> Result<Opti
     .map_err(timed_out)??
     .context("control stream closed before AuthRequest")?;
 
-    let (token, role, supported_codecs, enable_audio_bridge, initial_scale) = match auth_msg {
-        ControlMessage::AuthRequest {
-            token,
-            role,
-            supported_codecs,
-            enable_audio_bridge,
-            initial_scale,
-        } => (
-            token,
-            role,
-            supported_codecs,
-            enable_audio_bridge,
-            initial_scale,
-        ),
-        other => {
-            warn!(?other, "unexpected initial control message");
-            return Ok(None);
-        }
-    };
+    let (token, role, supported_codecs, enable_audio_bridge, initial_scale, start_detached) =
+        match auth_msg {
+            ControlMessage::AuthRequest {
+                token,
+                role,
+                supported_codecs,
+                enable_audio_bridge,
+                initial_scale,
+                start_detached,
+            } => (
+                token,
+                role,
+                supported_codecs,
+                enable_audio_bridge,
+                initial_scale,
+                start_detached,
+            ),
+            other => {
+                warn!(?other, "unexpected initial control message");
+                return Ok(None);
+            }
+        };
 
     let client_fp = peer_cert_fingerprint(&conn);
     if !consume_token(&shared.valid_tokens, &token, client_fp.as_deref()) {
@@ -776,6 +786,7 @@ async fn authenticate(incoming: quinn::Incoming, shared: &Shared) -> Result<Opti
         supported_codecs,
         enable_audio_bridge,
         initial_scale,
+        start_detached,
     }))
 }
 
@@ -1141,6 +1152,7 @@ async fn run_display_session(
     selected_codec: VideoCodec,
     enable_audio_bridge: bool,
     initial_scale: f64,
+    start_detached: bool,
 ) -> Result<()> {
     let remote = conn.remote_address();
     let supersede_conn = conn.clone();
@@ -1254,6 +1266,8 @@ async fn run_display_session(
         Arc::clone(&shared.xfer_owner),
         Arc::clone(&shared.clipboard_offer),
         out_tx.clone(),
+        Arc::clone(&shared.detached_windows),
+        start_detached,
     );
 
     // Bridge compositor events -> QUIC control/video streams and QUIC control messages -> compositor.
@@ -1488,6 +1502,15 @@ async fn run_display_session(
                             wallet.stop().await;
                         });
                     }
+                    Some(ControlMessage::DetachWindow { window_id }) => {
+                        fwd.detach_window(&mut send, window_id).await?;
+                    }
+                    Some(ControlMessage::AttachWindow { window_id }) => {
+                        fwd.attach_window(&mut send, &cmd_tx, window_id).await?;
+                    }
+                    Some(ControlMessage::DetachPty { pty_id }) => {
+                        pty_mgr.detach(pty_id);
+                    }
                     Some(other) => {
                         info!(?other, "received control message");
                     }
@@ -1683,6 +1706,12 @@ struct EventForwarder {
     popup_encoders: HashMap<WindowId, PopupEncoderState>,
     /// Windows and popups announced to the client and not closed since.
     announced_windows: HashSet<WindowId>,
+    /// Popup `window_id -> parent_id` mapping so popups of detached windows stay suppressed.
+    popup_parents: HashMap<WindowId, WindowId>,
+    /// Server-wide set of detached GUI toplevel windows (persists across reconnects).
+    detached_windows: Arc<std::sync::Mutex<HashSet<WindowId>>>,
+    /// When `true`, all existing toplevels in the initial snapshot are marked detached.
+    detach_initial_snapshot: bool,
     /// Programs (launched apps, window entries, PTYs) the client shows as live, by launch id.
     live_programs: HashMap<u64, String>,
     /// Clipboard changes, applied in order by [`spawn_clipboard_worker`].
@@ -1696,6 +1725,8 @@ impl EventForwarder {
         xfer_owner: Arc<XferOwner>,
         last_clipboard_offer: Arc<std::sync::Mutex<Option<ControlMessage>>>,
         out_tx: mpsc::UnboundedSender<ControlMessage>,
+        detached_windows: Arc<std::sync::Mutex<HashSet<WindowId>>>,
+        detach_initial_snapshot: bool,
     ) -> Self {
         Self {
             conn,
@@ -1705,8 +1736,100 @@ impl EventForwarder {
             video_pipelines: HashMap::new(),
             popup_encoders: HashMap::new(),
             announced_windows: HashSet::new(),
+            popup_parents: HashMap::new(),
+            detached_windows,
+            detach_initial_snapshot,
             live_programs: HashMap::new(),
         }
+    }
+
+    fn is_detached(&self, window_id: WindowId) -> bool {
+        self.detached_windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&window_id)
+    }
+
+    /// Detach a remote GUI window from this display client: abort its video pipeline,
+    /// close the local window (and any child popups), and keep it alive on the server.
+    async fn detach_window(
+        &mut self,
+        send: &mut quinn::SendStream,
+        window_id: WindowId,
+    ) -> Result<()> {
+        self.detached_windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(window_id);
+        if let Some(pipeline) = self.video_pipelines.remove(&window_id) {
+            pipeline.task.abort();
+        }
+        let child_popups: Vec<WindowId> = self
+            .popup_parents
+            .iter()
+            .filter_map(|(&pid, &parent)| (parent == window_id).then_some(pid))
+            .collect();
+        for popup_id in child_popups {
+            self.popup_encoders.remove(&popup_id);
+            if self.announced_windows.remove(&popup_id) {
+                write_control_message(
+                    send,
+                    &ControlMessage::WindowClosed {
+                        window_id: popup_id,
+                    },
+                )
+                .await?;
+            }
+        }
+        if self.announced_windows.remove(&window_id) {
+            write_control_message(send, &ControlMessage::WindowClosed { window_id }).await?;
+        }
+        write_control_message(
+            send,
+            &ControlMessage::WindowDetached {
+                window_id,
+                detached: true,
+            },
+        )
+        .await
+    }
+
+    /// Reattach a previously detached remote GUI window and replay its current state and
+    /// latest frame from the compositor.
+    async fn attach_window(
+        &mut self,
+        send: &mut quinn::SendStream,
+        cmd_tx: &calloop::channel::Sender<CompositorCommand>,
+        window_id: WindowId,
+    ) -> Result<()> {
+        self.detached_windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&window_id);
+        write_control_message(
+            send,
+            &ControlMessage::WindowDetached {
+                window_id,
+                detached: false,
+            },
+        )
+        .await?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if cmd_tx
+            .send(CompositorCommand::SnapshotWindow {
+                window_id,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return Ok(());
+        }
+        if let Ok(events) = reply_rx.await {
+            for ev in events {
+                self.forward(send, ev).await?;
+            }
+        }
+        Ok(())
     }
 
     /// The popup whose pending lossless refresh is due next, and how long until it is.
@@ -1769,6 +1892,27 @@ impl EventForwarder {
         send: &mut quinn::SendStream,
         snapshot: Vec<CompositorEvent>,
     ) -> Result<()> {
+        let live_toplevels: HashSet<WindowId> = snapshot
+            .iter()
+            .filter_map(|ev| match ev {
+                CompositorEvent::WindowCreated { window_id, .. } => Some(*window_id),
+                _ => None,
+            })
+            .collect();
+        let mut detached_now: Vec<WindowId> = {
+            let mut detached = self
+                .detached_windows
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            detached.retain(|id| live_toplevels.contains(id));
+            if self.detach_initial_snapshot {
+                detached.extend(live_toplevels.iter().copied());
+                self.detach_initial_snapshot = false;
+            }
+            detached.iter().copied().collect()
+        };
+        detached_now.sort_unstable();
+
         let (stale_windows, stale_programs) =
             stale_entries(&self.announced_windows, &self.live_programs, &snapshot);
         for window_id in stale_windows {
@@ -1790,6 +1934,16 @@ impl EventForwarder {
         for ev in snapshot {
             self.forward(send, ev).await?;
         }
+        for window_id in detached_now {
+            write_control_message(
+                send,
+                &ControlMessage::WindowDetached {
+                    window_id,
+                    detached: true,
+                },
+            )
+            .await?;
+        }
         Ok(())
     }
 
@@ -1802,6 +1956,9 @@ impl EventForwarder {
                 width,
                 height,
             } => {
+                if self.is_detached(window_id) {
+                    return Ok(());
+                }
                 self.announced_windows.insert(window_id);
                 write_control_message(
                     send,
@@ -1823,6 +1980,10 @@ impl EventForwarder {
                 width,
                 height,
             } => {
+                self.popup_parents.insert(window_id, parent_id);
+                if self.is_detached(parent_id) || !self.announced_windows.contains(&parent_id) {
+                    return Ok(());
+                }
                 self.announced_windows.insert(window_id);
                 write_control_message(
                     send,
@@ -1844,6 +2005,9 @@ impl EventForwarder {
                 width,
                 height,
             } => {
+                if !self.announced_windows.contains(&window_id) {
+                    return Ok(());
+                }
                 write_control_message(
                     send,
                     &ControlMessage::PopupRepositioned {
@@ -1866,6 +2030,9 @@ impl EventForwarder {
                 input_bounds,
                 bgra,
             } => {
+                if !self.announced_windows.contains(&window_id) {
+                    return Ok(());
+                }
                 let selected_codec = self.selected_codec;
                 let st =
                     self.popup_encoders
@@ -1906,9 +2073,15 @@ impl EventForwarder {
                 .await?;
             }
             CompositorEvent::StartMove { window_id } => {
+                if self.is_detached(window_id) {
+                    return Ok(());
+                }
                 write_control_message(send, &ControlMessage::StartMove { window_id }).await?;
             }
             CompositorEvent::StartResize { window_id, edge } => {
+                if self.is_detached(window_id) {
+                    return Ok(());
+                }
                 write_control_message(send, &ControlMessage::StartResize { window_id, edge })
                     .await?;
             }
@@ -1916,6 +2089,9 @@ impl EventForwarder {
                 window_id,
                 maximized,
             } => {
+                if self.is_detached(window_id) {
+                    return Ok(());
+                }
                 write_control_message(
                     send,
                     &ControlMessage::SetMaximized {
@@ -1929,6 +2105,9 @@ impl EventForwarder {
                 window_id,
                 activation_token,
             } => {
+                if self.is_detached(window_id) {
+                    return Ok(());
+                }
                 write_control_message(
                     send,
                     &ControlMessage::ActivateWindow {
@@ -1939,12 +2118,18 @@ impl EventForwarder {
                 .await?;
             }
             CompositorEvent::SetMinimized { window_id } => {
+                if self.is_detached(window_id) {
+                    return Ok(());
+                }
                 write_control_message(send, &ControlMessage::SetMinimized { window_id }).await?;
             }
             CompositorEvent::SetFullscreen {
                 window_id,
                 fullscreen,
             } => {
+                if self.is_detached(window_id) {
+                    return Ok(());
+                }
                 write_control_message(
                     send,
                     &ControlMessage::SetFullscreen {
@@ -1972,6 +2157,9 @@ impl EventForwarder {
                 parent_id,
                 modal,
             } => {
+                if self.is_detached(window_id) {
+                    return Ok(());
+                }
                 write_control_message(
                     send,
                     &ControlMessage::WindowParent {
@@ -1983,6 +2171,9 @@ impl EventForwarder {
                 .await?;
             }
             CompositorEvent::ShowWindowMenu { window_id, x, y } => {
+                if self.is_detached(window_id) {
+                    return Ok(());
+                }
                 write_control_message(send, &ControlMessage::ShowWindowMenu { window_id, x, y })
                     .await?;
             }
@@ -1990,6 +2181,9 @@ impl EventForwarder {
                 window_id,
                 server_side,
             } => {
+                if self.is_detached(window_id) {
+                    return Ok(());
+                }
                 write_control_message(
                     send,
                     &ControlMessage::SetDecorationMode {
@@ -2005,6 +2199,9 @@ impl EventForwarder {
                 height,
                 scale_factor,
             } => {
+                if self.is_detached(window_id) {
+                    return Ok(());
+                }
                 write_control_message(
                     send,
                     &ControlMessage::WindowConfigured {
@@ -2021,18 +2218,28 @@ impl EventForwarder {
                 .await?;
             }
             CompositorEvent::WindowClosed { window_id } => {
-                self.announced_windows.remove(&window_id);
+                self.detached_windows
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&window_id);
+                self.popup_parents.remove(&window_id);
                 if let Some(pipeline) = self.video_pipelines.remove(&window_id) {
                     pipeline.task.abort();
                 }
                 self.popup_encoders.remove(&window_id);
-                write_control_message(send, &ControlMessage::WindowClosed { window_id }).await?;
+                if self.announced_windows.remove(&window_id) {
+                    write_control_message(send, &ControlMessage::WindowClosed { window_id })
+                        .await?;
+                }
             }
             CompositorEvent::CursorUpdate {
                 window_id,
                 visible,
                 shape_name,
             } => {
+                if self.is_detached(window_id) {
+                    return Ok(());
+                }
                 write_control_message(
                     send,
                     &ControlMessage::CursorUpdate {
@@ -2053,6 +2260,9 @@ impl EventForwarder {
                 hotspot_y,
                 bgra,
             } => {
+                if self.is_detached(window_id) {
+                    return Ok(());
+                }
                 write_control_message(
                     send,
                     &ControlMessage::CursorBitmap {
@@ -2108,6 +2318,9 @@ impl EventForwarder {
                 pixels,
                 damage,
             } => {
+                if self.is_detached(window_id) {
+                    return Ok(());
+                }
                 let (conn, selected_codec, session_start) =
                     (&self.conn, self.selected_codec, self.session_start);
                 let pipeline = self.video_pipelines.entry(window_id).or_insert_with(|| {
