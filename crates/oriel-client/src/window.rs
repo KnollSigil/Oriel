@@ -1527,7 +1527,9 @@ impl ClientApp {
             }
             let elapsed = win
                 .last_configure_sent
-                .map_or(RESIZE_CONFIGURE_MAX_WAIT, |t| now.saturating_duration_since(t));
+                .map_or(RESIZE_CONFIGURE_MAX_WAIT, |t| {
+                    now.saturating_duration_since(t)
+                });
             let ready = (!win.awaiting_resize_frame && elapsed >= RESIZE_CONFIGURE_MIN_INTERVAL)
                 || elapsed >= RESIZE_CONFIGURE_MAX_WAIT;
             if ready {
@@ -1891,9 +1893,9 @@ impl WindowHandler for ClientApp {
             let send_now = first
                 || non_size_changed
                 || (!win.awaiting_resize_frame
-                    && win
-                        .last_configure_sent
-                        .is_none_or(|t| now.saturating_duration_since(t) >= RESIZE_CONFIGURE_MIN_INTERVAL));
+                    && win.last_configure_sent.is_none_or(|t| {
+                        now.saturating_duration_since(t) >= RESIZE_CONFIGURE_MIN_INTERVAL
+                    }));
             if send_now {
                 debug!(
                     window_id,
@@ -2161,7 +2163,11 @@ impl KeyboardHandler for ClientApp {
             keycode: event.raw_code,
             pressed: false,
         });
-        if self.fallback_repeat.as_ref().is_some_and(|(k, _)| *k == event.raw_code) {
+        if self
+            .fallback_repeat
+            .as_ref()
+            .is_some_and(|(k, _)| *k == event.raw_code)
+        {
             self.stop_fallback_repeat();
         }
     }
@@ -3444,7 +3450,8 @@ pub fn run_event_loop(
         keyboard: None,
         loop_handle: loop_handle.clone(),
         local_repeat_disabled: false,
-        fallback_repeat_enabled: std::env::var_os("ORIEL_FORCE_KEY_REPEAT").is_none_or(|v| v != "0"),
+        fallback_repeat_enabled: std::env::var_os("ORIEL_FORCE_KEY_REPEAT")
+            .is_none_or(|v| v != "0"),
         fallback_repeat: None,
         themed_pointer: None,
         custom_cursor_surface: None,

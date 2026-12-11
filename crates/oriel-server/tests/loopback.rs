@@ -790,8 +790,7 @@ async fn start_detached_hides_existing_windows_and_persists_across_reconnect() {
     // Ensure no WindowCreated was sent while detached.
     let unexpected_create = tokio::task::spawn_blocking(move || {
         while let Ok(ev) = events.recv_timeout(Duration::from_millis(200)) {
-            if matches!(ev, ClientUiEvent::WindowCreated { window_id, .. } if window_id == WINDOW)
-            {
+            if matches!(ev, ClientUiEvent::WindowCreated { window_id, .. } if window_id == WINDOW) {
                 return true;
             }
         }
@@ -863,7 +862,10 @@ async fn start_detached_hides_existing_windows_and_persists_across_reconnect() {
     })
     .await
     .unwrap();
-    assert!(appeared, "detached window did not appear after AttachWindow");
+    assert!(
+        appeared,
+        "detached window did not appear after AttachWindow"
+    );
 
     client2.abort();
 }
@@ -903,20 +905,18 @@ async fn detach_pty_sends_detached_and_allows_reattach() {
     .await
     .unwrap();
 
-    let (pty_id, stream_offset) = match tokio::time::timeout(
-        Duration::from_secs(5),
-        read_pty_message(&mut pty_recv),
-    )
-    .await
-    .unwrap()
-    .unwrap()
-    {
-        Some(PtyMessage::Attached {
-            pty_id,
-            stream_offset,
-        }) => (pty_id, stream_offset),
-        other => panic!("expected PtyMessage::Attached, got {other:?}"),
-    };
+    let (pty_id, stream_offset) =
+        match tokio::time::timeout(Duration::from_secs(5), read_pty_message(&mut pty_recv))
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Some(PtyMessage::Attached {
+                pty_id,
+                stream_offset,
+            }) => (pty_id, stream_offset),
+            other => panic!("expected PtyMessage::Attached, got {other:?}"),
+        };
 
     // Request intentional detach over the display control stream.
     write_control_message(&mut ctrl_send, &ControlMessage::DetachPty { pty_id })
@@ -936,7 +936,10 @@ async fn detach_pty_sends_detached_and_allows_reattach() {
             other => panic!("expected PtyMessage::Detached, got {other:?}"),
         }
     }
-    assert!(got_detached, "PTY stream did not receive PtyMessage::Detached");
+    assert!(
+        got_detached,
+        "PTY stream did not receive PtyMessage::Detached"
+    );
 
     // Reattach to the same PTY id and verify the remote shell is still alive.
     let (mut pty_send2, mut pty_recv2) = conn.open_bi().await.unwrap();

@@ -1231,10 +1231,7 @@ fn spawn_terminal_command(
 
 /// Spawn a single Konsole window with one tab for each detached `pty_id` in chronological
 /// order (ascending PTY ID), reattaching all of them over `socket_path`.
-pub fn spawn_konsole_pty_tabs(
-    socket_path: &Path,
-    pty_ids: &[u64],
-) -> Result<std::process::Child> {
+pub fn spawn_konsole_pty_tabs(socket_path: &Path, pty_ids: &[u64]) -> Result<std::process::Child> {
     if pty_ids.is_empty() {
         bail!("no detached terminals to reattach");
     }
@@ -1265,9 +1262,7 @@ pub fn spawn_konsole_pty_tabs(
         );
     }
 
-    let (&last_id, leading_ids) = sorted_ids
-        .split_last()
-        .expect("sorted_ids is non-empty");
+    let (&last_id, leading_ids) = sorted_ids.split_last().expect("sorted_ids is non-empty");
     let attach_prefix = client_attach_prefix(fp_id.as_deref())?;
     let konsole_prefix = konsole_overlay_attach_prefix(&attach_prefix, is_flatpak);
 
@@ -1296,12 +1291,8 @@ pub fn spawn_konsole_pty_tabs(
                 last_profile_contents.as_bytes(),
             )?;
 
-            let tabs_contents = format_konsole_tabs_file(
-                &konsole_prefix,
-                socket_path,
-                leading_ids,
-                Some("Oriel"),
-            )?;
+            let tabs_contents =
+                format_konsole_tabs_file(&konsole_prefix, socket_path, leading_ids, Some("Oriel"))?;
             let tabs_path = overlay.overlay_root.join("reattach-tabs.txt");
             write_private_file_atomic(&tabs_path, tabs_contents.as_bytes())?;
 
@@ -1815,7 +1806,9 @@ name=other
         // Validation: empty pty_ids, empty prefix, `;;` delimiter, or control chars fail.
         assert!(format_konsole_tabs_file(&prefix, sock, &[], Some("Oriel")).is_err());
         assert!(format_konsole_tabs_file(&[], sock, &[1], Some("Oriel")).is_err());
-        assert!(format_konsole_tabs_file(&prefix, Path::new("/tmp/a;;b.sock"), &[1], None).is_err());
+        assert!(
+            format_konsole_tabs_file(&prefix, Path::new("/tmp/a;;b.sock"), &[1], None).is_err()
+        );
         assert!(format_konsole_tabs_file(&prefix, sock, &[1], Some("Oriel;;bad")).is_err());
         assert!(
             format_konsole_tabs_file(&["/bin/oriel\nevil".to_string()], sock, &[1], None).is_err()

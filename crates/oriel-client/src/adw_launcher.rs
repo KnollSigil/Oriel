@@ -1190,16 +1190,11 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
             } else {
                 0
             };
-            let konsole_available = last_term_list
-                .borrow()
-                .as_deref()
-                .is_some_and(has_konsole);
+            let konsole_available = last_term_list.borrow().as_deref().is_some_and(has_konsole);
             if detached_count >= 2 && konsole_available {
                 let reattach_all_btn = gtk::Button::builder()
                     .label(format!("Reattach all in Konsole ({detached_count})"))
-                    .tooltip_text(
-                        "Open all detached terminals as tabs in a single Konsole window",
-                    )
+                    .tooltip_text("Open all detached terminals as tabs in a single Konsole window")
                     .halign(gtk::Align::Fill)
                     .build();
                 let state_c = Rc::clone(&state);

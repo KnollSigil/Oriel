@@ -2191,8 +2191,7 @@ impl SmartTileEncoder {
 
         let old_w = self.width;
         let old_h = self.height;
-        let is_resize =
-            old_w != 0 && old_h != 0 && (width != old_w || height != old_h);
+        let is_resize = old_w != 0 && old_h != 0 && (width != old_w || height != old_h);
         let rapid_resize = is_resize
             && self
                 .last_resize
@@ -2212,9 +2211,8 @@ impl SmartTileEncoder {
             && (self.resizing || rapid_resize || quality <= RESIZE_CONGESTED_QUALITY);
 
         let old_expected_len = (old_w as usize) * (old_h as usize) * 4;
-        let preserve_overlap = is_resize
-            && !self.vram_resident
-            && self.ref_bgra.len() == old_expected_len;
+        let preserve_overlap =
+            is_resize && !self.vram_resident && self.ref_bgra.len() == old_expected_len;
 
         if is_keyframe {
             self.width = width;
@@ -2234,8 +2232,7 @@ impl SmartTileEncoder {
                 } else {
                     self.source_bgra.clear();
                 }
-                self.tiles =
-                    remap_tiles_preserve_overlap(&self.tiles, old_w, old_h, width, height);
+                self.tiles = remap_tiles_preserve_overlap(&self.tiles, old_w, old_h, width, height);
             } else {
                 self.ref_bgra.resize(expected_len, 0);
                 self.source_bgra.clear();
@@ -2251,7 +2248,8 @@ impl SmartTileEncoder {
         }
 
         // 1. Identify dirty 64x64 tiles and update per-tile motion streaks.
-        let source_valid = (!is_keyframe || preserve_overlap) && self.source_bgra.len() == expected_len;
+        let source_valid =
+            (!is_keyframe || preserve_overlap) && self.source_bgra.len() == expected_len;
         let damaged = damage
             .filter(|_| !is_keyframe)
             .map(|rects| damaged_tile_mask(rects, width, height, cols, rows));
@@ -2676,8 +2674,7 @@ impl SmartTileEncoder {
             self.last_resize = Some(now);
         }
 
-        let mut is_keyframe =
-            width != old_w || height != old_h || self.tiles.len() != total_tiles;
+        let mut is_keyframe = width != old_w || height != old_h || self.tiles.len() != total_tiles;
 
         // `cur_buf` only holds the previous frame's source if the last frame was VRAM-encoded too.
         let cur_holds_prev_source = self.vram_resident;
@@ -2721,8 +2718,7 @@ impl SmartTileEncoder {
             self.width = width;
             self.height = height;
             if preserve_overlap {
-                self.tiles =
-                    remap_tiles_preserve_overlap(&self.tiles, old_w, old_h, width, height);
+                self.tiles = remap_tiles_preserve_overlap(&self.tiles, old_w, old_h, width, height);
             } else {
                 self.tiles.clear();
                 self.tiles.resize(total_tiles, TileTrack::default());
@@ -8682,7 +8678,10 @@ mod tests {
         let f0 = make_textured_frame(320, 240, 0);
         let p0 = enc.encode(320, 240, &f0, 80);
         assert!(p0.is_keyframe && !p0.used_lossy);
-        assert_eq!(dec.decode(320, 240, &p0.payload).unwrap().as_slice(), f0.as_slice());
+        assert_eq!(
+            dec.decode(320, 240, &p0.payload).unwrap().as_slice(),
+            f0.as_slice()
+        );
 
         let f1 = make_textured_frame(384, 256, 7);
         let p_congested = enc.encode(384, 256, &f1, 48);
@@ -8710,7 +8709,10 @@ mod tests {
         while let Some(rpkt) = enc.encode_lossless_refresh(64, 512 * 1024) {
             latest = dec.decode(384, 256, &rpkt.payload).unwrap().to_vec();
         }
-        assert_eq!(latest, f1, "idle refresh after lossy resize must be bit-exact");
+        assert_eq!(
+            latest, f1,
+            "idle refresh after lossy resize must be bit-exact"
+        );
 
         // 2. Rapid consecutive resizes even at high quality (80) switch to lossy DCT intra.
         let mut enc2 = SmartTileEncoder::new();
@@ -8722,8 +8724,14 @@ mod tests {
         let pb = enc2.encode(320, 240, &b, 80);
         let pc = enc2.encode(384, 288, &c, 80);
         assert!(!pa.used_lossy);
-        assert!(!pb.used_lossy, "first resize at high quality stays lossless");
-        assert!(pc.is_keyframe && pc.used_lossy, "rapid second resize becomes lossy");
+        assert!(
+            !pb.used_lossy,
+            "first resize at high quality stays lossless"
+        );
+        assert!(
+            pc.is_keyframe && pc.used_lossy,
+            "rapid second resize becomes lossy"
+        );
         let _ = dec2.decode(256, 192, &pa.payload).unwrap();
         let _ = dec2.decode(320, 240, &pb.payload).unwrap();
         let mut latest2 = dec2.decode(384, 288, &pc.payload).unwrap().to_vec();
@@ -8757,7 +8765,10 @@ mod tests {
         let f0 = sample_canvas(256, 192);
         let p0 = enc.encode(256, 192, &f0, 80);
         assert_eq!(p0.dirty_tiles, 12);
-        assert_eq!(dec.decode(256, 192, &p0.payload).unwrap().as_slice(), f0.as_slice());
+        assert_eq!(
+            dec.decode(256, 192, &p0.payload).unwrap().as_slice(),
+            f0.as_slice()
+        );
 
         // Grow to 320x256 (5x4 = 20 tiles): top-left 12 tiles are identical -> only 8 new tiles sent!
         let f1 = sample_canvas(320, 256);
@@ -8767,7 +8778,10 @@ mod tests {
             p1.dirty_tiles, 8,
             "unchanged top-left 4x3 tiles should be skipped on grow"
         );
-        assert_eq!(dec.decode(320, 256, &p1.payload).unwrap().as_slice(), f1.as_slice());
+        assert_eq!(
+            dec.decode(320, 256, &p1.payload).unwrap().as_slice(),
+            f1.as_slice()
+        );
 
         // Shrink to 200x150 (non-64-aligned, 4x3 = 12 tiles): every remaining pixel is unchanged -> 0 dirty tiles!
         let f2 = sample_canvas(200, 150);
@@ -8777,7 +8791,10 @@ mod tests {
             p2.dirty_tiles, 0,
             "shrinking to an unchanged top-left crop should send 0 tiles"
         );
-        assert_eq!(dec.decode(200, 150, &p2.payload).unwrap().as_slice(), f2.as_slice());
+        assert_eq!(
+            dec.decode(200, 150, &p2.payload).unwrap().as_slice(),
+            f2.as_slice()
+        );
 
         // Grow back from non-64-aligned 200x150 to 270x200 (5x4 = 20 tiles) at congested Q=45:
         // top-left 3x2 = 6 full tiles inside (0..200, 0..150) are unchanged and skipped,
@@ -8793,7 +8810,10 @@ mod tests {
         while let Some(rpkt) = enc.encode_lossless_refresh(64, 512 * 1024) {
             latest = dec.decode(270, 200, &rpkt.payload).unwrap().to_vec();
         }
-        assert_eq!(latest, f3, "idle refresh after overlap-preserving lossy resize must be bit-exact");
+        assert_eq!(
+            latest, f3,
+            "idle refresh after overlap-preserving lossy resize must be bit-exact"
+        );
     }
 
     #[test]
