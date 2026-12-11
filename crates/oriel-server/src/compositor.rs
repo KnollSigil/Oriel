@@ -344,6 +344,11 @@ pub enum CompositorCommand {
         keycode: u32,
         pressed: bool,
     },
+    /// The client auto-repeated held key `keycode` (see `ControlMessage::KeyRepeat`).
+    KeyRepeat {
+        window_id: WindowId,
+        keycode: u32,
+    },
     KeyboardEnter {
         window_id: WindowId,
         pressed_keys: Vec<u32>,
@@ -2346,6 +2351,22 @@ impl AppState {
                         InputTime::from_millis(time_ms),
                         |_, _, _| FilterResult::Forward,
                     );
+                }
+            }
+            CompositorCommand::KeyRepeat { window_id, keycode } => {
+                if let Some(keyboard) = self.seat.get_keyboard() {
+                    // Only repeat into the window the key was pressed in; after a focus
+                    // change the key is no longer held there.
+                    let focus_matches = match (
+                        keyboard.current_focus(),
+                        self.keyboard_focus_target_for_window(window_id),
+                    ) {
+                        (Some(curr), Some(t)) => curr == t,
+                        _ => false,
+                    };
+                    if focus_matches {
+                        repeat_held_key(self, &keyboard, keycode, time_ms);
+                    }
                 }
             }
             CompositorCommand::KeyboardEnter {
@@ -6521,7 +6542,11 @@ fn run_compositor_loop(
     let xdg_activation_state = XdgActivationState::new::<AppState>(&dh);
 
     let mut seat = seat_state.new_wl_seat(&dh, "oriel-seat");
-    seat.add_keyboard(XkbConfig::default(), 200, 25)
+    // A repeat rate of 0 tells apps (and Xwayland) not to repeat keys themselves: the
+    // client repeats held keys at its local delay and rate and sends each repeat
+    // (`CompositorCommand::KeyRepeat`), so a release delayed by the network cannot make
+    // apps repeat a key that was only tapped.
+    seat.add_keyboard(XkbConfig::default(), KEY_REPEAT_DELAY_MS, 0)
         .context("failed to add virtual keyboard to seat")?;
     seat.add_pointer();
 
@@ -7021,6 +7046,41 @@ fn sync_keyboard_enter<D: SeatHandler + 'static>(
             keyboard.set_focus(state, Some(target), serial);
         }
     }
+}
+
+/// The repeat delay advertised to apps alongside a repeat rate of 0 (repeat disabled).
+const KEY_REPEAT_DELAY_MS: i32 = 600;
+
+/// evdev codes of keys that never auto-repeat (modifiers and locks); a repeat of one
+/// would double-count it in the XKB modifier state.
+const NON_REPEATING_KEYS: [u32; 11] = [29, 42, 54, 56, 58, 69, 70, 97, 100, 125, 126];
+
+/// Deliver one client-side auto-repeat of evdev key `evdev_keycode` as another press with
+/// no release in between. Apps and toolkits that repeat keys themselves on Wayland
+/// synthesize presses the same way, so a key that is still held keeps looking held (no
+/// spurious release) to programs that poll key state. Does nothing unless the key is held,
+/// e.g. when its release already arrived. Returns whether the repeat was delivered.
+fn repeat_held_key<D: SeatHandler + 'static>(
+    state: &mut D,
+    keyboard: &KeyboardHandle<D>,
+    evdev_keycode: u32,
+    time_ms: u32,
+) -> bool {
+    let kc = Keycode::from(evdev_keycode.saturating_add(8));
+    if NON_REPEATING_KEYS.contains(&evdev_keycode) || !keyboard.pressed_keys().contains(&kc) {
+        return false;
+    }
+    // `input` would absorb a press of a key that is already down; `input_forward` sends
+    // the event to the focused client without touching the XKB state.
+    keyboard.input_forward(
+        state,
+        kc,
+        KeyState::Pressed,
+        SERIAL_COUNTER.next_serial(),
+        InputTime::from_millis(time_ms),
+        false,
+    );
+    true
 }
 
 fn clear_keyboard_focus_and_keys<D: SeatHandler + 'static>(
@@ -7761,5 +7821,63 @@ mod tests {
                 RecordedKeyboardEvent::Modifiers(2, false, false, true, false),
             ]
         );
+    }
+
+    #[test]
+    fn client_key_repeat_is_delivered_as_press_without_release() {
+        const KEY_A: u32 = 30;
+
+        let mut seat_state = SeatState::new();
+        let mut seat = seat_state.new_seat("seat0");
+        let keyboard = seat
+            .add_keyboard(XkbConfig::default(), KEY_REPEAT_DELAY_MS, 0)
+            .unwrap();
+        let mut state = MockSeatState {
+            seat_state,
+            events: Vec::new(),
+        };
+        sync_keyboard_enter(
+            &mut state,
+            &keyboard,
+            Some(MockKeyboardTarget(1)),
+            &[],
+            SERIAL_COUNTER.next_serial(),
+            0,
+        );
+
+        // Not held: a repeat arriving after the release is dropped.
+        state.events.clear();
+        assert!(!repeat_held_key(&mut state, &keyboard, KEY_A, 5));
+        assert!(state.events.is_empty());
+
+        keyboard.input::<(), _>(
+            &mut state,
+            Keycode::from(KEY_A + 8),
+            KeyState::Pressed,
+            SERIAL_COUNTER.next_serial(),
+            InputTime::from_millis(10),
+            |_, _, _| FilterResult::Forward,
+        );
+        state.events.clear();
+
+        assert!(repeat_held_key(&mut state, &keyboard, KEY_A, 20));
+        assert_eq!(
+            state.events,
+            vec![RecordedKeyboardEvent::Key(1, KEY_A + 8, KeyState::Pressed),]
+        );
+        // Modifiers never repeat.
+        keyboard.input::<(), _>(
+            &mut state,
+            Keycode::from(42u32 + 8),
+            KeyState::Pressed,
+            SERIAL_COUNTER.next_serial(),
+            InputTime::from_millis(25),
+            |_, _, _| FilterResult::Forward,
+        );
+        state.events.clear();
+        assert!(!repeat_held_key(&mut state, &keyboard, 42, 30));
+        assert!(state.events.is_empty());
+        // Still held afterwards, so the final release from the client lifts it.
+        assert!(keyboard.pressed_keys().contains(&Keycode::from(KEY_A + 8)));
     }
 }

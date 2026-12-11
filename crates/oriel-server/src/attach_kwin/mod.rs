@@ -839,6 +839,11 @@ impl AttachState {
                 }
                 self.eis.key(keycode, pressed);
             }
+            CompositorCommand::KeyRepeat { .. } => {
+                // KWin repeats held keys itself and the EIS keyboard has no repeat event,
+                // so the client's repeats are not forwarded (a release and press pair
+                // would look like the key lifting).
+            }
             CompositorCommand::KeyboardEnter { window_id, .. } => {
                 self.ensure_window_active(window_id);
             }

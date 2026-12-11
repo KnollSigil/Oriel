@@ -1438,6 +1438,9 @@ async fn run_display_session(
                     Some(ControlMessage::KeyEvent { window_id, keycode, pressed }) => {
                         let _ = cmd_tx.send(CompositorCommand::KeyEvent { window_id, keycode, pressed });
                     }
+                    Some(ControlMessage::KeyRepeat { window_id, keycode }) => {
+                        let _ = cmd_tx.send(CompositorCommand::KeyRepeat { window_id, keycode });
+                    }
                     Some(ControlMessage::KeyboardEnter { window_id, pressed_keys }) => {
                         let _ = cmd_tx.send(CompositorCommand::KeyboardEnter { window_id, pressed_keys });
                     }

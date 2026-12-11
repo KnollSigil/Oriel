@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Current protocol version, sent in the control-stream preamble.
-pub const PROTOCOL_VERSION: u32 = 29;
+pub const PROTOCOL_VERSION: u32 = 30;
 
 /// Whether `layout` is a plausible GNOME `button-layout` (e.g. `appmenu:minimize,maximize,close`,
 /// or `close,minimize` with no `:` for left-side buttons only) for
@@ -536,12 +536,17 @@ pub enum ControlMessage {
         dx: f64,
         dy: f64,
     },
-    /// Client -> Server: keyboard key event (evdev keycode + UTF-8 optional text).
+    /// Client -> Server: keyboard key event (evdev keycode).
     KeyEvent {
         window_id: WindowId,
         keycode: u32,
         pressed: bool,
     },
+    /// Client -> Server: held key `keycode` auto-repeated locally, at the client's
+    /// repeat delay and rate. The server's apps are told not to repeat keys themselves,
+    /// since network delay on the release would make them repeat a key that was only
+    /// tapped; the server delivers each repeat as another press of the held key, with no release.
+    KeyRepeat { window_id: WindowId, keycode: u32 },
 
     /// Bidirectional: the sender's clipboard changed (see [`selection`]). `mimes` are the
     /// types the receiver fetches on paste with [`BidiStreamHeader::SelectionData`];
@@ -1336,6 +1341,10 @@ mod tests {
             pressed_keys: vec![29, 42],
         };
         let kbd_leave = ControlMessage::KeyboardLeave { window_id: 9 };
+        let key_repeat = ControlMessage::KeyRepeat {
+            window_id: 9,
+            keycode: 30,
+        };
         let frame_ack = ControlMessage::FrameAck {
             window_id: 9,
             pts_ns: 123_456_789,
@@ -1357,6 +1366,7 @@ mod tests {
         write_control_message(&mut tx, &scheme).await.unwrap();
         write_control_message(&mut tx, &kbd_enter).await.unwrap();
         write_control_message(&mut tx, &kbd_leave).await.unwrap();
+        write_control_message(&mut tx, &key_repeat).await.unwrap();
         write_control_message(&mut tx, &frame_ack).await.unwrap();
         write_control_message(&mut tx, &display_scale)
             .await
@@ -1391,6 +1401,10 @@ mod tests {
         assert_eq!(
             read_control_message(&mut rx).await.unwrap().unwrap(),
             kbd_leave
+        );
+        assert_eq!(
+            read_control_message(&mut rx).await.unwrap().unwrap(),
+            key_repeat
         );
         assert_eq!(
             read_control_message(&mut rx).await.unwrap().unwrap(),
