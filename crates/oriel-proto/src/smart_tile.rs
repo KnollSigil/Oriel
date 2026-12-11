@@ -8281,4 +8281,178 @@ mod tests {
             }
         }
     }
+
+    #[cfg(all(feature = "gpu-encoder", unix))]
+    #[test]
+    fn partial_tile_half_and_quarter_res_zero_drift_across_cpu_and_all_gpus() {
+        use std::os::unix::fs::MetadataExt;
+
+        // Non-multiple-of-64 HiDPI dimensions: right edge has `tw = 30`, bottom edge has `th = 32`
+        // (matching `2560x1440` where `1440 % 64 == 32`).
+        let (w, h) = (1630u32, 1056u32);
+        let make_frame = |step: i32| -> Vec<u8> {
+            let mut fb = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h as i32 {
+                for x in 0..w as i32 {
+                    let idx = ((y as u32 * w + x as u32) * 4) as usize;
+                    let sx = (x + step * 7).rem_euclid(512);
+                    let sy = (y + step * 5).rem_euclid(512);
+                    fb[idx] = ((sx * 9 + sy * 5) & 0xFF) as u8;
+                    fb[idx + 1] = (((sx * 11) ^ (sy * 13)) & 0xFF) as u8;
+                    fb[idx + 2] = ((sx * 17 + sy * 19 + step * 23) & 0xFF) as u8;
+                    fb[idx + 3] = 255;
+                }
+            }
+            fb
+        };
+
+        // 1. Verify CPU encoder vs scalar/SIMD decoder has zero drift and exact lossless refresh.
+        {
+            let mut enc = SmartTileEncoder::new();
+            let mut dec_simd = SmartTileDecoder::new();
+            let mut dec_scalar = SmartTileDecoder::new();
+            let mut last = Vec::new();
+            for &(step, q) in &[(0, 78u8), (1, 78), (2, 50), (3, 24), (4, 50)] {
+                last = make_frame(step);
+                let pkt = enc.encode(w, h, &last, q);
+                let d_simd = dec_simd.decode(w, h, &pkt.payload).unwrap();
+                FORCE_SCALAR.set(true);
+                let d_scalar = dec_scalar.decode(w, h, &pkt.payload).unwrap();
+                FORCE_SCALAR.set(false);
+                assert_eq!(
+                    d_simd.as_slice(),
+                    d_scalar.as_slice(),
+                    "CPU SIMD vs scalar decode mismatch at step={step} Q={q}"
+                );
+                assert_eq!(
+                    d_simd.as_slice(),
+                    enc.ref_bgra.as_slice(),
+                    "CPU encoder ref vs decoder mismatch at step={step} Q={q}"
+                );
+            }
+            let mut final_dec = Vec::new();
+            while let Some(rpkt) = enc.encode_lossless_refresh(64, 512 * 1024) {
+                final_dec = dec_simd.decode(w, h, &rpkt.payload).unwrap().to_vec();
+            }
+            assert_eq!(
+                final_dec, last,
+                "CPU partial-tile stream failed to converge losslessly"
+            );
+        }
+
+        // 2. Verify every available hardware DRM render node (both discrete and integrated GPUs,
+        // e.g. AMD wave64 and Intel SIMD16/32) maintains zero VRAM reference drift across
+        // Full-Res (`Q=78`), Half-Res (`Q=50`), and Quarter-Res (`Q=24`).
+        let mut engines: Vec<(String, Arc<gpu::SmartTileGpuEngine>)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/dev/dri") {
+            let mut paths: Vec<_> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("renderD"))
+                })
+                .collect();
+            paths.sort();
+            for path in paths {
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    if let Some(eng) = gpu::engine_for_drm_dev(meta.rdev()) {
+                        engines.push((path.display().to_string(), eng));
+                    }
+                }
+            }
+        }
+        if engines.is_empty() {
+            if let Some(eng) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) {
+                engines.push(("fallback".into(), eng));
+            }
+        }
+
+        for (label, engine) in engines {
+            let tex = engine.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("test_partial_vram"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let gpu_frame = vram::GpuTextureFrame {
+                engine: Arc::clone(&engine),
+                texture: tex.clone(),
+                view,
+                crop_x: 0,
+                crop_y: 0,
+                width: w,
+                height: h,
+                rb_swizzle: false,
+                external_memory: false,
+            };
+
+            let mut enc = SmartTileEncoder::new();
+            let mut dec = SmartTileDecoder::new();
+            let mut last = Vec::new();
+            for &(step, q) in &[(0, 78u8), (1, 78), (2, 50), (3, 24), (4, 50)] {
+                last = make_frame(step);
+                engine.queue().write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &last,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 4),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let pkt = enc.encode_gpu_texture(&gpu_frame, q).unwrap();
+                let dec_bgra = dec.decode(w, h, &pkt.payload).unwrap();
+                let vram_ref = enc
+                    .vram_state
+                    .as_ref()
+                    .unwrap()
+                    .download_ref_bgra()
+                    .unwrap();
+                if dec_bgra.as_slice() != vram_ref.as_slice() {
+                    for i in (0..last.len()).step_by(4) {
+                        if dec_bgra[i..i + 4] != vram_ref[i..i + 4] {
+                            let px = (i / 4) as u32;
+                            panic!(
+                                "VRAM drift on {label} at step={step} Q={q} pixel ({}, {}): dec={:?} vram_ref={:?}",
+                                px % w,
+                                px / w,
+                                &dec_bgra[i..i + 4],
+                                &vram_ref[i..i + 4]
+                            );
+                        }
+                    }
+                }
+            }
+
+            let mut latest_dec = Vec::new();
+            while let Some(rpkt) = enc.encode_lossless_refresh(64, 512 * 1024) {
+                latest_dec = dec.decode(w, h, &rpkt.payload).unwrap().to_vec();
+            }
+            assert_eq!(
+                latest_dec, last,
+                "VRAM idle lossless refresh failed to converge bit-identically on {label}"
+            );
+        }
+    }
 }

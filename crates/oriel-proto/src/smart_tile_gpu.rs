@@ -669,6 +669,7 @@ fn encode_fullres_tiles_batch(
         workgroupBarrier();
 
         // Inverse 1D IDCT along rows (shift = 17) + Reconstruct plane: 64 threads = 8 blocks * 8 rows/block!
+        var y_out: array<i32, 8>;
         if (seq_blk_lane < total_active_blocks) {
             let ro = local_blk * 64u + line_idx * 8u;
             let x0 = wg_multi_tmp[ro];
@@ -694,7 +695,6 @@ fn encode_fullres_tiles_batch(
             let o2 = C5 * x1 - C1 * x3 + C7 * x5 + C3 * x7;
             let o3 = C7 * x1 - C5 * x3 + C3 * x5 - C1 * x7;
 
-            var y_out: array<i32, 8>;
             y_out[0] = clamp(wg_multi_ref[ro]      + ((e0 + o0 + 65536) >> 17u), 0, 255);
             y_out[1] = clamp(wg_multi_ref[ro + 1u] + ((e1 + o1 + 65536) >> 17u), 0, 255);
             y_out[2] = clamp(wg_multi_ref[ro + 2u] + ((e2 + o2 + 65536) >> 17u), 0, 255);
@@ -720,15 +720,19 @@ fn encode_fullres_tiles_batch(
                     let c_idx = dst_base + c;
                     wg_c_packed[c_idx] = (wg_c_packed[c_idx] & 0xFFFFFF00u) | u32(y_out[c]);
                 }
-            } else {
-                let c_seq = seq_blk_lane - num_luma - num_chroma;
-                let by = c_seq / chroma_bx;
-                let bx = c_seq % chroma_bx;
-                let dst_base = (by * 8u + line_idx) * 32u + bx * 8u;
-                for (var c = 0u; c < 8u; c = c + 1u) {
-                    let c_idx = dst_base + c;
-                    wg_c_packed[c_idx] = (wg_c_packed[c_idx] & 0xFFFF00FFu) | (u32(y_out[c]) << 8u);
-                }
+            }
+        }
+        // On partial tiles (`tw <= 48` or `th <= 48`), Cb and Cr blocks can land in the same
+        // 8-block batch and update adjacent bytes of `wg_c_packed` across subgroups.
+        workgroupBarrier();
+        if (seq_blk_lane < total_active_blocks && !is_y_lane && !is_cb_lane) {
+            let c_seq = seq_blk_lane - num_luma - num_chroma;
+            let by = c_seq / chroma_bx;
+            let bx = c_seq % chroma_bx;
+            let dst_base = (by * 8u + line_idx) * 32u + bx * 8u;
+            for (var c = 0u; c < 8u; c = c + 1u) {
+                let c_idx = dst_base + c;
+                wg_c_packed[c_idx] = (wg_c_packed[c_idx] & 0xFFFF00FFu) | (u32(y_out[c]) << 8u);
             }
         }
         workgroupBarrier();
@@ -1177,6 +1181,43 @@ pub fn engine_for_drm_dev(drm_dev_id: u64) -> Option<Arc<SmartTileGpuEngine>> {
     let created = SmartTileGpuEngine::try_new_for_drm_dev(Some(drm_dev_id), false).map(Arc::new);
     map.insert(drm_dev_id, created.clone());
     created
+}
+
+/// Return the preference tier (`0 = DiscreteGpu`, `1 = IntegratedGpu`, `2 = VirtualGpu`,
+/// `3 = Other/Unknown`) for a Linux DRM device ID (`st_rdev` of `/dev/dri/renderD*` or `card*`),
+/// so callers selecting a render node automatically prefer discrete GPUs over integrated ones.
+pub fn drm_dev_priority(drm_dev_id: u64) -> u8 {
+    static PRIORITIES: OnceLock<Vec<(u64, u8)>> = OnceLock::new();
+    let table = PRIORITIES.get_or_init(|| {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let mut entries = Vec::new();
+        for adapter in pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN)) {
+            let prio = match adapter.get_info().device_type {
+                wgpu::DeviceType::DiscreteGpu => 0,
+                wgpu::DeviceType::IntegratedGpu => 1,
+                wgpu::DeviceType::VirtualGpu => 2,
+                _ => 3,
+            };
+            if let Some((prim, rend)) = vulkan_adapter_drm_devs(&adapter) {
+                if prim != 0 {
+                    entries.push((prim, prio));
+                }
+                if rend != 0 {
+                    entries.push((rend, prio));
+                }
+            }
+        }
+        entries
+    });
+    table
+        .iter()
+        .filter(|(dev, _)| *dev == drm_dev_id)
+        .map(|(_, prio)| *prio)
+        .min()
+        .unwrap_or(3)
 }
 
 #[allow(clippy::unnecessary_cast)]

@@ -2298,6 +2298,9 @@ async fn run_window_video_pipeline(
     let mut in_flight_pts: VecDeque<u64> = VecDeque::new();
     let mut last_pts_ns: u64 = 0;
     let mut quality: u8 = 80;
+    let mut quality_ceiling: u8 = 82;
+    let mut clean_lossy_streak: u32 = 0;
+    let mut backpressure_streak: u8 = 0;
     let mut last_congestion: Option<Instant> = None;
     let mut last_dims: Option<(u32, u32, u32, u32, FrameRect, FrameRect)> = None;
     let mut refining_idle = false;
@@ -2305,6 +2308,9 @@ async fn run_window_video_pipeline(
     let mut damage_valid = true;
     const IDLE_REFRESH_DELAY: Duration = Duration::from_millis(120);
     const CONGESTION_COOLDOWN: Duration = Duration::from_millis(500);
+    const CEILING_PROBE_STREAK: u32 = 90;
+    const MIN_QUALITY: u8 = 22;
+    const MAX_QUALITY: u8 = 82;
     const LOSSY_CLIMB_BYTE_CAP: usize = 95_000;
     const LOSSY_NUDGE_BYTE_CAP: usize = 130_000;
 
@@ -2415,6 +2421,7 @@ async fn run_window_video_pipeline(
             encoder = Some(enc);
             if !still_has_lossy {
                 refining_idle = false;
+                quality_ceiling = quality_ceiling.saturating_add(6).min(MAX_QUALITY);
             }
             let Some(frame) = frame_opt else {
                 refining_idle = false;
@@ -2529,19 +2536,43 @@ async fn run_window_video_pipeline(
             "sent video frame"
         );
         if !do_idle_refresh {
-            if ack_timed_out || ack_wait_elapsed > Duration::from_millis(80) {
-                quality = quality.saturating_sub(12).max(26);
+            if ack_wait_elapsed > Duration::from_millis(14)
+                || send_elapsed > Duration::from_millis(14)
+            {
+                backpressure_streak = backpressure_streak.saturating_add(1);
+            } else {
+                backpressure_streak = 0;
+            }
+
+            if ack_timed_out || ack_wait_elapsed > Duration::from_millis(120) {
+                quality_ceiling = quality.saturating_sub(6).max(MIN_QUALITY);
+                quality = quality.saturating_sub(20).max(MIN_QUALITY);
+                clean_lossy_streak = 0;
+                backpressure_streak = 0;
+                last_congestion = Some(Instant::now());
+            } else if ack_wait_elapsed > Duration::from_millis(80) {
+                quality_ceiling = quality.saturating_sub(4).max(MIN_QUALITY);
+                quality = quality.saturating_sub(12).max(MIN_QUALITY);
+                clean_lossy_streak = 0;
+                backpressure_streak = 0;
                 last_congestion = Some(Instant::now());
             } else if ack_wait_elapsed > Duration::from_millis(30)
                 || send_elapsed > Duration::from_millis(20)
             {
-                quality = quality.saturating_sub(6).max(26);
+                quality_ceiling = quality.saturating_sub(2).max(MIN_QUALITY);
+                quality = quality.saturating_sub(6).max(MIN_QUALITY);
+                clean_lossy_streak = 0;
+                backpressure_streak = 0;
                 last_congestion = Some(Instant::now());
             } else if frame.used_lossy
-                && frame.data.len() >= LOSSY_NUDGE_BYTE_CAP
-                && ack_wait_elapsed > Duration::from_millis(15)
+                && ((frame.data.len() >= LOSSY_NUDGE_BYTE_CAP
+                    && ack_wait_elapsed > Duration::from_millis(15))
+                    || backpressure_streak >= 3)
             {
-                quality = quality.saturating_sub(4).max(26);
+                quality_ceiling = quality.saturating_sub(2).max(MIN_QUALITY);
+                quality = quality.saturating_sub(4).max(MIN_QUALITY);
+                clean_lossy_streak = 0;
+                backpressure_streak = 0;
                 last_congestion = Some(Instant::now());
             } else if frame.used_lossy
                 && frame.data.len() < LOSSY_CLIMB_BYTE_CAP
@@ -2549,8 +2580,18 @@ async fn run_window_video_pipeline(
                 && send_elapsed < Duration::from_millis(8)
                 && last_congestion.is_none_or(|t| t.elapsed() >= CONGESTION_COOLDOWN)
             {
-                let step = if quality < 44 { 1 } else { 2 };
-                quality = (quality + step).min(82);
+                clean_lossy_streak = clean_lossy_streak.saturating_add(1);
+                if quality < quality_ceiling {
+                    if clean_lossy_streak.is_multiple_of(2) {
+                        quality = (quality + 1).min(quality_ceiling);
+                    }
+                } else if clean_lossy_streak >= CEILING_PROBE_STREAK {
+                    // Probe gently above the last congestion point rather than jumping straight
+                    // across the Quarter-Res / Half-Res / Full-Res resolution cliffs every 500ms.
+                    clean_lossy_streak = 0;
+                    quality_ceiling = (quality_ceiling + 1).min(MAX_QUALITY);
+                    quality = (quality + 1).min(quality_ceiling);
+                }
             }
         }
 

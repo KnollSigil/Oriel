@@ -1299,6 +1299,7 @@ fn encode_vram_tiles_batch(
         }
         workgroupBarrier();
 
+        var y_out: array<i32, 8>;
         if (seq_blk_lane < total_active_blocks) {
             let ro = local_blk * 64u + line_idx * 8u;
             let x0 = vwg_multi_tmp[ro];
@@ -1318,7 +1319,6 @@ fn encode_vram_tiles_batch(
             let o2 = C5 * x1 - C1 * x3 + C7 * x5 + C3 * x7;
             let o3 = C7 * x1 - C5 * x3 + C3 * x5 - C1 * x7;
 
-            var y_out: array<i32, 8>;
             y_out[0] = clamp(vwg_multi_ref[ro]      + ((e0 + o0 + 65536) >> 17u), 0, 255);
             y_out[1] = clamp(vwg_multi_ref[ro + 1u] + ((e1 + o1 + 65536) >> 17u), 0, 255);
             y_out[2] = clamp(vwg_multi_ref[ro + 2u] + ((e2 + o2 + 65536) >> 17u), 0, 255);
@@ -1344,15 +1344,19 @@ fn encode_vram_tiles_batch(
                     let c_idx = dst_base + c;
                     vwg_c_packed[c_idx] = (vwg_c_packed[c_idx] & 0xFFFFFF00u) | u32(y_out[c]);
                 }
-            } else {
-                let c_seq = seq_blk_lane - num_luma - num_chroma;
-                let by = c_seq / chroma_bx;
-                let bx = c_seq % chroma_bx;
-                let dst_base = (by * 8u + line_idx) * c_stride + bx * 8u;
-                for (var c = 0u; c < 8u; c = c + 1u) {
-                    let c_idx = dst_base + c;
-                    vwg_c_packed[c_idx] = (vwg_c_packed[c_idx] & 0xFFFF00FFu) | (u32(y_out[c]) << 8u);
-                }
+            }
+        }
+        // Cb and Cr blocks can fall in the same 8-block batch (always in scale 2/4 and on partial
+        // scale 1 tiles) and update adjacent bytes of the same `vwg_c_packed` u32 across subgroups.
+        workgroupBarrier();
+        if (seq_blk_lane < total_active_blocks && !is_y_lane && !is_cb_lane) {
+            let c_seq = seq_blk_lane - num_luma - num_chroma;
+            let by = c_seq / chroma_bx;
+            let bx = c_seq % chroma_bx;
+            let dst_base = (by * 8u + line_idx) * c_stride + bx * 8u;
+            for (var c = 0u; c < 8u; c = c + 1u) {
+                let c_idx = dst_base + c;
+                vwg_c_packed[c_idx] = (vwg_c_packed[c_idx] & 0xFFFF00FFu) | (u32(y_out[c]) << 8u);
             }
         }
         workgroupBarrier();
@@ -1543,6 +1547,8 @@ fn encode_vram_tiles_batch(
     workgroupBarrier();
 
     // Write reconstructed BGRA directly into `vtb_ref_bgra` in VRAM!
+    let max_scaled_x = max(scaled_w, 1u) - 1u;
+    let max_scaled_y = max(scaled_h, 1u) - 1u;
     for (var idx = lane; idx < 4096u; idx = idx + 64u) {
         let py = idx >> 6u;
         let px = idx & 63u;
@@ -1554,9 +1560,9 @@ fn encode_vram_tiles_batch(
                 cp = vwg_c_packed[(py >> 1u) * 32u + (px >> 1u)];
             } else if (scale == 2u) {
                 let hy0 = py >> 1u;
-                let hy1 = select(min(hy0 + 1u, 31u), hy0, (py & 1u) == 0u);
+                let hy1 = select(min(hy0 + 1u, max_scaled_y), hy0, (py & 1u) == 0u);
                 let hx0 = px >> 1u;
-                let hx1 = select(min(hx0 + 1u, 31u), hx0, (px & 1u) == 0u);
+                let hx1 = select(min(hx0 + 1u, max_scaled_x), hx0, (px & 1u) == 0u);
                 y_val = (vwg_y_packed[hy0 * 32u + hx0]
                     + vwg_y_packed[hy0 * 32u + hx1]
                     + vwg_y_packed[hy1 * 32u + hx0]
@@ -1564,11 +1570,11 @@ fn encode_vram_tiles_batch(
                 cp = vwg_c_packed[(hy0 >> 1u) * 16u + (hx0 >> 1u)];
             } else {
                 let qy0 = py >> 2u;
-                let qy1 = min(qy0 + 1u, 15u);
+                let qy1 = min(qy0 + 1u, max_scaled_y);
                 let wy = i32(py & 3u);
                 let wy0 = 4 - wy;
                 let qx0 = px >> 2u;
-                let qx1 = min(qx0 + 1u, 15u);
+                let qx1 = min(qx0 + 1u, max_scaled_x);
                 let wx = i32(px & 3u);
                 let wx0 = 4 - wx;
                 let r0 = qy0 * 16u;

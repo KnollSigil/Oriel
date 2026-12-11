@@ -364,13 +364,15 @@ pub fn ycbcr420_half_to_bgra_tile_scalar(
     th: u32,
 ) {
     let stride = fb_w as usize * 4;
+    let max_hx = (tw as usize).div_ceil(2).saturating_sub(1);
+    let max_hy = (th as usize).div_ceil(2).saturating_sub(1);
     for py in 0..(th as usize) {
         let row_base = (y0 as usize + py) * stride + (x0 as usize) * 4;
         let hy0 = py >> 1;
         let hy1 = if (py & 1) == 0 {
             hy0
         } else {
-            (hy0 + 1).min(31)
+            (hy0 + 1).min(max_hy)
         };
         let r0 = hy0 * 32;
         let r1 = hy1 * 32;
@@ -380,7 +382,7 @@ pub fn ycbcr420_half_to_bgra_tile_scalar(
             let hx1 = if (px & 1) == 0 {
                 hx0
             } else {
-                (hx0 + 1).min(31)
+                (hx0 + 1).min(max_hx)
             };
             let y =
                 (y_plane[r0 + hx0] + y_plane[r0 + hx1] + y_plane[r1 + hx0] + y_plane[r1 + hx1] + 2)
@@ -484,10 +486,12 @@ pub fn ycbcr420_quarter_to_bgra_tile_scalar(
     th: u32,
 ) {
     let stride = fb_w as usize * 4;
+    let max_qx = (tw as usize).div_ceil(4).saturating_sub(1);
+    let max_qy = (th as usize).div_ceil(4).saturating_sub(1);
     for py in 0..(th as usize) {
         let row_base = (y0 as usize + py) * stride + (x0 as usize) * 4;
         let qy0 = py >> 2;
-        let qy1 = (qy0 + 1).min(15);
+        let qy1 = (qy0 + 1).min(max_qy);
         let wy = (py & 3) as i32;
         let wy0 = 4 - wy;
         let r0 = qy0 * 16;
@@ -495,7 +499,7 @@ pub fn ycbcr420_quarter_to_bgra_tile_scalar(
         let cy = qy0 >> 1;
         for px in 0..(tw as usize) {
             let qx0 = px >> 2;
-            let qx1 = (qx0 + 1).min(15);
+            let qx1 = (qx0 + 1).min(max_qx);
             let wx = (px & 3) as i32;
             let wx0 = 4 - wx;
             let top = y_plane[r0 + qx0] * wx0 + y_plane[r0 + qx1] * wx;
@@ -1602,6 +1606,7 @@ pub mod avx2 {
         let perm_hx1_last = _mm256_setr_epi32(4, 5, 5, 6, 6, 7, 7, 7);
         let perm_chroma = _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1);
 
+        let max_hy = (th as usize).div_ceil(2).saturating_sub(1);
         for py in 0..(th as usize) {
             let dst_row = bgra
                 .as_mut_ptr()
@@ -1610,7 +1615,7 @@ pub mod avx2 {
             let hy1 = if (py & 1) == 0 {
                 hy0
             } else {
-                (hy0 + 1).min(31)
+                (hy0 + 1).min(max_hy)
             };
             let r0 = hy0 * 32;
             let r1 = hy1 * 32;
@@ -1883,12 +1888,13 @@ pub mod avx2 {
         let mut yb = [0i32; 24];
         let mut ab = [0i32; 24];
 
+        let max_qy = (th as usize).div_ceil(4).saturating_sub(1);
         for py in 0..(th as usize) {
             let dst_row = bgra
                 .as_mut_ptr()
                 .add((y0 as usize + py) * stride + (x0 as usize) * 4);
             let qy0 = py >> 2;
-            let qy1 = (qy0 + 1).min(15);
+            let qy1 = (qy0 + 1).min(max_qy);
             let wy = (py & 3) as i32;
             let wy0 = 4 - wy;
             let v_wy0 = _mm256_set1_epi32(wy0);

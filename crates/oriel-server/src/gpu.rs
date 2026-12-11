@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{anyhow, bail, Context, Result};
-use oriel_proto::smart_tile::gpu::{engine_for_drm_dev, SmartTileGpuEngine};
+use oriel_proto::smart_tile::gpu::{drm_dev_priority, engine_for_drm_dev, SmartTileGpuEngine};
 use oriel_proto::smart_tile::vram::{ExportedDmabufTexture, GpuTextureFrame};
 use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
 use smithay::backend::allocator::{Buffer as _, Format, Fourcc, Modifier};
@@ -325,7 +325,7 @@ impl GpuImporter {
             bail!("libEGL.so.1 is not installed");
         }
 
-        let candidates: Vec<(EGLDevice, DrmNode)> = EGLDevice::enumerate()
+        let mut candidates: Vec<(EGLDevice, DrmNode)> = EGLDevice::enumerate()
             .context("EGL cannot enumerate GPU devices")?
             .filter(|dev| !dev.is_software())
             .filter_map(|dev| {
@@ -334,6 +334,12 @@ impl GpuImporter {
             })
             .filter(|(_, node)| wanted.is_none_or(|w| w.dev_id() == node.dev_id()))
             .collect();
+
+        // EGL enumerates PCI bus order (often placing a motherboard iGPU ahead of a discrete GPU);
+        // prefer discrete GPUs in `Auto` mode while keeping integrated GPUs as fallback.
+        if wanted.is_none() && candidates.len() > 1 {
+            candidates.sort_by_key(|(_, node)| drm_dev_priority(node.dev_id()));
+        }
 
         if candidates.is_empty() {
             return Err(match &wanted {
