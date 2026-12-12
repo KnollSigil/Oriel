@@ -86,7 +86,7 @@ fn use_gpu() -> bool {
 /// Tile edge length in pixels (must be a multiple of 16 for 4:2:0 8x8 DCT blocks).
 pub const TILE_SIZE: u32 = 64;
 
-const PACKET_VERSION: u8 = 1;
+const PACKET_VERSION: u8 = 2;
 const FLAG_KEYFRAME: u8 = 1 << 0;
 /// Frame carries a dominant scroll motion vector `(mv_dx, mv_dy)` (`i16`, `i16`) after copy rects,
 /// allowing tiles to use `MODE_MV_SKIP` or `MODE_FLAG_MV` against the previous reference frame.
@@ -112,6 +112,18 @@ const MODE_DCT_QUARTER_INTER: u8 = 7;
 const MODE_LOSSLESS_RESIDUAL: u8 = 8;
 /// Exact bit-for-bit copy of `(x0 - mv_dx, y0 - mv_dy, tw, th)` from the previous reference frame.
 const MODE_MV_SKIP: u8 = 9;
+/// AV1-style Screen Content Coding: single solid color fill (`3 B` `[B,G,R]` or `4 B` `[B,G,R,A]`).
+const MODE_SOLID: u8 = 10;
+/// AV1-style Screen Content Coding: `2..=16` color exact palette with per-row Neighbor Color Cache
+/// inheritance (`u16` bitmask) and 1/2/4-bit packed indices XOR-predicted against the row above.
+const MODE_PALETTE: u8 = 11;
+/// Practical Screen Content Coding adaptation for FreeType/GTK antialiased text: 2-endpoint
+/// linear blend ramp (`c_bg`, `c_fg`, 4-bit `t in 0..=15` XOR-above-row plane).
+const MODE_TEXT_RAMP: u8 = 12;
+
+const CPU_SCAN_OPAQUE: u8 = 1 << 0;
+const CPU_SCAN_SOLID: u8 = 1 << 1;
+const CPU_SCAN_SCC: u8 = 1 << 2;
 
 /// Bit flag OR'd onto any `MODE_DCT_*INTER` tile mode to carry a per-tile 2D motion vector
 /// `(dx: i8, dy: i8)` for panning video and moving objects.
@@ -2400,11 +2412,12 @@ impl SmartTileEncoder {
             1
         };
 
+        let resize_active = self.resizing;
         // Attempt unified hardware GPU compute shader batching when encoding a large batch of full-res tiles.
         #[cfg_attr(not(feature = "gpu-encoder"), allow(unused_mut))]
         let mut source_copied_during_gpu = false;
         #[cfg(not(feature = "gpu-encoder"))]
-        let gpu_encoded: Option<(bool, bool)> = None;
+        let gpu_encoded: Option<(bool, bool, RowColorCache)> = None;
         #[cfg(feature = "gpu-encoder")]
         let gpu_encoded = if use_gpu()
             && !is_keyframe
@@ -2425,6 +2438,8 @@ impl SmartTileEncoder {
                     width,
                     height,
                     &dirty_tiles,
+                    quality,
+                    resize_active,
                     massive_motion,
                     frame_mv,
                     &luma_q,
@@ -2441,7 +2456,7 @@ impl SmartTileEncoder {
             None
         };
 
-        let (used_lossy, used_local_mv) = if let Some(res) = gpu_encoded {
+        let (used_lossy, used_local_mv, mut tail_row_cache) = if let Some(res) = gpu_encoded {
             res
         } else {
             let prev_ref_slice: Option<&[u8]> = if frame_mv.is_some() || enable_local_mv {
@@ -2498,7 +2513,8 @@ impl SmartTileEncoder {
                 }
 
                 let test_overrides = snapshot_test_overrides();
-                let mut band_outputs: Vec<(Vec<u8>, bool, bool)> = Vec::with_capacity(num_workers);
+                let mut band_outputs: Vec<(Vec<u8>, bool, bool, RowColorCache)> =
+                    Vec::with_capacity(num_workers);
                 std::thread::scope(|s| {
                     let mut handles = Vec::with_capacity(num_workers);
                     for (ref_chunk, cur_chunk, tile_chunk, y_offset, tidx_offset, items) in
@@ -2509,6 +2525,7 @@ impl SmartTileEncoder {
                             let mut out = Vec::with_capacity(items.len() * 512);
                             let mut local_lossy = false;
                             let mut local_mv_used = false;
+                            let mut row_cache = RowColorCache::new();
                             encode_tile_batch(
                                 ref_chunk,
                                 prev_ref_slice,
@@ -2521,17 +2538,20 @@ impl SmartTileEncoder {
                                 &items,
                                 is_keyframe,
                                 lossy_keyframe,
+                                resize_active,
+                                quality,
                                 massive_motion,
                                 prefer_half_res,
                                 prefer_quarter_res,
                                 frame_mv,
                                 &luma_q,
                                 &chroma_q,
+                                &mut row_cache,
                                 &mut out,
                                 &mut local_lossy,
                                 &mut local_mv_used,
                             );
-                            (out, local_lossy, local_mv_used)
+                            (out, local_lossy, local_mv_used, row_cache)
                         }));
                     }
                     for h in handles {
@@ -2541,15 +2561,20 @@ impl SmartTileEncoder {
 
                 let mut any_lossy = false;
                 let mut any_local_mv = false;
-                for (chunk_out, lossy, lmv) in band_outputs {
+                let mut last_cache = RowColorCache::new();
+                for (chunk_out, lossy, lmv, band_cache) in band_outputs {
+                    if !chunk_out.is_empty() {
+                        last_cache = band_cache;
+                    }
                     self.scratch_packet.extend_from_slice(&chunk_out);
                     any_lossy |= lossy;
                     any_local_mv |= lmv;
                 }
-                (any_lossy, any_local_mv)
+                (any_lossy, any_local_mv, last_cache)
             } else {
                 let mut any_lossy = false;
                 let mut any_local_mv = false;
+                let mut row_cache = RowColorCache::new();
                 encode_tile_batch(
                     &mut self.ref_bgra,
                     prev_ref_slice,
@@ -2562,17 +2587,20 @@ impl SmartTileEncoder {
                     &dirty_tiles,
                     is_keyframe,
                     lossy_keyframe,
+                    resize_active,
+                    quality,
                     massive_motion,
                     prefer_half_res,
                     prefer_quarter_res,
                     frame_mv,
                     &luma_q,
                     &chroma_q,
+                    &mut row_cache,
                     &mut self.scratch_packet,
                     &mut any_lossy,
                     &mut any_local_mv,
                 );
-                (any_lossy, any_local_mv)
+                (any_lossy, any_local_mv, row_cache)
             }
         };
 
@@ -2593,6 +2621,7 @@ impl SmartTileEncoder {
                     if self.scratch_packet.len() - raw_start >= SETTLED_REFINE_MAX_RAW_BYTES {
                         break;
                     }
+                    tail_row_cache.advance_tile(tx as u32, ty as u32);
                     let x0 = (tx as u32) * TILE_SIZE;
                     let y0 = (ty as u32) * TILE_SIZE;
                     let tw = (width - x0).min(TILE_SIZE);
@@ -2609,6 +2638,7 @@ impl SmartTileEncoder {
                         y0,
                         tw,
                         th,
+                        &mut tail_row_cache,
                         &mut residual_samples,
                         &mut self.scratch_packet,
                     );
@@ -2916,44 +2946,60 @@ impl SmartTileEncoder {
 
         if can_fast_ui {
             let mut commit_rects = Vec::with_capacity(dirty_tiles.len());
+            let mut recon_scatter_rects = Vec::new();
+            let mut recon_scatter_pixels = Vec::new();
+            let mut row_cache = RowColorCache::new();
+            let mut fast_used_lossy = false;
             for &(tx, ty, x0, y0, tw, th, tidx, sflags, solid_px) in &dirty_tiles {
+                row_cache.advance_tile(tx as u32, ty as u32);
                 self.scratch_packet
                     .extend_from_slice(&(tx as u16).to_le_bytes());
                 self.scratch_packet
                     .extend_from_slice(&(ty as u16).to_le_bytes());
                 if (sflags & vram::SCAN_FLAG_SOLID) != 0 {
-                    self.scratch_packet.push(MODE_LOSSLESS_RAW);
-                    let px_bytes = solid_px.to_le_bytes();
-                    let count = (tw as usize) * (th as usize);
-                    self.scratch_packet.reserve(count * 4);
-                    for _ in 0..count {
-                        self.scratch_packet.extend_from_slice(&px_bytes);
-                    }
+                    write_solid_tile(
+                        solid_px,
+                        (sflags & vram::SCAN_FLAG_OPAQUE) != 0,
+                        &mut row_cache,
+                        &mut self.scratch_packet,
+                    );
+                    self.tiles[tidx].is_lossy = false;
+                    commit_rects.push(vram::TileRect { x0, y0, tw, th });
                 } else {
                     let slot = ((sflags >> 8) as usize) - 1;
                     let ex_base = slot * 32768;
                     let cur_tile = &fast_extract_slice[ex_base..ex_base + 16384];
                     let ref_tile = &fast_extract_slice[ex_base + 16384..ex_base + 32768];
-                    write_lossless_tile_extracted(
+                    let (cflags, _) = classify_cpu_tile(cur_tile, 64, 0, 0, tw, th);
+                    if let Some((ramp_lossy, ramp_recon)) = write_lossless_tile_extracted(
                         cur_tile,
                         ref_tile,
                         tw,
                         th,
                         false,
+                        (cflags & CPU_SCAN_SCC) != 0 && quality > 28,
+                        &mut row_cache,
                         &mut self.scratch_packet,
-                    );
+                    ) {
+                        self.tiles[tidx].is_lossy = ramp_lossy;
+                        fast_used_lossy |= ramp_lossy;
+                        recon_scatter_rects.push(vram::TileRect { x0, y0, tw, th });
+                        recon_scatter_pixels.extend_from_slice(&ramp_recon);
+                    } else {
+                        self.tiles[tidx].is_lossy = false;
+                        commit_rects.push(vram::TileRect { x0, y0, tw, th });
+                    }
                 }
-                self.tiles[tidx].is_lossy = false;
-                commit_rects.push(vram::TileRect { x0, y0, tw, th });
             }
-            self.vram_state
-                .as_mut()
-                .unwrap()
-                .commit_cur_to_ref_tiles(&commit_rects);
-            let payload = compress_packet_adaptive(&self.scratch_packet, false);
+            let vs = self.vram_state.as_mut().unwrap();
+            vs.commit_cur_to_ref_tiles(&commit_rects);
+            if !recon_scatter_rects.is_empty() {
+                vs.scatter_recon_tiles(&recon_scatter_rects, &recon_scatter_pixels);
+            }
+            let payload = compress_packet_adaptive(&self.scratch_packet, fast_used_lossy);
             return Ok(SmartTilePacket {
                 is_keyframe: false,
-                used_lossy: false,
+                used_lossy: fast_used_lossy,
                 had_copy_rect: false,
                 dirty_tiles: dirty_tile_count,
                 payload,
@@ -2968,12 +3014,14 @@ impl SmartTileEncoder {
         {
             let is_opaque = (sflags & vram::SCAN_FLAG_OPAQUE) != 0;
             let is_solid = (sflags & vram::SCAN_FLAG_SOLID) != 0;
-            let wants_lossy = if is_keyframe {
-                lossy_keyframe && !is_solid
-            } else {
-                i < num_changed
-                    && (self.tiles[tidx].motion_streak >= MOTION_STREAK_THRESHOLD || massive_motion)
-            };
+            let wants_lossy = !is_solid
+                && if is_keyframe {
+                    lossy_keyframe
+                } else {
+                    i < num_changed
+                        && (self.tiles[tidx].motion_streak >= MOTION_STREAK_THRESHOLD
+                            || massive_motion)
+                };
 
             let mut cflags = 0u32;
             if wants_lossy {
@@ -3032,10 +3080,13 @@ impl SmartTileEncoder {
                 let mut any_local_mv = false;
                 let mut refine_ref_local: Vec<u8> = Vec::new();
                 let mut refine_samples = Vec::new();
+                let mut row_cache = RowColorCache::new();
+                let resize_active = self.resizing;
 
                 for (cmd_idx, &(tx, ty, x0, y0, tw, th, tidx, _sflags, solid_px)) in
                     dirty_tiles.iter().enumerate()
                 {
+                    row_cache.advance_tile(tx as u32, ty as u32);
                     let cmd = cmds[cmd_idx];
                     let mv_word = mv_res[cmd_idx];
                     if (mv_word & vram::MV_RESULT_SKIP) != 0 {
@@ -3121,13 +3172,7 @@ impl SmartTileEncoder {
                     } else if !wants_lossy && is_solid {
                         out_buf.extend_from_slice(&(tx as u16).to_le_bytes());
                         out_buf.extend_from_slice(&(ty as u16).to_le_bytes());
-                        out_buf.push(MODE_LOSSLESS_RAW);
-                        let px_bytes = solid_px.to_le_bytes();
-                        let count = (tw as usize) * (th as usize);
-                        out_buf.reserve(count * 4);
-                        for _ in 0..count {
-                            out_buf.extend_from_slice(&px_bytes);
-                        }
+                        write_solid_tile(solid_px, is_opaque, &mut row_cache, out_buf);
                         tiles_slice[tidx].is_lossy = false;
                     } else if !wants_lossy {
                         out_buf.extend_from_slice(&(tx as u16).to_le_bytes());
@@ -3147,21 +3192,34 @@ impl SmartTileEncoder {
                                 0,
                                 tw,
                                 th,
+                                &mut row_cache,
                                 &mut refine_samples,
                                 out_buf,
                             );
                             tiles_slice[tidx].motion_streak = 0;
+                            tiles_slice[tidx].is_lossy = false;
                         } else {
-                            write_lossless_tile_extracted(
+                            let (cflags, _) = classify_cpu_tile(cur_tile, 64, 0, 0, tw, th);
+                            let allow_ramp =
+                                (cflags & CPU_SCAN_SCC) != 0 && !resize_active && quality > 28;
+                            if let Some((ramp_lossy, ramp_recon)) = write_lossless_tile_extracted(
                                 cur_tile,
                                 ref_tile,
                                 tw,
                                 th,
                                 is_keyframe,
+                                allow_ramp,
+                                &mut row_cache,
                                 out_buf,
-                            );
+                            ) {
+                                tiles_slice[tidx].is_lossy = ramp_lossy;
+                                any_lossy |= ramp_lossy;
+                                alpha_scatter_rects.push(vram::TileRect { x0, y0, tw, th });
+                                alpha_scatter_pixels.extend_from_slice(&ramp_recon);
+                            } else {
+                                tiles_slice[tidx].is_lossy = false;
+                            }
                         }
-                        tiles_slice[tidx].is_lossy = false;
                     } else {
                         // Semi-transparent lossy alpha tile: encode on 64x64 local buffer with zero-MV
                         let ex_base = (cmd.extract_idx as usize) * 32768;
@@ -3183,12 +3241,15 @@ impl SmartTileEncoder {
                             &[(tx, ty, 0, 0, tw, th, 0)],
                             is_keyframe,
                             lossy_keyframe,
+                            resize_active,
+                            quality,
                             massive_motion,
                             prefer_half_res,
                             prefer_quarter_res,
                             None,
                             &luma_q,
                             &chroma_q,
+                            &mut row_cache,
                             out_buf,
                             &mut local_lossy,
                             &mut local_mv_unused,
@@ -3285,8 +3346,10 @@ impl SmartTileEncoder {
                 let mut residual_samples =
                     Vec::with_capacity((TILE_SIZE as usize) * (TILE_SIZE as usize) * 4);
                 let mut ref_local = [0u8; 16384];
+                let mut row_cache = RowColorCache::new();
 
                 for (idx, &(tx, ty, tw, th, tidx)) in candidates.iter().enumerate() {
+                    row_cache.advance_tile(tx as u32, ty as u32);
                     let ex_base = idx * 32768;
                     let cur_tile = &extract_bytes[ex_base..ex_base + 16384];
                     ref_local.copy_from_slice(&extract_bytes[ex_base + 16384..ex_base + 32768]);
@@ -3301,6 +3364,7 @@ impl SmartTileEncoder {
                         0,
                         tw,
                         th,
+                        &mut row_cache,
                         &mut residual_samples,
                         scratch_packet,
                     );
@@ -3367,6 +3431,7 @@ impl SmartTileEncoder {
         let mut ready_payload: Option<Vec<u8>> = None;
         let mut residual_samples =
             Vec::with_capacity((TILE_SIZE as usize) * (TILE_SIZE as usize) * 4);
+        let mut row_cache = RowColorCache::new();
 
         'outer: for ty in 0..rows {
             let y0 = (ty as u32) * TILE_SIZE;
@@ -3376,6 +3441,7 @@ impl SmartTileEncoder {
                 if !self.tiles[tidx].is_lossy {
                     continue;
                 }
+                row_cache.advance_tile(tx as u32, ty as u32);
                 let x0 = (tx as u32) * TILE_SIZE;
                 let tw = (self.width - x0).min(TILE_SIZE);
                 self.scratch_packet
@@ -3390,6 +3456,7 @@ impl SmartTileEncoder {
                     y0,
                     tw,
                     th,
+                    &mut row_cache,
                     &mut residual_samples,
                     &mut self.scratch_packet,
                 );
@@ -3461,13 +3528,15 @@ fn encode_tiles_with_gpu(
     fb_w: u32,
     fb_h: u32,
     items: &[(usize, usize, u32, u32, u32, u32, usize)],
+    quality: u8,
+    resizing: bool,
     massive_motion: bool,
     frame_mv: Option<(i16, i16)>,
     luma_q: &[i32; 64],
     chroma_q: &[i32; 64],
     out: &mut Vec<u8>,
     on_submitted: impl FnOnce(),
-) -> Option<(bool, bool)> {
+) -> Option<(bool, bool, RowColorCache)> {
     #[allow(clippy::large_enum_variant)]
     enum TilePlan {
         MvSkip {
@@ -3541,8 +3610,18 @@ fn encode_tiles_with_gpu(
             }
         }
 
-        let wants_lossy = tiles[tidx].motion_streak >= MOTION_STREAK_THRESHOLD || massive_motion;
-        if !wants_lossy || !tile_is_opaque(cur_bgra, fb_w, x0, y0, tw, th) {
+        let (scan_flags, _) = classify_cpu_tile(cur_bgra, fb_w, x0, y0, tw, th);
+        let is_solid = (scan_flags & CPU_SCAN_SOLID) != 0;
+        let is_scc = (scan_flags & CPU_SCAN_SCC) != 0;
+        let is_opaque = (scan_flags & CPU_SCAN_OPAQUE) != 0;
+        let scc_exempt_lossy = is_scc
+            && !resizing
+            && quality > 28
+            && tiles[tidx].motion_streak < MOTION_STREAK_THRESHOLD;
+        let wants_lossy = !is_solid
+            && !scc_exempt_lossy
+            && (tiles[tidx].motion_streak >= MOTION_STREAK_THRESHOLD || massive_motion);
+        if !wants_lossy || !is_opaque {
             if has_prev_ref {
                 needs_prev_copy_on_cpu = true;
             }
@@ -3695,6 +3774,7 @@ fn encode_tiles_with_gpu(
     let cols = fb_w.div_ceil(TILE_SIZE) as usize;
     let mut used_lossy = false;
     let mut used_local_mv = false;
+    let mut tail_cache = RowColorCache::new();
 
     let apply_plan_range = |plan_slice: &[TilePlan],
                             batch_mv_info: &[(u8, Option<(i8, i8)>)],
@@ -3705,6 +3785,7 @@ fn encode_tiles_with_gpu(
                             tidx_offset: usize,
                             qblocks_flat: &[i32],
                             recon_flat: &[u8],
+                            row_cache: &mut RowColorCache,
                             out_buf: &mut Vec<u8>,
                             local_lossy: &mut bool,
                             local_mv_used: &mut bool| {
@@ -3731,6 +3812,7 @@ fn encode_tiles_with_gpu(
                     sx,
                     sy,
                 } => {
+                    row_cache.advance_tile(tx as u32, ty as u32);
                     out_buf.extend_from_slice(&(tx as u16).to_le_bytes());
                     out_buf.extend_from_slice(&(ty as u16).to_le_bytes());
                     out_buf.push(MODE_MV_SKIP);
@@ -3758,6 +3840,7 @@ fn encode_tiles_with_gpu(
                     batch_idx,
                     ..
                 } => {
+                    row_cache.advance_tile(tx as u32, ty as u32);
                     *local_lossy = true;
                     out_buf.extend_from_slice(&(tx as u16).to_le_bytes());
                     out_buf.extend_from_slice(&(ty as u16).to_le_bytes());
@@ -3843,12 +3926,15 @@ fn encode_tiles_with_gpu(
                         std::slice::from_ref(&item),
                         false,
                         false,
+                        resizing,
+                        quality,
                         massive_motion,
                         false,
                         false,
                         frame_mv,
                         luma_q,
                         chroma_q,
+                        row_cache,
                         out_buf,
                         local_lossy,
                         local_mv_used,
@@ -3931,6 +4017,7 @@ fn encode_tiles_with_gpu(
                             let mut local_out = Vec::with_capacity(plan_chunk.len() * 512);
                             let mut l_lossy = false;
                             let mut l_mv = false;
+                            let mut band_cache = RowColorCache::new();
                             apply_plan_range(
                                 plan_chunk,
                                 mv_info_ref,
@@ -3941,11 +4028,12 @@ fn encode_tiles_with_gpu(
                                 tidx_offset,
                                 qblocks_flat,
                                 recon_flat,
+                                &mut band_cache,
                                 &mut local_out,
                                 &mut l_lossy,
                                 &mut l_mv,
                             );
-                            (local_out, l_lossy, l_mv)
+                            (local_out, l_lossy, l_mv, band_cache)
                         }));
                     }
                     for h in handles {
@@ -3953,7 +4041,10 @@ fn encode_tiles_with_gpu(
                     }
                 });
 
-                for (chunk_out, l_lossy, l_mv) in band_outputs {
+                for (chunk_out, l_lossy, l_mv, band_cache) in band_outputs {
+                    if !chunk_out.is_empty() {
+                        tail_cache = band_cache;
+                    }
                     out.extend_from_slice(&chunk_out);
                     used_lossy |= l_lossy;
                     used_local_mv |= l_mv;
@@ -3969,6 +4060,7 @@ fn encode_tiles_with_gpu(
                     0,
                     qblocks_flat,
                     recon_flat,
+                    &mut tail_cache,
                     out,
                     &mut used_lossy,
                     &mut used_local_mv,
@@ -3977,7 +4069,7 @@ fn encode_tiles_with_gpu(
         },
     )?;
 
-    Some((used_lossy, used_local_mv))
+    Some((used_lossy, used_local_mv, tail_cache))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3993,12 +4085,15 @@ fn encode_tile_batch(
     items: &[(usize, usize, u32, u32, u32, u32, usize)],
     is_keyframe: bool,
     lossy_keyframe: bool,
+    resizing: bool,
+    quality: u8,
     massive_motion: bool,
     prefer_half_res: bool,
     prefer_quarter_res: bool,
     frame_mv: Option<(i16, i16)>,
     luma_q: &[i32; 64],
     chroma_q: &[i32; 64],
+    row_cache: &mut RowColorCache,
     out: &mut Vec<u8>,
     used_lossy: &mut bool,
     used_local_mv: &mut bool,
@@ -4045,6 +4140,7 @@ fn encode_tile_batch(
     let mut last_local_mv: (i8, i8) = (0, 0);
 
     for &(tx, ty, x0, y0, tw, th, tidx) in items {
+        row_cache.advance_tile(tx as u32, ty as u32);
         let local_y0 = y0 - y_offset;
         let local_tidx = tidx - tidx_offset;
         out.extend_from_slice(&(tx as u16).to_le_bytes());
@@ -4073,12 +4169,30 @@ fn encode_tile_batch(
             }
         }
 
-        let wants_lossy = if is_keyframe {
-            lossy_keyframe
-        } else {
-            tiles[local_tidx].motion_streak >= MOTION_STREAK_THRESHOLD || massive_motion
-        };
-        let has_alpha = wants_lossy && !tile_is_opaque(cur_bgra, fb_w, x0, local_y0, tw, th);
+        let (scan_flags, solid_px) = classify_cpu_tile(cur_bgra, fb_w, x0, local_y0, tw, th);
+        let is_solid = (scan_flags & CPU_SCAN_SOLID) != 0;
+        let is_scc = (scan_flags & CPU_SCAN_SCC) != 0;
+        let is_opaque = (scan_flags & CPU_SCAN_OPAQUE) != 0;
+
+        if is_solid {
+            write_solid_tile(solid_px, is_opaque, row_cache, out);
+            fill_bgra_tile_u32(ref_bgra, fb_w, x0, local_y0, tw, th, solid_px);
+            tiles[local_tidx].is_lossy = false;
+            continue;
+        }
+
+        let scc_exempt_lossy = is_scc
+            && !lossy_keyframe
+            && !resizing
+            && quality > 28
+            && tiles[local_tidx].motion_streak < MOTION_STREAK_THRESHOLD;
+        let wants_lossy = !scc_exempt_lossy
+            && if is_keyframe {
+                lossy_keyframe
+            } else {
+                tiles[local_tidx].motion_streak >= MOTION_STREAK_THRESHOLD || massive_motion
+            };
+        let has_alpha = wants_lossy && !is_opaque;
         let alpha_flag = if has_alpha { MODE_FLAG_ALPHA } else { 0 };
 
         // Pick the best temporal predictor:
@@ -4588,7 +4702,8 @@ fn encode_tile_batch(
             );
             tiles[local_tidx].is_lossy = true;
         } else {
-            write_lossless_tile(
+            let allow_ramp = is_scc && is_opaque && !resizing && quality > 28;
+            let ramp_lossy = write_scc_or_lossless_tile(
                 ref_bgra,
                 cur_bgra,
                 fb_w,
@@ -4596,10 +4711,16 @@ fn encode_tile_batch(
                 local_y0,
                 tw,
                 th,
+                is_opaque,
                 is_keyframe,
+                allow_ramp,
+                row_cache,
                 out,
             );
-            tiles[local_tidx].is_lossy = false;
+            if ramp_lossy {
+                *used_lossy = true;
+            }
+            tiles[local_tidx].is_lossy = ramp_lossy;
         }
     }
 }
@@ -5080,6 +5201,609 @@ pub fn xor_decode_row(dst_row: &mut [u8], src_row: &[u8]) {
     simd::xor_decode_row_scalar(dst_row, src_row);
 }
 
+#[derive(Clone)]
+struct RowColorCache {
+    row_ty: u32,
+    last_tx: u32,
+    len: u8,
+    colors: [u32; 16],
+}
+
+impl RowColorCache {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            row_ty: u32::MAX,
+            last_tx: u32::MAX,
+            len: 0,
+            colors: [0; 16],
+        }
+    }
+
+    /// Synchronize cache lifecycle across left-to-right tile rows and horizontal worker bands.
+    #[inline]
+    fn advance_tile(&mut self, tx: u32, ty: u32) {
+        if ty != self.row_ty || tx <= self.last_tx {
+            self.row_ty = ty;
+            self.len = 0;
+        }
+        self.last_tx = tx;
+    }
+
+    #[inline]
+    fn find(&self, color: u32) -> Option<u8> {
+        for i in 0..(self.len as usize) {
+            if self.colors[i] == color {
+                return Some(i as u8);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, color: u32) {
+        if let Some(pos) = self.find(color) {
+            let p = pos as usize;
+            if p > 0 {
+                self.colors.copy_within(0..p, 1);
+                self.colors[0] = color;
+            }
+            return;
+        }
+        let cap = (self.len as usize).min(15);
+        if cap > 0 {
+            self.colors.copy_within(0..cap, 1);
+        }
+        self.colors[0] = color;
+        if self.len < 16 {
+            self.len += 1;
+        }
+    }
+}
+
+/// Single-pass zero-allocation CPU tile scan returning `(CPU_SCAN_*, first_px_u32)`.
+fn classify_cpu_tile(bgra: &[u8], fb_w: u32, x0: u32, y0: u32, tw: u32, th: u32) -> (u8, u32) {
+    if tw == 0 || th == 0 {
+        return (CPU_SCAN_OPAQUE | CPU_SCAN_SOLID, 0xFF00_0000);
+    }
+    let stride = fb_w as usize * 4;
+    let first_off = (y0 as usize) * stride + (x0 as usize) * 4;
+    let first_px = u32::from_le_bytes([
+        bgra[first_off],
+        bgra[first_off + 1],
+        bgra[first_off + 2],
+        bgra[first_off + 3],
+    ]);
+    let mut and_mask = u32::MAX;
+    let mut all_same = true;
+    let mut horiz_eq = 0u32;
+    let mut sharp_step = 0u32;
+    let mut vert_neq = 0u32;
+    let mut prev_row_first = first_px;
+
+    for py in 0..(th as usize) {
+        let row_off = (y0 as usize + py) * stride + (x0 as usize) * 4;
+        let row_first = u32::from_le_bytes([
+            bgra[row_off],
+            bgra[row_off + 1],
+            bgra[row_off + 2],
+            bgra[row_off + 3],
+        ]);
+        if py > 0 && row_first != prev_row_first {
+            vert_neq += 1;
+        }
+        prev_row_first = row_first;
+        and_mask &= row_first;
+        if row_first != first_px {
+            all_same = false;
+        }
+        let mut prev_px = row_first;
+        for px in 1..(tw as usize) {
+            let p = row_off + px * 4;
+            let cur_px = u32::from_le_bytes([bgra[p], bgra[p + 1], bgra[p + 2], bgra[p + 3]]);
+            and_mask &= cur_px;
+            if cur_px == prev_px {
+                horiz_eq += 1;
+            } else {
+                all_same = false;
+                let db = (cur_px & 0xFF).abs_diff(prev_px & 0xFF);
+                let dg = ((cur_px >> 8) & 0xFF).abs_diff((prev_px >> 8) & 0xFF);
+                let dr = ((cur_px >> 16) & 0xFF).abs_diff((prev_px >> 16) & 0xFF);
+                if db.max(dg).max(dr) >= 16 {
+                    sharp_step += 1;
+                }
+                prev_px = cur_px;
+            }
+        }
+    }
+
+    let mut flags = 0u8;
+    if (and_mask & 0xFF00_0000) == 0xFF00_0000 {
+        flags |= CPU_SCAN_OPAQUE;
+    }
+    if all_same {
+        flags |= CPU_SCAN_SOLID;
+    } else {
+        let pairs = tw.saturating_sub(1) * th;
+        let has_bimodal_runs = pairs > 0
+            && horiz_eq * 100 >= pairs * 68
+            && sharp_step >= 1
+            && sharp_step * 4 >= (pairs - horiz_eq);
+        let is_clean_h_divider = horiz_eq == pairs && vert_neq <= 2;
+        if has_bimodal_runs || is_clean_h_divider {
+            flags |= CPU_SCAN_SCC;
+        }
+    }
+    (flags, first_px)
+}
+
+#[inline]
+fn fill_bgra_tile_u32(
+    dst_bgra: &mut [u8],
+    fb_w: u32,
+    x0: u32,
+    y0: u32,
+    tw: u32,
+    th: u32,
+    color: u32,
+) {
+    let stride = fb_w as usize * 4;
+    let px_bytes = color.to_le_bytes();
+    for py in 0..(th as usize) {
+        let row_off = (y0 as usize + py) * stride + (x0 as usize) * 4;
+        for px in 0..(tw as usize) {
+            let p = row_off + px * 4;
+            dst_bgra[p..p + 4].copy_from_slice(&px_bytes);
+        }
+    }
+}
+
+#[inline]
+fn write_solid_tile(
+    solid_px: u32,
+    is_opaque: bool,
+    row_cache: &mut RowColorCache,
+    out: &mut Vec<u8>,
+) {
+    let b = solid_px.to_le_bytes();
+    if is_opaque && b[3] == 255 {
+        out.push(MODE_SOLID);
+        out.extend_from_slice(&b[..3]);
+        row_cache.insert(u32::from_le_bytes([b[0], b[1], b[2], 255]));
+    } else {
+        out.push(MODE_SOLID | MODE_FLAG_ALPHA);
+        out.extend_from_slice(&b);
+        row_cache.insert(solid_px);
+    }
+}
+
+#[inline]
+fn eval_text_ramp_lut(c_bg: u32, c_fg: u32) -> [u32; 16] {
+    let bg = c_bg.to_le_bytes();
+    let fg = c_fg.to_le_bytes();
+    let mut lut = [0u32; 16];
+    for t in 0..16u32 {
+        let inv = 15 - t;
+        let b = (((bg[0] as u32 * inv + fg[0] as u32 * t) * 4369 + 32768) >> 16) as u8;
+        let g = (((bg[1] as u32 * inv + fg[1] as u32 * t) * 4369 + 32768) >> 16) as u8;
+        let r = (((bg[2] as u32 * inv + fg[2] as u32 * t) * 4369 + 32768) >> 16) as u8;
+        lut[t as usize] = u32::from_le_bytes([b, g, r, 255]);
+    }
+    lut
+}
+
+/// Attempt lossless `MODE_SOLID` (1 color) or `MODE_PALETTE` (`2..=16` exact colors) with
+/// per-row `RowColorCache` inheritance and XOR-above-row index prediction.
+#[allow(clippy::too_many_arguments)]
+fn try_write_palette_tile(
+    mut ref_bgra: Option<&mut [u8]>,
+    cur_bgra: &[u8],
+    fb_w: u32,
+    x0: u32,
+    y0: u32,
+    tw: u32,
+    th: u32,
+    is_opaque: bool,
+    row_cache: &mut RowColorCache,
+    out: &mut Vec<u8>,
+) -> bool {
+    if tw == 0 || th == 0 {
+        return false;
+    }
+    let stride = fb_w as usize * 4;
+    let mut uniq_colors = [0u32; 16];
+    let mut uniq_counts = [0u32; 16];
+    let mut n_uniq = 0usize;
+
+    for py in 0..(th as usize) {
+        let row_off = (y0 as usize + py) * stride + (x0 as usize) * 4;
+        for px in 0..(tw as usize) {
+            let p = row_off + px * 4;
+            let c = u32::from_le_bytes([
+                cur_bgra[p],
+                cur_bgra[p + 1],
+                cur_bgra[p + 2],
+                if is_opaque { 255 } else { cur_bgra[p + 3] },
+            ]);
+            // Check MRU slot 0 first (hits 70-95% of background pixels on 1st comparison).
+            let mut found = None;
+            for i in 0..n_uniq {
+                if uniq_colors[i] == c {
+                    found = Some(i);
+                    break;
+                }
+            }
+            if let Some(idx) = found {
+                uniq_counts[idx] += 1;
+            } else {
+                if n_uniq >= 16 {
+                    return false;
+                }
+                uniq_colors[n_uniq] = c;
+                uniq_counts[n_uniq] = 1;
+                n_uniq += 1;
+            }
+        }
+    }
+
+    if n_uniq == 1 {
+        write_solid_tile(uniq_colors[0], is_opaque, row_cache, out);
+        if let Some(rf) = ref_bgra.as_deref_mut() {
+            fill_bgra_tile_u32(rf, fb_w, x0, y0, tw, th, uniq_colors[0]);
+        }
+        return true;
+    }
+
+    // Build canonical palette: inherited colors from `row_cache` first (in ascending cache slot
+    // order, signaled via 2-byte `cache_mask`), followed by new literal colors sorted by frequency.
+    let mut cache_mask = 0u16;
+    let mut is_cached = [false; 16];
+    let mut palette = [0u32; 16];
+    let mut pal_len = 0usize;
+
+    for ci in 0..(row_cache.len as usize) {
+        let cc = row_cache.colors[ci];
+        if is_opaque && (cc >> 24) != 0xFF {
+            continue;
+        }
+        for ui in 0..n_uniq {
+            if !is_cached[ui] && uniq_colors[ui] == cc {
+                is_cached[ui] = true;
+                cache_mask |= 1u16 << ci;
+                palette[pal_len] = cc;
+                pal_len += 1;
+                break;
+            }
+        }
+    }
+    let num_cached = pal_len;
+    let mut uncached: [(u32, u32); 16] = [(0, 0); 16];
+    let mut num_uncached = 0usize;
+    for ui in 0..n_uniq {
+        if !is_cached[ui] {
+            uncached[num_uncached] = (uniq_colors[ui], uniq_counts[ui]);
+            num_uncached += 1;
+        }
+    }
+    // Insertion sort descending by count (tie-break ascending by color u32 for determinism).
+    for i in 1..num_uncached {
+        let item = uncached[i];
+        let mut j = i;
+        while j > 0
+            && (item.1 > uncached[j - 1].1
+                || (item.1 == uncached[j - 1].1 && item.0 < uncached[j - 1].0))
+        {
+            uncached[j] = uncached[j - 1];
+            j -= 1;
+        }
+        uncached[j] = item;
+    }
+    for &(c, _) in &uncached[..num_uncached] {
+        palette[pal_len] = c;
+        pal_len += 1;
+    }
+    debug_assert_eq!(pal_len, n_uniq);
+
+    let (bits_per_idx, idx_bits_code): (usize, u8) = if pal_len <= 2 {
+        (1, 0)
+    } else if pal_len <= 4 {
+        (2, 1)
+    } else {
+        (4, 2)
+    };
+    let hdr0 = (idx_bits_code << 6)
+        | (if cache_mask != 0 { 1 << 5 } else { 0 })
+        | ((pal_len - 1) as u8);
+
+    out.push(MODE_PALETTE | if is_opaque { 0 } else { MODE_FLAG_ALPHA });
+    out.push(hdr0);
+    if cache_mask != 0 {
+        out.extend_from_slice(&cache_mask.to_le_bytes());
+    }
+    for &c in &palette[num_cached..pal_len] {
+        let b = c.to_le_bytes();
+        if is_opaque {
+            out.extend_from_slice(&b[..3]);
+        } else {
+            out.extend_from_slice(&b);
+        }
+    }
+
+    let row_packed_bytes = (tw as usize * bits_per_idx).div_ceil(8);
+    out.reserve((th as usize) * row_packed_bytes);
+    let mut prev_packed = [0u8; 32];
+    let mut cur_packed = [0u8; 32];
+
+    for py in 0..(th as usize) {
+        cur_packed[..row_packed_bytes].fill(0);
+        let row_off = (y0 as usize + py) * stride + (x0 as usize) * 4;
+        for px in 0..(tw as usize) {
+            let p = row_off + px * 4;
+            let c = u32::from_le_bytes([
+                cur_bgra[p],
+                cur_bgra[p + 1],
+                cur_bgra[p + 2],
+                if is_opaque { 255 } else { cur_bgra[p + 3] },
+            ]);
+            let mut idx = 0u8;
+            for (pi, &pc) in palette[..pal_len].iter().enumerate() {
+                if pc == c {
+                    idx = pi as u8;
+                    break;
+                }
+            }
+            let bit_pos = px * bits_per_idx;
+            cur_packed[bit_pos >> 3] |= idx << (bit_pos & 7);
+        }
+        for b in 0..row_packed_bytes {
+            out.push(cur_packed[b] ^ prev_packed[b]);
+            prev_packed[b] = cur_packed[b];
+        }
+        if let Some(rf) = ref_bgra.as_deref_mut() {
+            let row_bytes = tw as usize * 4;
+            rf[row_off..row_off + row_bytes].copy_from_slice(&cur_bgra[row_off..row_off + row_bytes]);
+        }
+    }
+
+    for &c in palette[..pal_len].iter().rev() {
+        row_cache.insert(c);
+    }
+    true
+}
+
+/// Attempt 2-endpoint 4-bit linear blend ramp (`MODE_TEXT_RAMP`) for opaque antialiased text tiles
+/// whose intermediate FreeType/GTK shades overflow a 16-color exact palette (`max_ch_err <= 8`).
+/// Returns `Some((has_residual_err, lut, indices_64x64))` when emitted.
+#[allow(clippy::too_many_arguments)]
+fn try_write_text_ramp_core(
+    cur_bgra: &[u8],
+    fb_w: u32,
+    x0: u32,
+    y0: u32,
+    tw: u32,
+    th: u32,
+    row_cache: &mut RowColorCache,
+    out: &mut Vec<u8>,
+) -> Option<(bool, [u32; 16], [u8; 4096])> {
+    let total_px = (tw as usize) * (th as usize);
+    if total_px < 4 {
+        return None;
+    }
+    let stride = fb_w as usize * 4;
+
+    // 1. Boyer-Moore majority vote over horizontal matching pairs to find flat background `c_bg`.
+    let mut cand_bg = u32::from_le_bytes([
+        cur_bgra[(y0 as usize) * stride + (x0 as usize) * 4],
+        cur_bgra[(y0 as usize) * stride + (x0 as usize) * 4 + 1],
+        cur_bgra[(y0 as usize) * stride + (x0 as usize) * 4 + 2],
+        255,
+    ]);
+    let mut vote = 0u32;
+    for py in 0..(th as usize) {
+        let row_off = (y0 as usize + py) * stride + (x0 as usize) * 4;
+        let mut prev = u32::from_le_bytes([
+            cur_bgra[row_off],
+            cur_bgra[row_off + 1],
+            cur_bgra[row_off + 2],
+            255,
+        ]);
+        for px in 1..(tw as usize) {
+            let p = row_off + px * 4;
+            let cur = u32::from_le_bytes([cur_bgra[p], cur_bgra[p + 1], cur_bgra[p + 2], 255]);
+            if cur == prev {
+                if vote == 0 {
+                    cand_bg = cur;
+                    vote = 1;
+                } else if cur == cand_bg {
+                    vote += 1;
+                } else {
+                    vote -= 1;
+                }
+            }
+            prev = cur;
+        }
+    }
+
+    // 2. Verify `c_bg` frequency and locate foreground endpoint `c_fg` at maximum L1 distance.
+    let bg_b = cand_bg.to_le_bytes();
+    let mut bg_count = 0usize;
+    let mut best_fg = cand_bg;
+    let mut best_dist = 0u32;
+    for py in 0..(th as usize) {
+        let row_off = (y0 as usize + py) * stride + (x0 as usize) * 4;
+        for px in 0..(tw as usize) {
+            let p = row_off + px * 4;
+            let cur = u32::from_le_bytes([cur_bgra[p], cur_bgra[p + 1], cur_bgra[p + 2], 255]);
+            if cur == cand_bg {
+                bg_count += 1;
+            } else {
+                let d = cur_bgra[p].abs_diff(bg_b[0]) as u32
+                    + cur_bgra[p + 1].abs_diff(bg_b[1]) as u32
+                    + cur_bgra[p + 2].abs_diff(bg_b[2]) as u32;
+                if d > best_dist || (d == best_dist && cur > best_fg) {
+                    best_dist = d;
+                    best_fg = cur;
+                }
+            }
+        }
+    }
+    if bg_count * 4 < total_px || best_dist < 24 || best_fg == cand_bg {
+        return None;
+    }
+
+    let fg_b = best_fg.to_le_bytes();
+    let spans = [
+        fg_b[0] as i32 - bg_b[0] as i32,
+        fg_b[1] as i32 - bg_b[1] as i32,
+        fg_b[2] as i32 - bg_b[2] as i32,
+    ];
+    let mut dom_ch = 0usize;
+    if spans[1].abs() > spans[dom_ch].abs() {
+        dom_ch = 1;
+    }
+    if spans[2].abs() > spans[dom_ch].abs() {
+        dom_ch = 2;
+    }
+    let dom_span = spans[dom_ch];
+    if dom_span.abs() < 8 {
+        return None;
+    }
+    let dom_bg = bg_b[dom_ch] as i32;
+    let abs_span = dom_span.abs();
+    let sign_span = dom_span.signum();
+
+    let lut = eval_text_ramp_lut(cand_bg, best_fg);
+    let row_packed_bytes = (tw as usize).div_ceil(2);
+    let mut packed_xor = [0u8; 64 * 32];
+    let mut prev_packed = [0u8; 32];
+    let mut cur_packed = [0u8; 32];
+    let mut indices = [0u8; 4096];
+    let mut tile_max_err = 0u8;
+
+    for py in 0..(th as usize) {
+        cur_packed[..row_packed_bytes].fill(0);
+        let row_off = (y0 as usize + py) * stride + (x0 as usize) * 4;
+        for px in 0..(tw as usize) {
+            let p = row_off + px * 4;
+            let b = cur_bgra[p];
+            let g = cur_bgra[p + 1];
+            let r = cur_bgra[p + 2];
+            let cur = u32::from_le_bytes([b, g, r, 255]);
+            let t = if cur == cand_bg {
+                0u8
+            } else if cur == best_fg {
+                15u8
+            } else {
+                let delta = (cur_bgra[p + dom_ch] as i32 - dom_bg) * sign_span;
+                let t_est = ((delta * 15 + (abs_span >> 1)) / abs_span).clamp(0, 15) as usize;
+                let lo = t_est.saturating_sub(1);
+                let hi = (t_est + 1).min(15);
+                let mut best_t = t_est as u8;
+                let mut best_l1 = u32::MAX;
+                let mut best_merr = u8::MAX;
+                for ti in lo..=hi {
+                    let lc = lut[ti].to_le_bytes();
+                    let eb = b.abs_diff(lc[0]);
+                    let eg = g.abs_diff(lc[1]);
+                    let er = r.abs_diff(lc[2]);
+                    let l1 = eb as u32 + eg as u32 + er as u32;
+                    if l1 < best_l1 {
+                        best_l1 = l1;
+                        best_merr = eb.max(eg).max(er);
+                        best_t = ti as u8;
+                    }
+                }
+                if best_merr > 8 {
+                    return None;
+                }
+                tile_max_err = tile_max_err.max(best_merr);
+                best_t
+            };
+            indices[py * 64 + px] = t;
+            cur_packed[px >> 1] |= t << ((px & 1) * 4);
+        }
+        let dst_row = py * row_packed_bytes;
+        for b_idx in 0..row_packed_bytes {
+            packed_xor[dst_row + b_idx] = cur_packed[b_idx] ^ prev_packed[b_idx];
+            prev_packed[b_idx] = cur_packed[b_idx];
+        }
+    }
+
+    let bg_hit = row_cache.find(cand_bg);
+    let fg_hit = row_cache.find(best_fg);
+    let endpoint_hdr =
+        (if bg_hit.is_some() { 0x01 } else { 0 }) | (if fg_hit.is_some() { 0x02 } else { 0 });
+    out.push(MODE_TEXT_RAMP);
+    out.push(endpoint_hdr);
+    if let Some(ci) = bg_hit {
+        out.push(ci);
+    } else {
+        out.extend_from_slice(&bg_b[..3]);
+    }
+    if let Some(ci) = fg_hit {
+        out.push(ci);
+    } else {
+        out.extend_from_slice(&fg_b[..3]);
+    }
+    out.extend_from_slice(&packed_xor[..(th as usize) * row_packed_bytes]);
+
+    row_cache.insert(best_fg);
+    row_cache.insert(cand_bg);
+    Some((tile_max_err > 0, lut, indices))
+}
+
+/// Encode a screen-content or lossless tile (`MODE_PALETTE` -> `MODE_TEXT_RAMP` -> `XOR/RAW`).
+/// Returns `true` iff `MODE_TEXT_RAMP` was chosen with non-zero (`<= 8`) AA quantization error
+/// so the caller marks the tile for idle lossless cleanup.
+#[allow(clippy::too_many_arguments)]
+fn write_scc_or_lossless_tile(
+    ref_bgra: &mut [u8],
+    cur_bgra: &[u8],
+    fb_w: u32,
+    x0: u32,
+    y0: u32,
+    tw: u32,
+    th: u32,
+    is_opaque: bool,
+    force_raw: bool,
+    allow_ramp: bool,
+    row_cache: &mut RowColorCache,
+    out: &mut Vec<u8>,
+) -> bool {
+    if try_write_palette_tile(
+        Some(ref_bgra),
+        cur_bgra,
+        fb_w,
+        x0,
+        y0,
+        tw,
+        th,
+        is_opaque,
+        row_cache,
+        out,
+    ) {
+        return false;
+    }
+    if allow_ramp && is_opaque {
+        if let Some((has_err, lut, indices)) =
+            try_write_text_ramp_core(cur_bgra, fb_w, x0, y0, tw, th, row_cache, out)
+        {
+            let stride = fb_w as usize * 4;
+            for py in 0..(th as usize) {
+                let row_off = (y0 as usize + py) * stride + (x0 as usize) * 4;
+                for px in 0..(tw as usize) {
+                    let p = row_off + px * 4;
+                    let c = lut[indices[py * 64 + px] as usize].to_le_bytes();
+                    ref_bgra[p..p + 4].copy_from_slice(&c);
+                }
+            }
+            return has_err;
+        }
+    }
+    write_lossless_tile(ref_bgra, cur_bgra, fb_w, x0, y0, tw, th, force_raw, out);
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_lossless_tile(
     ref_bgra: &mut [u8],
@@ -5124,6 +5848,10 @@ fn write_lossless_tile(
     }
 }
 
+/// Encode an extracted 64x64 VRAM tile via `MODE_PALETTE` -> `MODE_TEXT_RAMP` -> `XOR/RAW`.
+/// Returns `Some((has_err, recon_tile_64x64))` only when `MODE_TEXT_RAMP` had `has_err == true`
+/// so the VRAM caller can scatter the exact ramp reconstruction back to VRAM `ref_bgra`.
+#[allow(clippy::too_many_arguments)]
 #[cfg(feature = "gpu-encoder")]
 fn write_lossless_tile_extracted(
     cur_tile_64: &[u8],
@@ -5131,8 +5859,45 @@ fn write_lossless_tile_extracted(
     tw: u32,
     th: u32,
     force_raw: bool,
+    allow_ramp: bool,
+    row_cache: &mut RowColorCache,
     out: &mut Vec<u8>,
-) {
+) -> Option<(bool, [u8; 16384])> {
+    let is_opaque = tile_is_opaque(cur_tile_64, 64, 0, 0, tw, th);
+    if try_write_palette_tile(
+        None,
+        cur_tile_64,
+        64,
+        0,
+        0,
+        tw,
+        th,
+        is_opaque,
+        row_cache,
+        out,
+    ) {
+        return None;
+    }
+    if allow_ramp && is_opaque {
+        if let Some((has_err, lut, indices)) =
+            try_write_text_ramp_core(cur_tile_64, 64, 0, 0, tw, th, row_cache, out)
+        {
+            if has_err {
+                let mut recon = [0u8; 16384];
+                for py in 0..(th as usize) {
+                    let row_off = py * 256;
+                    for px in 0..(tw as usize) {
+                        let p = row_off + px * 4;
+                        let c = lut[indices[py * 64 + px] as usize].to_le_bytes();
+                        recon[p..p + 4].copy_from_slice(&c);
+                    }
+                }
+                return Some((true, recon));
+            }
+            return None;
+        }
+    }
+
     let stride = 64usize * 4;
     let row_bytes = tw as usize * 4;
     let use_xor = if force_raw {
@@ -5160,6 +5925,7 @@ fn write_lossless_tile_extracted(
             out.extend_from_slice(&cur_tile_64[off..off + row_bytes]);
         }
     }
+    None
 }
 
 #[inline]
@@ -5302,6 +6068,7 @@ fn write_lossless_refinement_tile(
     y0: u32,
     tw: u32,
     th: u32,
+    row_cache: &mut RowColorCache,
     samples: &mut Vec<u8>,
     out: &mut Vec<u8>,
 ) {
@@ -5358,8 +6125,239 @@ fn write_lossless_refinement_tile(
             ref_bgra[off..off + row_bytes].copy_from_slice(&cur_bgra[off..off + row_bytes]);
         }
     } else {
-        write_lossless_tile(ref_bgra, cur_bgra, fb_w, x0, y0, tw, th, false, out);
+        let _ = write_scc_or_lossless_tile(
+            ref_bgra, cur_bgra, fb_w, x0, y0, tw, th, !has_alpha, false, false, row_cache, out,
+        );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_solid_tile(
+    raw: &[u8],
+    pos: &mut usize,
+    has_alpha: bool,
+    row_cache: &mut RowColorCache,
+    bgra_mut: &mut [u8],
+    fb_w: u32,
+    x0: u32,
+    y0: u32,
+    tw: u32,
+    th: u32,
+) -> Result<()> {
+    let need = if has_alpha { 4 } else { 3 };
+    if *pos + need > raw.len() {
+        bail!("unexpected EOF reading MODE_SOLID tile");
+    }
+    let b = raw[*pos];
+    let g = raw[*pos + 1];
+    let r = raw[*pos + 2];
+    let a = if has_alpha { raw[*pos + 3] } else { 255 };
+    *pos += need;
+    let color = u32::from_le_bytes([b, g, r, a]);
+    fill_bgra_tile_u32(bgra_mut, fb_w, x0, y0, tw, th, color);
+    row_cache.insert(color);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_palette_tile(
+    raw: &[u8],
+    pos: &mut usize,
+    has_alpha: bool,
+    row_cache: &mut RowColorCache,
+    bgra_mut: &mut [u8],
+    fb_w: u32,
+    x0: u32,
+    y0: u32,
+    tw: u32,
+    th: u32,
+) -> Result<()> {
+    if *pos >= raw.len() {
+        bail!("unexpected EOF reading MODE_PALETTE header");
+    }
+    let hdr0 = raw[*pos];
+    *pos += 1;
+    if (hdr0 & 0x10) != 0 {
+        bail!("reserved bit set in MODE_PALETTE hdr0: {hdr0:#x}");
+    }
+    let idx_bits_code = hdr0 >> 6;
+    let has_cache_mask = (hdr0 & 0x20) != 0;
+    let pal_len = ((hdr0 & 0x0F) as usize) + 1;
+    if pal_len < 2 {
+        bail!("invalid MODE_PALETTE length {pal_len} (< 2)");
+    }
+    let bits_per_idx = match idx_bits_code {
+        0 if pal_len <= 2 => 1usize,
+        1 if (3..=4).contains(&pal_len) => 2usize,
+        2 if (5..=16).contains(&pal_len) => 4usize,
+        _ => bail!(
+            "invalid MODE_PALETTE idx_bits_code={idx_bits_code} for pal_len={pal_len}"
+        ),
+    };
+
+    let mut palette = [0u32; 16];
+    let mut filled = 0usize;
+    if has_cache_mask {
+        if *pos + 2 > raw.len() {
+            bail!("unexpected EOF reading MODE_PALETTE cache_mask");
+        }
+        let mask = u16::from_le_bytes([raw[*pos], raw[*pos + 1]]);
+        *pos += 2;
+        if mask == 0 {
+            bail!("empty cache_mask with has_cache_mask flag set in MODE_PALETTE");
+        }
+        let valid_mask = if row_cache.len >= 16 {
+            u16::MAX
+        } else {
+            (1u16 << row_cache.len) - 1
+        };
+        if (mask & !valid_mask) != 0 {
+            bail!(
+                "MODE_PALETTE cache_mask {mask:#x} exceeds row_cache len {}",
+                row_cache.len
+            );
+        }
+        let num_cached = mask.count_ones() as usize;
+        if num_cached > pal_len {
+            bail!("MODE_PALETTE cache_mask count {num_cached} exceeds pal_len {pal_len}");
+        }
+        for ci in 0..16usize {
+            if (mask & (1u16 << ci)) != 0 {
+                let c = row_cache.colors[ci];
+                if !has_alpha && (c >> 24) != 0xFF {
+                    bail!("opaque MODE_PALETTE referenced translucent cached color");
+                }
+                palette[filled] = c;
+                filled += 1;
+            }
+        }
+    }
+
+    let lit_count = pal_len - filled;
+    let color_bytes = if has_alpha { 4usize } else { 3usize };
+    if *pos + lit_count * color_bytes > raw.len() {
+        bail!("unexpected EOF reading MODE_PALETTE colors");
+    }
+    for _ in 0..lit_count {
+        let b = raw[*pos];
+        let g = raw[*pos + 1];
+        let r = raw[*pos + 2];
+        let a = if has_alpha { raw[*pos + 3] } else { 255 };
+        *pos += color_bytes;
+        palette[filled] = u32::from_le_bytes([b, g, r, a]);
+        filled += 1;
+    }
+
+    let row_packed_bytes = (tw as usize * bits_per_idx).div_ceil(8);
+    let plane_bytes = (th as usize) * row_packed_bytes;
+    if *pos + plane_bytes > raw.len() {
+        bail!("unexpected EOF reading MODE_PALETTE index plane");
+    }
+
+    let stride = fb_w as usize * 4;
+    let idx_mask = ((1u32 << bits_per_idx) - 1) as u8;
+    let mut cur_packed = [0u8; 32];
+    for py in 0..(th as usize) {
+        for b_idx in 0..row_packed_bytes {
+            cur_packed[b_idx] ^= raw[*pos + b_idx];
+        }
+        *pos += row_packed_bytes;
+        let row_off = (y0 as usize + py) * stride + (x0 as usize) * 4;
+        for px in 0..(tw as usize) {
+            let bit_pos = px * bits_per_idx;
+            let idx = ((cur_packed[bit_pos >> 3] >> (bit_pos & 7)) & idx_mask) as usize;
+            if idx >= pal_len {
+                bail!("MODE_PALETTE pixel index {idx} out of range {pal_len}");
+            }
+            let p = row_off + px * 4;
+            bgra_mut[p..p + 4].copy_from_slice(&palette[idx].to_le_bytes());
+        }
+    }
+
+    for &c in palette[..pal_len].iter().rev() {
+        row_cache.insert(c);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_text_ramp_tile(
+    raw: &[u8],
+    pos: &mut usize,
+    row_cache: &mut RowColorCache,
+    bgra_mut: &mut [u8],
+    fb_w: u32,
+    x0: u32,
+    y0: u32,
+    tw: u32,
+    th: u32,
+) -> Result<()> {
+    if *pos >= raw.len() {
+        bail!("unexpected EOF reading MODE_TEXT_RAMP header");
+    }
+    let hdr = raw[*pos];
+    *pos += 1;
+    if (hdr & !0x03) != 0 {
+        bail!("invalid MODE_TEXT_RAMP endpoint_hdr: {hdr:#x}");
+    }
+    let read_ep = |pos: &mut usize, cached: bool| -> Result<u32> {
+        if cached {
+            if *pos >= raw.len() {
+                bail!("unexpected EOF reading MODE_TEXT_RAMP cache index");
+            }
+            let ci = raw[*pos];
+            *pos += 1;
+            if ci >= row_cache.len {
+                bail!(
+                    "MODE_TEXT_RAMP cache index {ci} exceeds row_cache len {}",
+                    row_cache.len
+                );
+            }
+            let c = row_cache.colors[ci as usize];
+            if (c >> 24) != 0xFF {
+                bail!("MODE_TEXT_RAMP referenced translucent cached color");
+            }
+            Ok(c)
+        } else {
+            if *pos + 3 > raw.len() {
+                bail!("unexpected EOF reading MODE_TEXT_RAMP endpoint RGB");
+            }
+            let c = u32::from_le_bytes([raw[*pos], raw[*pos + 1], raw[*pos + 2], 255]);
+            *pos += 3;
+            Ok(c)
+        }
+    };
+    let c_bg = read_ep(pos, (hdr & 0x01) != 0)?;
+    let c_fg = read_ep(pos, (hdr & 0x02) != 0)?;
+    if c_bg == c_fg {
+        bail!("invalid MODE_TEXT_RAMP with identical endpoints");
+    }
+
+    let row_packed_bytes = (tw as usize).div_ceil(2);
+    let plane_bytes = (th as usize) * row_packed_bytes;
+    if *pos + plane_bytes > raw.len() {
+        bail!("unexpected EOF reading MODE_TEXT_RAMP plane");
+    }
+
+    let lut = eval_text_ramp_lut(c_bg, c_fg);
+    let stride = fb_w as usize * 4;
+    let mut cur_packed = [0u8; 32];
+    for py in 0..(th as usize) {
+        for b_idx in 0..row_packed_bytes {
+            cur_packed[b_idx] ^= raw[*pos + b_idx];
+        }
+        *pos += row_packed_bytes;
+        let row_off = (y0 as usize + py) * stride + (x0 as usize) * 4;
+        for px in 0..(tw as usize) {
+            let t = ((cur_packed[px >> 1] >> ((px & 1) * 4)) & 0x0F) as usize;
+            let p = row_off + px * 4;
+            bgra_mut[p..p + 4].copy_from_slice(&lut[t].to_le_bytes());
+        }
+    }
+
+    row_cache.insert(c_fg);
+    row_cache.insert(c_bg);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5606,6 +6604,7 @@ impl SmartTileDecoder {
         let chroma_q = build_quant_table(&BASE_CHROMA_QUANT, quality);
         let stride = width as usize * 4;
         let dct_scratch = &mut self.dct_scratch;
+        let mut row_cache = RowColorCache::new();
 
         for _ in 0..num_tiles {
             if pos + 5 > raw.len() {
@@ -5615,6 +6614,7 @@ impl SmartTileDecoder {
             let ty = u16::from_le_bytes([raw[pos + 2], raw[pos + 3]]) as u32;
             let mode = raw[pos + 4];
             pos += 5;
+            row_cache.advance_tile(tx, ty);
 
             let x0 = tx * TILE_SIZE;
             let y0 = ty * TILE_SIZE;
@@ -5699,6 +6699,47 @@ impl SmartTileDecoder {
                 MODE_LOSSLESS_RESIDUAL if !use_mv && !use_local_mv => {
                     decode_lossless_residual_tile(
                         &raw, &mut pos, has_alpha, bgra_mut, width, x0, y0, tw, th,
+                    )?;
+                }
+                MODE_SOLID if !use_mv && !use_local_mv => {
+                    decode_solid_tile(
+                        &raw,
+                        &mut pos,
+                        has_alpha,
+                        &mut row_cache,
+                        bgra_mut,
+                        width,
+                        x0,
+                        y0,
+                        tw,
+                        th,
+                    )?;
+                }
+                MODE_PALETTE if !use_mv && !use_local_mv => {
+                    decode_palette_tile(
+                        &raw,
+                        &mut pos,
+                        has_alpha,
+                        &mut row_cache,
+                        bgra_mut,
+                        width,
+                        x0,
+                        y0,
+                        tw,
+                        th,
+                    )?;
+                }
+                MODE_TEXT_RAMP if !has_alpha && !use_mv && !use_local_mv => {
+                    decode_text_ramp_tile(
+                        &raw,
+                        &mut pos,
+                        &mut row_cache,
+                        bgra_mut,
+                        width,
+                        x0,
+                        y0,
+                        tw,
+                        th,
                     )?;
                 }
                 MODE_DCT_INTRA if !use_mv && !use_local_mv => {
@@ -7877,7 +8918,7 @@ mod tests {
             let cq = build_quant_table(&BASE_CHROMA_QUANT, 75);
             let mut raw_pkt = vec![PACKET_VERSION, 0, 75, 0];
             raw_pkt.extend_from_slice(&(dirty.len() as u32).to_le_bytes());
-            let (used_lossy_gpu, used_lmv) = encode_tiles_with_gpu(
+            let (used_lossy_gpu, used_lmv, _) = encode_tiles_with_gpu(
                 &engine,
                 &mut enc_gpu.ref_bgra,
                 &mut enc_gpu.prev_ref_bgra,
@@ -7887,6 +8928,8 @@ mod tests {
                 ew,
                 eh,
                 &dirty,
+                75,
+                false,
                 true,
                 None,
                 &lq,
@@ -8853,5 +9896,181 @@ mod tests {
             latest = dec.decode(320, 256, &rpkt.payload).unwrap().to_vec();
         }
         assert_eq!(latest, f1);
+    }
+
+    #[test]
+    fn scc_solid_palette_cache_and_text_ramp_roundtrip_and_band_parity() {
+        // Non-multiple-of-64 grid: 9x6 = 54 tiles (>= 48 tiles and >= 4 rows so multi-threaded
+        // horizontal band workers and per-row RowColorCache both run!).
+        let (w, h) = (540u32, 330u32);
+        let cols = w.div_ceil(TILE_SIZE) as usize;
+        let rows = h.div_ceil(TILE_SIZE) as usize;
+
+        let make_scc_frame = |variant: u32| -> Vec<u8> {
+            let mut fb = vec![0u8; (w * h * 4) as usize];
+            let bg = if variant == 0 {
+                [0x1e, 0x1e, 0x1e, 255]
+            } else {
+                [0xf7, 0xf5, 0xf4, 255]
+            };
+            let fg = if variant == 0 {
+                [0xd6, 0x9c, 0x56, 255]
+            } else {
+                [0x24, 0x1e, 0x1a, 255]
+            };
+            for ty in 0..rows {
+                let y0 = (ty as u32) * TILE_SIZE;
+                let th = (h - y0).min(TILE_SIZE);
+                for tx in 0..cols {
+                    let x0 = (tx as u32) * TILE_SIZE;
+                    let tw = (w - x0).min(TILE_SIZE);
+                    let kind = (tx + ty * 2 + variant as usize) % 6;
+                    for py in 0..th {
+                        for px in 0..tw {
+                            let idx = (((y0 + py) * w + (x0 + px)) * 4) as usize;
+                            let c = match kind {
+                                // 0: Opaque solid
+                                0 => bg,
+                                // 1: Translucent premultiplied solid
+                                1 => [40, 60, 80, 160],
+                                // 2: 2-color crisp border/panel (1-bit palette)
+                                2 => {
+                                    if px == 0 || py == 0 || px == 16 {
+                                        fg
+                                    } else {
+                                        bg
+                                    }
+                                }
+                                // 3: 4-color UI badge (2-bit palette, inherits bg & fg from row cache)
+                                3 => match (px / 8 + py / 8) % 4 {
+                                    0 => bg,
+                                    1 => fg,
+                                    2 => [0x3c, 0x3c, 0x3c, 255],
+                                    _ => [0xb0, 0xc9, 0x4e, 255],
+                                },
+                                // 4: 11-color syntax icon (4-bit palette)
+                                4 => {
+                                    if px < 44 && py < 44 && (px % 4 == 0) && (py % 4 == 0) {
+                                        let k = ((px / 4 + py / 4) % 10) as u8;
+                                        [20 + k * 20, 40 + k * 15, 220 - k * 15, 255]
+                                    } else {
+                                        bg
+                                    }
+                                }
+                                // 5: Antialiased text ramp (> 20 unique intermediate shades due to ±2 gamma tweak)
+                                _ => {
+                                    if (6..56).contains(&px)
+                                        && (8..52).contains(&py)
+                                        && (py % 12 < 8)
+                                        && (px % 7 >= 2)
+                                    {
+                                        let t = ((px * 3 + py * 5) % 15 + 1).min(15);
+                                        let inv = 15 - t;
+                                        let mut b = (((bg[0] as u32 * inv + fg[0] as u32 * t)
+                                            * 4369
+                                            + 32768)
+                                            >> 16)
+                                            as u8;
+                                        let g = (((bg[1] as u32 * inv + fg[1] as u32 * t) * 4369
+                                            + 32768)
+                                            >> 16)
+                                            as u8;
+                                        let r = (((bg[2] as u32 * inv + fg[2] as u32 * t) * 4369
+                                            + 32768)
+                                            >> 16)
+                                            as u8;
+                                        if (2..14).contains(&t) && (px & 1) == 0 {
+                                            b = b.saturating_add(2);
+                                        }
+                                        [b, g, r, 255]
+                                    } else {
+                                        bg
+                                    }
+                                }
+                            };
+                            fb[idx..idx + 4].copy_from_slice(&c);
+                        }
+                    }
+                }
+            }
+            fb
+        };
+
+        let mut enc = SmartTileEncoder::new();
+        let mut dec = SmartTileDecoder::new();
+
+        let f0 = make_scc_frame(0);
+        let p0 = enc.encode(w, h, &f0, 80);
+        let raw0 = decompress_lz4_bounded(&p0.payload, MAX_DECODED_FRAME_BYTES).unwrap();
+        // Verify raw uncompressed packet is dramatically smaller than 54 * 16 KiB = 884 KiB!
+        assert!(
+            raw0.len() < 90 * 1024,
+            "SCC modes should shrink pre-LZ4 packet drastically, got {} B",
+            raw0.len()
+        );
+        let d0 = dec.decode(w, h, &p0.payload).unwrap();
+        assert_eq!(d0.as_slice(), enc.ref_bgra.as_slice());
+        for (a, b) in d0.iter().zip(f0.iter()) {
+            assert!(a.abs_diff(*b) <= 2, "AA ramp error exceeded 2: {a} vs {b}");
+        }
+
+        // One-shot full UI theme switch at Q=60: SCC exempts tiles from blurry Half-Res DCT!
+        let f1 = make_scc_frame(1);
+        let p1 = enc.encode(w, h, &f1, 60);
+        let d1 = dec.decode(w, h, &p1.payload).unwrap();
+        assert_eq!(d1.as_slice(), enc.ref_bgra.as_slice());
+        for (a, b) in d1.iter().zip(f1.iter()) {
+            assert!(
+                a.abs_diff(*b) <= 2,
+                "Frame-1 UI switch should be visually lossless (<=2 err), got {a} vs {b}"
+            );
+        }
+
+        // Idle lossless refresh cleans up the ±2 gamma tweak on AA text ramp tiles bit-identically.
+        let mut latest = d1;
+        while let Some(rp) = enc.encode_lossless_refresh(64, 256 * 1024) {
+            latest = dec.decode(w, h, &rp.payload).unwrap();
+        }
+        assert_eq!(latest, f1);
+    }
+
+    #[test]
+    fn scc_decoder_rejects_adversarial_palette_and_text_ramp_packets() {
+        let wrap = |tile_body: &[u8]| -> Vec<u8> {
+            let mut raw = vec![PACKET_VERSION, FLAG_KEYFRAME, 80, 0];
+            raw.extend_from_slice(&1u32.to_le_bytes()); // 1 tile
+            raw.extend_from_slice(&0u16.to_le_bytes()); // tx = 0
+            raw.extend_from_slice(&0u16.to_le_bytes()); // ty = 0
+            raw.extend_from_slice(tile_body);
+            lz4_flex::compress_prepend_size(&raw)
+        };
+
+        let mut dec = SmartTileDecoder::new();
+        // 1. MODE_PALETTE with pal_len = 1 (hdr0 = 0x00)
+        assert!(dec.decode(16, 16, &wrap(&[MODE_PALETTE, 0x00])).is_err());
+        // 2. MODE_PALETTE with reserved bit 0x10 set
+        assert!(dec.decode(16, 16, &wrap(&[MODE_PALETTE, 0x11])).is_err());
+        // 3. MODE_PALETTE with idx_bits_code = 3
+        assert!(dec.decode(16, 16, &wrap(&[MODE_PALETTE, 0xC5])).is_err());
+        // 4. MODE_PALETTE referencing non-existent row_cache entry
+        assert!(
+            dec.decode(16, 16, &wrap(&[MODE_PALETTE, 0x21, 0x01, 0x00, 10, 20, 30]))
+                .is_err()
+        );
+        // 5. MODE_PALETTE 3-color (2-bit) with out-of-range pixel index 3 (0b11)
+        let mut bad_idx = vec![MODE_PALETTE, (1 << 6) | 2, 0, 0, 0, 10, 10, 10, 20, 20, 20];
+        bad_idx.resize(bad_idx.len() + 4 * 16, 0xFF);
+        assert!(dec.decode(16, 16, &wrap(&bad_idx)).is_err());
+        // 6. MODE_TEXT_RAMP with reserved bits in endpoint_hdr
+        assert!(dec.decode(16, 16, &wrap(&[MODE_TEXT_RAMP, 0x04])).is_err());
+        // 7. MODE_TEXT_RAMP with identical bg and fg endpoints
+        let mut same_ep = vec![MODE_TEXT_RAMP, 0x00, 50, 60, 70, 50, 60, 70];
+        same_ep.resize(same_ep.len() + 8 * 16, 0);
+        assert!(dec.decode(16, 16, &wrap(&same_ep)).is_err());
+        // 8. MODE_TEXT_RAMP with MODE_FLAG_ALPHA (disallowed)
+        assert!(
+            dec.decode(16, 16, &wrap(&[MODE_TEXT_RAMP | MODE_FLAG_ALPHA, 0x00]))
+                .is_err()
+        );
     }
 }
