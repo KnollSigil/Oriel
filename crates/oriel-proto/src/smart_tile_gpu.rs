@@ -283,6 +283,20 @@ fn unpack_i16_hi(packed: i32) -> i32 {
     return packed >> 16u;
 }
 
+fn solve_cfl_q6(sum_yy: i32, sum_yc: i32) -> i32 {
+    if (sum_yy < 256) {
+        return 0;
+    }
+    var uyy = u32(sum_yy);
+    var ayc = u32(abs(sum_yc));
+    if (uyy > 1048576u) {
+        uyy = uyy >> 6u;
+        ayc = ayc >> 6u;
+    }
+    let mag = min(((ayc << 6u) + (uyy >> 1u)) / uyy, 127u);
+    return select(i32(mag), -i32(mag), sum_yc < 0);
+}
+
 fn sample_pred_rgb_hpel(
     base_sx: u32,
     base_sy: u32,
@@ -477,12 +491,13 @@ fn encode_fullres_tiles_batch(
     }
     if (lane == 0u) {
         let total_intra_sad = wg_intra_sad[0];
-        let use_inter = select(0u, 1u, (desc.use_inter != 0u) && (total_inter_sad * 10 <= total_intra_sad * 9));
+        let use_inter = select(0u, 1u, ((desc.use_inter & 1u) != 0u) && (total_inter_sad * 10 <= total_intra_sad * 9));
         wg_use_inter = use_inter;
     }
     workgroupBarrier();
 
     let is_inter = wg_use_inter != 0u;
+    let is_scc_dct = (desc.use_inter & 2u) != 0u;
     let luma_bx = (desc.tw + 7u) >> 3u;
     let luma_by = (desc.th + 7u) >> 3u;
     let chroma_w = (desc.tw + 1u) >> 1u;
@@ -739,6 +754,7 @@ fn encode_fullres_tiles_batch(
     }
 
     // 2b. In-loop 4-tap 8x8 boundary deblocking filter across reconstructed Y (`wg_y_packed`) and Cb/Cr (`wg_c_packed`).
+    //     Gated OFF on screen-content DCT tiles (`is_scc_dct`) to preserve sharp 1px UI/glyph edges.
     let luma_q0 = get_luma_q(0u);
     let beta_y = clamp(luma_q0 + 4, 6, 36);
     let tc_y = clamp((luma_q0 + 3) >> 2u, 1, 10);
@@ -748,7 +764,7 @@ fn encode_fullres_tiles_batch(
 
     // Vertical 8x8 boundaries on Y (lane = row `0..63`) and Cb/Cr (lane `0..31` = row `0..31`)
     let active_yh = min(luma_by * 8u, 64u);
-    if (lane < active_yh) {
+    if (!is_scc_dct && lane < active_yh) {
         let row_off = lane * 64u;
         for (var bx = 1u; bx < luma_bx; bx = bx + 1u) {
             let x = bx * 8u;
@@ -767,7 +783,7 @@ fn encode_fullres_tiles_batch(
         }
     }
     let active_ch = min(chroma_by * 8u, 32u);
-    if (lane < active_ch) {
+    if (!is_scc_dct && lane < active_ch) {
         let row_off = lane * 32u;
         for (var bx = 1u; bx < chroma_bx; bx = bx + 1u) {
             let x = bx * 8u;
@@ -807,7 +823,7 @@ fn encode_fullres_tiles_batch(
 
     // Horizontal 8x8 boundaries on Y (lane = col `0..63`) and Cb/Cr (lane `0..31` = col `0..31`)
     let active_yw = min(luma_bx * 8u, 64u);
-    if (lane < active_yw) {
+    if (!is_scc_dct && lane < active_yw) {
         let x = lane;
         for (var by = 1u; by < luma_by; by = by + 1u) {
             let y = by * 8u;
@@ -826,7 +842,7 @@ fn encode_fullres_tiles_batch(
         }
     }
     let active_cw = min(chroma_bx * 8u, 32u);
-    if (lane < active_cw) {
+    if (!is_scc_dct && lane < active_cw) {
         let x = lane;
         for (var by = 1u; by < chroma_by; by = by + 1u) {
             let y = by * 8u;
@@ -867,7 +883,7 @@ fn encode_fullres_tiles_batch(
     // 2c. Edge-preserving Sample Adaptive Offset (SAO) 1D Edge Offset anti-ringing damping
     //     along each 8-pixel line inside 8x8 blocks (Y on lanes 0..63, Cb/Cr on lanes 0..31).
     let sao_thresh_y = max(beta_y >> 1u, 3);
-    if (lane < active_yh) {
+    if (!is_scc_dct && lane < active_yh) {
         let row_off = lane * 64u;
         for (var bx = 0u; bx < luma_bx; bx = bx + 1u) {
             let base = row_off + bx * 8u;
@@ -892,7 +908,7 @@ fn encode_fullres_tiles_batch(
         }
     }
     let sao_thresh_c = max(beta_c >> 1u, 3);
-    if (lane < active_ch) {
+    if (!is_scc_dct && lane < active_ch) {
         let row_off = lane * 32u;
         for (var bx = 0u; bx < chroma_bx; bx = bx + 1u) {
             let base = row_off + bx * 8u;
@@ -934,6 +950,70 @@ fn encode_fullres_tiles_batch(
     }
     workgroupBarrier();
 
+    // 2d. Chroma-from-Luma (CfL) Q6 least-squares fitting on screen-content DCT tiles (`is_scc_dct`).
+    var my_cfl_yy: i32 = 0;
+    var my_cfl_ycb: i32 = 0;
+    var my_cfl_ycr: i32 = 0;
+    if (is_scc_dct) {
+        for (var idx = lane; idx < 4096u; idx = idx + 64u) {
+            let py = idx >> 6u;
+            let px = idx & 63u;
+            if (py < desc.th && px < desc.tw) {
+                let src_px = tb_cur_bgra[(desc.y0 + py) * tb_params.fb_w + (desc.x0 + px)];
+                let sb = i32(src_px & 0xFFu);
+                let sg = i32((src_px >> 8u) & 0xFFu);
+                let sr = i32((src_px >> 16u) & 0xFFu);
+                let cur_cb = rgb_to_cb(sr, sg, sb);
+                let cur_cr = rgb_to_cr(sr, sg, sb);
+
+                let cy = py >> 1u;
+                let cx = px >> 1u;
+                let py0 = cy * 2u;
+                let py1 = min(py0 + 1u, max_y);
+                let px0 = cx * 2u;
+                let px1 = min(px0 + 1u, max_x);
+                let y_avg = (wg_y_packed[py0 * 64u + px0]
+                    + wg_y_packed[py0 * 64u + px1]
+                    + wg_y_packed[py1 * 64u + px0]
+                    + wg_y_packed[py1 * 64u + px1] + 2) >> 2u;
+                let y_ac = wg_y_packed[idx] - y_avg;
+                let rc = wg_c_packed[cy * 32u + cx];
+                let rec_cb = i32(rc & 0xFFu);
+                let rec_cr = i32((rc >> 8u) & 0xFFu);
+                my_cfl_yy = my_cfl_yy + y_ac * y_ac;
+                my_cfl_ycb = my_cfl_ycb + y_ac * (cur_cb - rec_cb);
+                my_cfl_ycr = my_cfl_ycr + y_ac * (cur_cr - rec_cr);
+            }
+        }
+    }
+    wg_inter_sum[lane] = my_cfl_yy;
+    wg_inter_sad[lane] = my_cfl_ycb;
+    wg_intra_sad[lane] = my_cfl_ycr;
+    workgroupBarrier();
+
+    for (var sr_cfl = 32u; sr_cfl > 0u; sr_cfl = sr_cfl >> 1u) {
+        if (is_scc_dct && lane < sr_cfl) {
+            wg_inter_sum[lane] = wg_inter_sum[lane] + wg_inter_sum[lane + sr_cfl];
+            wg_inter_sad[lane] = wg_inter_sad[lane] + wg_inter_sad[lane + sr_cfl];
+            wg_intra_sad[lane] = wg_intra_sad[lane] + wg_intra_sad[lane + sr_cfl];
+        }
+        workgroupBarrier();
+    }
+
+    var alpha_cb: i32 = 0;
+    var alpha_cr: i32 = 0;
+    if (is_scc_dct) {
+        alpha_cb = solve_cfl_q6(wg_inter_sum[0], wg_inter_sad[0]);
+        alpha_cr = solve_cfl_q6(wg_inter_sum[0], wg_intra_sad[0]);
+        if (lane == 0u) {
+            let hdr_u = select(0u, 1u, is_inter)
+                | 2u
+                | ((u32(alpha_cb) & 0xFFu) << 8u)
+                | ((u32(alpha_cr) & 0xFFu) << 16u);
+            tb_qblocks[qout_tile_base] = bitcast<i32>(hdr_u);
+        }
+    }
+
     // 3. Reconstruct 64x64 BGRA tile into `tb_recon_bgra[tidx * 4096 + py * 64 + px]`
     let tile_px_base = tidx * 4096u;
     for (var idx = lane; idx < 4096u; idx = idx + 64u) {
@@ -941,10 +1021,25 @@ fn encode_fullres_tiles_batch(
         let px = idx & 63u;
         if (py < desc.th && px < desc.tw) {
             let y_val = wg_y_packed[idx];
-            let c_idx = (py >> 1u) * 32u + (px >> 1u);
+            let cy = py >> 1u;
+            let cx = px >> 1u;
+            let c_idx = cy * 32u + cx;
             let cp = wg_c_packed[c_idx];
-            let cb_val = i32(cp & 0xFFu);
-            let cr_val = i32((cp >> 8u) & 0xFFu);
+            var cb_val = i32(cp & 0xFFu);
+            var cr_val = i32((cp >> 8u) & 0xFFu);
+            if (is_scc_dct) {
+                let py0 = cy * 2u;
+                let py1 = min(py0 + 1u, max_y);
+                let px0 = cx * 2u;
+                let px1 = min(px0 + 1u, max_x);
+                let y_avg = (wg_y_packed[py0 * 64u + px0]
+                    + wg_y_packed[py0 * 64u + px1]
+                    + wg_y_packed[py1 * 64u + px0]
+                    + wg_y_packed[py1 * 64u + px1] + 2) >> 2u;
+                let y_ac = y_val - y_avg;
+                cb_val = clamp(cb_val + ((alpha_cb * y_ac + 32) >> 6u), 0, 255);
+                cr_val = clamp(cr_val + ((alpha_cr * y_ac + 32) >> 6u), 0, 255);
+            }
             tb_recon_bgra[tile_px_base + idx] = ycbcr_to_bgra(y_val, cb_val, cr_val, 255);
         }
     }

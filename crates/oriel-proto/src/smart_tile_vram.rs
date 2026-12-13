@@ -24,6 +24,8 @@ pub const SCAN_FLAG_SOLID: u32 = 1 << 2;
 /// Tile differs from the previous frame's ingested source (`cur_bgra` before this ingest).
 /// Unlike `SCAN_FLAG_DIRTY` (vs. the possibly-lossy reference), this ignores DCT error.
 pub const SCAN_FLAG_SRC_CHANGED: u32 = 1 << 3;
+/// Tile exhibits screen-content bimodal flat runs + sharp edges (UI, text, code, icons).
+pub const SCAN_FLAG_SCC: u32 = 1 << 4;
 
 pub const FAST_UI_MAX_TILES: usize = 8;
 
@@ -40,6 +42,7 @@ pub const CMD_FLAG_WANTS_LOSSY: u32 = 1 << 0;
 pub const CMD_FLAG_OPAQUE: u32 = 1 << 1;
 pub const CMD_FLAG_SOLID: u32 = 1 << 2;
 pub const CMD_FLAG_INTRA_ONLY: u32 = 1 << 3;
+pub const CMD_FLAG_SCC: u32 = 1 << 4;
 
 pub const MV_RESULT_SKIP: u32 = 1 << 31;
 
@@ -95,6 +98,20 @@ fn unpack_i16_hi(packed: i32) -> i32 {
     return packed >> 16u;
 }
 
+fn solve_cfl_q6(sum_yy: i32, sum_yc: i32) -> i32 {
+    if (sum_yy < 256) {
+        return 0;
+    }
+    var uyy = u32(sum_yy);
+    var ayc = u32(abs(sum_yc));
+    if (uyy > 1048576u) {
+        uyy = uyy >> 6u;
+        ayc = ayc >> 6u;
+    }
+    let mag = min(((ayc << 6u) + (uyy >> 1u)) / uyy, 127u);
+    return select(i32(mag), -i32(mag), sum_yc < 0);
+}
+
 // ---------------------------------------------------------------------------
 // Kernel 1: Ingest `texture_2d<f32>` (cropped) -> `cur_bgra` + Dirty/Opaque/Solid Scan
 // ---------------------------------------------------------------------------
@@ -127,6 +144,9 @@ var<workgroup> wg_scan_dirty: atomic<u32>;
 var<workgroup> wg_scan_src_changed: atomic<u32>;
 var<workgroup> wg_scan_non_opaque: atomic<u32>;
 var<workgroup> wg_scan_non_solid: atomic<u32>;
+var<workgroup> wg_scan_horiz_eq: atomic<u32>;
+var<workgroup> wg_scan_sharp_step: atomic<u32>;
+var<workgroup> wg_row_first: array<u32, 64>;
 var<workgroup> wg_top_left_px: u32;
 var<workgroup> wg_fast_slot: u32;
 
@@ -164,6 +184,8 @@ fn ingest_and_scan_vram(
         atomicStore(&wg_scan_src_changed, 0u);
         atomicStore(&wg_scan_non_opaque, 0u);
         atomicStore(&wg_scan_non_solid, 0u);
+        atomicStore(&wg_scan_horiz_eq, 0u);
+        atomicStore(&wg_scan_sharp_step, 0u);
         wg_top_left_px = load_tex_bgra(
             x0,
             y0,
@@ -183,6 +205,9 @@ fn ingest_and_scan_vram(
         var row_src_changed = select(0u, 1u, force_dirty);
         var row_non_opaque = 0u;
         var row_non_solid = 0u;
+        var row_horiz_eq = 0u;
+        var row_sharp_step = 0u;
+        var prev_px = 0u;
         for (var px = 0u; px < tw; px = px + 1u) {
             let cur_px = load_tex_bgra(
                 x0 + px,
@@ -191,6 +216,20 @@ fn ingest_and_scan_vram(
                 ingest_params.crop_y,
                 ingest_params.rb_swizzle,
             );
+            if (px == 0u) {
+                wg_row_first[py] = cur_px;
+                prev_px = cur_px;
+            } else if (cur_px == prev_px) {
+                row_horiz_eq = row_horiz_eq + 1u;
+            } else {
+                let db = abs(i32(cur_px & 0xFFu) - i32(prev_px & 0xFFu));
+                let dg = abs(i32((cur_px >> 8u) & 0xFFu) - i32((prev_px >> 8u) & 0xFFu));
+                let dr = abs(i32((cur_px >> 16u) & 0xFFu) - i32((prev_px >> 16u) & 0xFFu));
+                if (max(db, max(dg, dr)) >= 16) {
+                    row_sharp_step = row_sharp_step + 1u;
+                }
+                prev_px = cur_px;
+            }
             let idx = row_base + px;
             if (row_src_changed == 0u && cur_px != ingest_cur_bgra[idx]) {
                 row_src_changed = 1u;
@@ -218,6 +257,12 @@ fn ingest_and_scan_vram(
         if (row_non_solid != 0u) {
             atomicOr(&wg_scan_non_solid, 1u);
         }
+        if (row_horiz_eq != 0u) {
+            atomicAdd(&wg_scan_horiz_eq, row_horiz_eq);
+        }
+        if (row_sharp_step != 0u) {
+            atomicAdd(&wg_scan_sharp_step, row_sharp_step);
+        }
     }
     workgroupBarrier();
 
@@ -226,6 +271,29 @@ fn ingest_and_scan_vram(
         let opaque = select(2u, 0u, atomicLoad(&wg_scan_non_opaque) != 0u);
         let solid = select(4u, 0u, atomicLoad(&wg_scan_non_solid) != 0u);
         let src_changed = select(0u, 8u, atomicLoad(&wg_scan_src_changed) != 0u);
+        var scc = 0u;
+        if (solid == 0u) {
+            let horiz_eq = atomicLoad(&wg_scan_horiz_eq);
+            let sharp_step = atomicLoad(&wg_scan_sharp_step);
+            let pairs = select(0u, (tw - 1u) * th, tw > 1u);
+            let has_bimodal = pairs > 0u
+                && horiz_eq * 100u >= pairs * 68u
+                && sharp_step >= 1u
+                && sharp_step * 4u >= (pairs - horiz_eq);
+            var clean_h_div = false;
+            if (!has_bimodal && horiz_eq == pairs) {
+                var vneq = 0u;
+                for (var r = 1u; r < th; r = r + 1u) {
+                    if (wg_row_first[r] != wg_row_first[r - 1u]) {
+                        vneq = vneq + 1u;
+                    }
+                }
+                clean_h_div = vneq <= 2u;
+            }
+            if (has_bimodal || clean_h_div) {
+                scc = 16u; // SCAN_FLAG_SCC = 1 << 4
+            }
+        }
         var slot = 0xFFFFu;
         if (dirty != 0u) {
             atomicAdd(&ingest_scan_out.dirty_count, 1u);
@@ -235,7 +303,7 @@ fn ingest_and_scan_vram(
         }
         wg_fast_slot = slot;
         let slot_enc = select(0u, (slot + 1u) << 8u, slot < 8u);
-        ingest_scan_out.tiles[tidx * 2u] = dirty | opaque | solid | src_changed | slot_enc;
+        ingest_scan_out.tiles[tidx * 2u] = dirty | opaque | solid | src_changed | scc | slot_enc;
         ingest_scan_out.tiles[tidx * 2u + 1u] = solid_ref;
     }
     workgroupBarrier();
@@ -520,6 +588,7 @@ fn prepare_vram_tile_mvs(
     let is_opaque = (cmd.flags & 2u) != 0u;
     let is_solid = (cmd.flags & 4u) != 0u;
     let intra_only = (cmd.flags & 8u) != 0u;
+    let is_scc = (cmd.flags & 16u) != 0u;
     let is_gpu_lossy = wants_lossy && is_opaque;
 
     if (lane == 0u) {
@@ -752,9 +821,10 @@ fn prepare_vram_tile_mvs(
     if (lane == 0u) {
         prep_mv_results[cmd_idx] = mv_res;
         if (is_gpu_lossy) {
+            let scc_dct_bit = select(0u, 2u, is_scc && prep_params.scale <= 2u);
             prep_descs[cmd.batch_idx] = VramTileDesc(
                 cmd.x0, cmd.y0, cmd.tw, cmd.th,
-                pred_x_h, pred_y_h, pred_from_prev, select(1u, 0u, intra_only),
+                pred_x_h, pred_y_h, pred_from_prev, select(1u, 0u, intra_only) | scc_dct_bit,
             );
         }
     }
@@ -910,7 +980,10 @@ fn encode_vram_tiles_batch(
     }
     let lane = lid.x;
     let fb_w = vtb_params.fb_w;
-    let scale = vtb_params.scale;
+    let raw_scale = vtb_params.scale & 0xFFu;
+    let qstride_override = vtb_params.scale >> 8u;
+    let is_scc_dct = (raw_scale <= 2u) && ((desc.use_inter & 2u) != 0u);
+    let scale = select(raw_scale, 1u, is_scc_dct);
     let max_x = desc.tw - 1u;
     let max_y = desc.th - 1u;
     let base_sx = desc.pred_x >> 1u;
@@ -1128,7 +1201,7 @@ fn encode_vram_tiles_batch(
     }
     if (lane == 0u) {
         let total_intra_sad = vwg_intra_sad[0];
-        vwg_use_inter = select(0u, 1u, (desc.use_inter != 0u) && (total_inter_sad * 10 <= total_intra_sad * 9));
+        vwg_use_inter = select(0u, 1u, ((desc.use_inter & 1u) != 0u) && (total_inter_sad * 10 <= total_intra_sad * 9));
     }
     workgroupBarrier();
 
@@ -1147,7 +1220,8 @@ fn encode_vram_tiles_batch(
     let num_chroma = chroma_bx * chroma_by;
     let total_active_blocks = num_luma + 2u * num_chroma;
 
-    let tile_qstride = select(select(3073u, 769u, scale == 2u), 193u, scale == 4u);
+    let default_qstride = select(select(3073u, 769u, scale == 2u), 193u, scale == 4u);
+    let tile_qstride = select(default_qstride, qstride_override, qstride_override != 0u);
     let qout_tile_base = tidx * tile_qstride;
     if (lane == 0u) {
         vtb_qblocks[qout_tile_base] = select(0, 1, is_inter);
@@ -1365,6 +1439,7 @@ fn encode_vram_tiles_batch(
     }
 
     // In-loop 4-tap 8x8 deblocking + 1D SAO anti-ringing across active plane stride
+    // (Gated OFF on screen-content DCT tiles `is_scc_dct` to keep 1px UI/glyph edges sharp).
     let luma_q0 = vget_luma_q(0u);
     let beta_y = clamp(luma_q0 + 4, 6, 36);
     let tc_y = clamp((luma_q0 + 3) >> 2u, 1, 10);
@@ -1373,7 +1448,7 @@ fn encode_vram_tiles_batch(
     let tc_c = clamp((chroma_q0 + 3) >> 2u, 1, 10);
 
     let active_yh = min(luma_by * 8u, y_stride);
-    if (lane < active_yh) {
+    if (!is_scc_dct && lane < active_yh) {
         let row_off = lane * y_stride;
         for (var bx = 1u; bx < luma_bx; bx = bx + 1u) {
             let x = bx * 8u;
@@ -1392,7 +1467,7 @@ fn encode_vram_tiles_batch(
         }
     }
     let active_ch = min(chroma_by * 8u, c_stride);
-    if (lane < active_ch) {
+    if (!is_scc_dct && lane < active_ch) {
         let row_off = lane * c_stride;
         for (var bx = 1u; bx < chroma_bx; bx = bx + 1u) {
             let x = bx * 8u;
@@ -1427,7 +1502,7 @@ fn encode_vram_tiles_batch(
     workgroupBarrier();
 
     let active_yw = min(luma_bx * 8u, y_stride);
-    if (lane < active_yw) {
+    if (!is_scc_dct && lane < active_yw) {
         let x = lane;
         for (var by = 1u; by < luma_by; by = by + 1u) {
             let y = by * 8u;
@@ -1446,7 +1521,7 @@ fn encode_vram_tiles_batch(
         }
     }
     let active_cw = min(chroma_bx * 8u, c_stride);
-    if (lane < active_cw) {
+    if (!is_scc_dct && lane < active_cw) {
         let x = lane;
         for (var by = 1u; by < chroma_by; by = by + 1u) {
             let y = by * 8u;
@@ -1481,7 +1556,7 @@ fn encode_vram_tiles_batch(
     workgroupBarrier();
 
     let sao_thresh_y = max(beta_y >> 1u, 3);
-    if (lane < active_yh) {
+    if (!is_scc_dct && lane < active_yh) {
         let row_off = lane * y_stride;
         for (var bx = 0u; bx < luma_bx; bx = bx + 1u) {
             let base = row_off + bx * 8u;
@@ -1506,7 +1581,7 @@ fn encode_vram_tiles_batch(
         }
     }
     let sao_thresh_c = max(beta_c >> 1u, 3);
-    if (lane < active_ch) {
+    if (!is_scc_dct && lane < active_ch) {
         let row_off = lane * c_stride;
         for (var bx = 0u; bx < chroma_bx; bx = bx + 1u) {
             let base = row_off + bx * 8u;
@@ -1548,6 +1623,70 @@ fn encode_vram_tiles_batch(
     }
     workgroupBarrier();
 
+    // Chroma-from-Luma (CfL) Q6 least-squares fitting on screen-content DCT tiles (`is_scc_dct`).
+    var my_cfl_yy: i32 = 0;
+    var my_cfl_ycb: i32 = 0;
+    var my_cfl_ycr: i32 = 0;
+    if (is_scc_dct) {
+        for (var idx = lane; idx < 4096u; idx = idx + 64u) {
+            let py = idx >> 6u;
+            let px = idx & 63u;
+            if (py < desc.th && px < desc.tw) {
+                let src_px = vtb_cur_bgra[(desc.y0 + py) * fb_w + (desc.x0 + px)];
+                let sb = i32(src_px & 0xFFu);
+                let sg = i32((src_px >> 8u) & 0xFFu);
+                let sr = i32((src_px >> 16u) & 0xFFu);
+                let cur_cb = rgb_to_cb(sr, sg, sb);
+                let cur_cr = rgb_to_cr(sr, sg, sb);
+
+                let cy = py >> 1u;
+                let cx = px >> 1u;
+                let py0 = cy * 2u;
+                let py1 = min(py0 + 1u, max_y);
+                let px0 = cx * 2u;
+                let px1 = min(px0 + 1u, max_x);
+                let y_avg = (vwg_y_packed[py0 * 64u + px0]
+                    + vwg_y_packed[py0 * 64u + px1]
+                    + vwg_y_packed[py1 * 64u + px0]
+                    + vwg_y_packed[py1 * 64u + px1] + 2) >> 2u;
+                let y_ac = vwg_y_packed[idx] - y_avg;
+                let rc = vwg_c_packed[cy * 32u + cx];
+                let rec_cb = i32(rc & 0xFFu);
+                let rec_cr = i32((rc >> 8u) & 0xFFu);
+                my_cfl_yy = my_cfl_yy + y_ac * y_ac;
+                my_cfl_ycb = my_cfl_ycb + y_ac * (cur_cb - rec_cb);
+                my_cfl_ycr = my_cfl_ycr + y_ac * (cur_cr - rec_cr);
+            }
+        }
+    }
+    vwg_inter_sum[lane] = my_cfl_yy;
+    vwg_inter_sad[lane] = my_cfl_ycb;
+    vwg_intra_sad[lane] = my_cfl_ycr;
+    workgroupBarrier();
+
+    for (var sr_cfl = 32u; sr_cfl > 0u; sr_cfl = sr_cfl >> 1u) {
+        if (is_scc_dct && lane < sr_cfl) {
+            vwg_inter_sum[lane] = vwg_inter_sum[lane] + vwg_inter_sum[lane + sr_cfl];
+            vwg_inter_sad[lane] = vwg_inter_sad[lane] + vwg_inter_sad[lane + sr_cfl];
+            vwg_intra_sad[lane] = vwg_intra_sad[lane] + vwg_intra_sad[lane + sr_cfl];
+        }
+        workgroupBarrier();
+    }
+
+    var alpha_cb: i32 = 0;
+    var alpha_cr: i32 = 0;
+    if (is_scc_dct) {
+        alpha_cb = solve_cfl_q6(vwg_inter_sum[0], vwg_inter_sad[0]);
+        alpha_cr = solve_cfl_q6(vwg_inter_sum[0], vwg_intra_sad[0]);
+        if (lane == 0u) {
+            let hdr_u = select(0u, 1u, is_inter)
+                | 2u
+                | ((u32(alpha_cb) & 0xFFu) << 8u)
+                | ((u32(alpha_cr) & 0xFFu) << 16u);
+            vtb_qblocks[qout_tile_base] = bitcast<i32>(hdr_u);
+        }
+    }
+
     // Write reconstructed BGRA directly into `vtb_ref_bgra` in VRAM!
     let max_scaled_x = max(scaled_w, 1u) - 1u;
     let max_scaled_y = max(scaled_h, 1u) - 1u;
@@ -1586,8 +1725,23 @@ fn encode_vram_tiles_batch(
                 y_val = (top * wy0 + bot * wy + 8) >> 4u;
                 cp = vwg_c_packed[(qy0 >> 1u) * 8u + (qx0 >> 1u)];
             }
-            let cb_val = i32(cp & 0xFFu);
-            let cr_val = i32((cp >> 8u) & 0xFFu);
+            var cb_val = i32(cp & 0xFFu);
+            var cr_val = i32((cp >> 8u) & 0xFFu);
+            if (is_scc_dct) {
+                let cy = py >> 1u;
+                let cx = px >> 1u;
+                let py0 = cy * 2u;
+                let py1 = min(py0 + 1u, max_y);
+                let px0 = cx * 2u;
+                let px1 = min(px0 + 1u, max_x);
+                let y_avg = (vwg_y_packed[py0 * 64u + px0]
+                    + vwg_y_packed[py0 * 64u + px1]
+                    + vwg_y_packed[py1 * 64u + px0]
+                    + vwg_y_packed[py1 * 64u + px1] + 2) >> 2u;
+                let y_ac = y_val - y_avg;
+                cb_val = clamp(cb_val + ((alpha_cb * y_ac + 32) >> 6u), 0, 255);
+                cr_val = clamp(cr_val + ((alpha_cr * y_ac + 32) >> 6u), 0, 255);
+            }
             vtb_ref_bgra[(desc.y0 + py) * fb_w + (desc.x0 + px)] = ycbcr_to_bgra(y_val, cb_val, cr_val, 255);
         }
     }
@@ -3045,7 +3199,12 @@ impl VramWindowState {
             self.cmd_capacity = cap;
         }
 
-        let words_per_tile = qblocks_words_per_tile(scale);
+        let any_scc_fullres = scale == 2
+            && cmds.iter().any(|c| {
+                (c.flags & (CMD_FLAG_WANTS_LOSSY | CMD_FLAG_OPAQUE | CMD_FLAG_SCC))
+                    == (CMD_FLAG_WANTS_LOSSY | CMD_FLAG_OPAQUE | CMD_FLAG_SCC)
+            });
+        let words_per_tile = qblocks_words_per_tile(if any_scc_fullres { 1 } else { scale });
         let q_bytes = (num_lossy_opaque * words_per_tile * 4) as u64;
 
         if num_lossy_opaque > 0 && self.lossy_capacity < num_lossy_opaque {
@@ -3115,7 +3274,7 @@ impl VramWindowState {
                 fb_w: self.width,
                 fb_h: self.height,
                 num_tiles: num_lossy_opaque as u32,
-                scale,
+                scale: scale | ((words_per_tile as u32) << 8),
                 luma_q: *luma_q,
                 chroma_q: *chroma_q,
             };

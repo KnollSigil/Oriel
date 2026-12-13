@@ -283,6 +283,71 @@ pub fn ycbcr420_to_bgra_tile_scalar(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn ycbcr420_cfl_to_bgra_tile_scalar(
+    y_plane: &[i32; 64 * 64],
+    cb_plane: &[i32; 32 * 32],
+    cr_plane: &[i32; 32 * 32],
+    a_plane: Option<&[i32; 64 * 64]>,
+    alpha_cb: i8,
+    alpha_cr: i8,
+    bgra: &mut [u8],
+    fb_w: u32,
+    x0: u32,
+    y0: u32,
+    tw: u32,
+    th: u32,
+) {
+    if tw == 0 || th == 0 {
+        return;
+    }
+    let stride = fb_w as usize * 4;
+    let max_x = (tw as usize) - 1;
+    let max_y = (th as usize) - 1;
+    let acb = alpha_cb as i32;
+    let acr = alpha_cr as i32;
+
+    for py in 0..(th as usize) {
+        let row_base = (y0 as usize + py) * stride + (x0 as usize) * 4;
+        let cy = py >> 1;
+        let py0 = cy * 2;
+        let py1 = (py0 + 1).min(max_y);
+        for px in 0..(tw as usize) {
+            let y_idx = py * 64 + px;
+            let y = y_plane[y_idx];
+            let cx = px >> 1;
+            let px0 = cx * 2;
+            let px1 = (px0 + 1).min(max_x);
+            let y_avg = (y_plane[py0 * 64 + px0]
+                + y_plane[py0 * 64 + px1]
+                + y_plane[py1 * 64 + px0]
+                + y_plane[py1 * 64 + px1]
+                + 2)
+                >> 2;
+            let y_ac = y - y_avg;
+            let c_idx = cy * 32 + cx;
+            let cb = (cb_plane[c_idx] + ((acb * y_ac + 32) >> 6)).clamp(0, 255);
+            let cr = (cr_plane[c_idx] + ((acr * y_ac + 32) >> 6)).clamp(0, 255);
+            let (mut r, mut g, mut b) = ycbcr_to_rgb(y, cb, cr);
+            let a = match a_plane {
+                Some(ap) => {
+                    let av = ap[y_idx].clamp(0, 255) as u8;
+                    r = r.min(av);
+                    g = g.min(av);
+                    b = b.min(av);
+                    av
+                }
+                None => 255,
+            };
+            let dst = row_base + px * 4;
+            bgra[dst] = b;
+            bgra[dst + 1] = g;
+            bgra[dst + 2] = r;
+            bgra[dst + 3] = a;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn bgra_tile_to_ycbcr420_half_scalar(
     bgra: &[u8],
     fb_w: u32,
@@ -1392,6 +1457,130 @@ pub mod avx2 {
                     _mm_loadu_si128(cr_plane.as_ptr().add(c_row + (px >> 1)) as *const __m128i);
                 let cb = _mm256_permutevar8x32_epi32(_mm256_castsi128_si256(cb4), dup_idx);
                 let cr = _mm256_permutevar8x32_epi32(_mm256_castsi128_si256(cr4), dup_idx);
+
+                let c = _mm256_sub_epi32(cb, c128);
+                let d = _mm256_sub_epi32(cr, c128);
+
+                let r_raw = _mm256_add_epi32(
+                    y,
+                    _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(c359, d), c128), 8),
+                );
+                let g_raw = _mm256_sub_epi32(
+                    y,
+                    _mm256_srai_epi32(
+                        _mm256_add_epi32(
+                            _mm256_add_epi32(
+                                _mm256_mullo_epi32(c88, c),
+                                _mm256_mullo_epi32(c183, d),
+                            ),
+                            c128,
+                        ),
+                        8,
+                    ),
+                );
+                let b_raw = _mm256_add_epi32(
+                    y,
+                    _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(c454, c), c128), 8),
+                );
+
+                let mut r = _mm256_min_epi32(_mm256_max_epi32(r_raw, zero), max255);
+                let mut g = _mm256_min_epi32(_mm256_max_epi32(g_raw, zero), max255);
+                let mut b = _mm256_min_epi32(_mm256_max_epi32(b_raw, zero), max255);
+
+                let a_shifted = match a_plane {
+                    Some(ap) => {
+                        let a_load =
+                            _mm256_loadu_si256(ap.as_ptr().add(py * 64 + px) as *const __m256i);
+                        let av = _mm256_min_epi32(_mm256_max_epi32(a_load, zero), max255);
+                        r = _mm256_min_epi32(r, av);
+                        g = _mm256_min_epi32(g, av);
+                        b = _mm256_min_epi32(b, av);
+                        _mm256_slli_epi32(av, 24)
+                    }
+                    None => alpha_opaque,
+                };
+
+                let bgra_px = _mm256_or_si256(
+                    _mm256_or_si256(b, _mm256_slli_epi32(g, 8)),
+                    _mm256_or_si256(_mm256_slli_epi32(r, 16), a_shifted),
+                );
+                _mm256_storeu_si256(dst_row.add(px * 4) as *mut __m256i, bgra_px);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn ycbcr420_cfl_to_bgra_tile(
+        y_plane: &[i32; 64 * 64],
+        cb_plane: &[i32; 32 * 32],
+        cr_plane: &[i32; 32 * 32],
+        a_plane: Option<&[i32; 64 * 64]>,
+        alpha_cb: i8,
+        alpha_cr: i8,
+        bgra: &mut [u8],
+        fb_w: u32,
+        x0: u32,
+        y0: u32,
+        tw: u32,
+        th: u32,
+    ) {
+        if tw < 64 || th == 0 {
+            super::ycbcr420_cfl_to_bgra_tile_scalar(
+                y_plane, cb_plane, cr_plane, a_plane, alpha_cb, alpha_cr, bgra, fb_w, x0, y0, tw,
+                th,
+            );
+            return;
+        }
+        let stride = fb_w as usize * 4;
+        let max_y = (th as usize) - 1;
+        let zero = _mm256_setzero_si256();
+        let two = _mm256_set1_epi32(2);
+        let c32 = _mm256_set1_epi32(32);
+        let max255 = _mm256_set1_epi32(255);
+        let c128 = _mm256_set1_epi32(128);
+        let c359 = _mm256_set1_epi32(359);
+        let c88 = _mm256_set1_epi32(88);
+        let c183 = _mm256_set1_epi32(183);
+        let c454 = _mm256_set1_epi32(454);
+        let vacb = _mm256_set1_epi32(alpha_cb as i32);
+        let vacr = _mm256_set1_epi32(alpha_cr as i32);
+        let alpha_opaque = _mm256_set1_epi32(-16777216i32);
+        let dup_idx = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3);
+
+        for py in 0..(th as usize) {
+            let dst_row = bgra
+                .as_mut_ptr()
+                .add((y0 as usize + py) * stride + (x0 as usize) * 4);
+            let partner_py = (py ^ 1).min(max_y);
+            let y_row = y_plane.as_ptr().add(py * 64);
+            let y_pair_row = y_plane.as_ptr().add(partner_py * 64);
+            let c_row = (py >> 1) * 32;
+            for chunk in 0..8usize {
+                let px = chunk * 8;
+                let y = _mm256_loadu_si256(y_row.add(px) as *const __m256i);
+                let y_pair = _mm256_loadu_si256(y_pair_row.add(px) as *const __m256i);
+                let vsum = _mm256_add_epi32(y, y_pair);
+                let vswap = _mm256_shuffle_epi32(vsum, 0xB1);
+                let y_avg =
+                    _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(vsum, vswap), two), 2);
+                let y_ac = _mm256_sub_epi32(y, y_avg);
+
+                let cb4 =
+                    _mm_loadu_si128(cb_plane.as_ptr().add(c_row + (px >> 1)) as *const __m128i);
+                let cr4 =
+                    _mm_loadu_si128(cr_plane.as_ptr().add(c_row + (px >> 1)) as *const __m128i);
+                let cb_base = _mm256_permutevar8x32_epi32(_mm256_castsi128_si256(cb4), dup_idx);
+                let cr_base = _mm256_permutevar8x32_epi32(_mm256_castsi128_si256(cr4), dup_idx);
+
+                let dcb =
+                    _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(vacb, y_ac), c32), 6);
+                let dcr =
+                    _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(vacr, y_ac), c32), 6);
+                let cb =
+                    _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(cb_base, dcb), zero), max255);
+                let cr =
+                    _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(cr_base, dcr), zero), max255);
 
                 let c = _mm256_sub_epi32(cb, c128);
                 let d = _mm256_sub_epi32(cr, c128);
@@ -2855,6 +3044,110 @@ pub mod neon {
                 let cr_z = vzip_s32(cr_2, cr_2);
                 let cb = vcombine_s32(cb_z.0, cb_z.1);
                 let cr = vcombine_s32(cr_z.0, cr_z.1);
+
+                let c = vsubq_s32(cb, c128);
+                let d = vsubq_s32(cr, c128);
+
+                let r_raw = vaddq_s32(y, vshrq_n_s32(vaddq_s32(vmulq_n_s32(d, 359), c128), 8));
+                let g_raw = vsubq_s32(
+                    y,
+                    vshrq_n_s32(
+                        vaddq_s32(vaddq_s32(vmulq_n_s32(c, 88), vmulq_n_s32(d, 183)), c128),
+                        8,
+                    ),
+                );
+                let b_raw = vaddq_s32(y, vshrq_n_s32(vaddq_s32(vmulq_n_s32(c, 454), c128), 8));
+
+                let mut r = vminq_s32(vmaxq_s32(r_raw, zero), max255);
+                let mut g = vminq_s32(vmaxq_s32(g_raw, zero), max255);
+                let mut b = vminq_s32(vmaxq_s32(b_raw, zero), max255);
+
+                let a_shifted = match a_plane {
+                    Some(ap) => {
+                        let a_load = vld1q_s32(ap.as_ptr().add(py * 64 + px));
+                        let av = vminq_s32(vmaxq_s32(a_load, zero), max255);
+                        r = vminq_s32(r, av);
+                        g = vminq_s32(g, av);
+                        b = vminq_s32(b, av);
+                        vshlq_n_u32(vreinterpretq_u32_s32(av), 24)
+                    }
+                    None => alpha_opaque,
+                };
+
+                let bgra_px = vorrq_u32(
+                    vorrq_u32(
+                        vreinterpretq_u32_s32(b),
+                        vshlq_n_u32(vreinterpretq_u32_s32(g), 8),
+                    ),
+                    vorrq_u32(vshlq_n_u32(vreinterpretq_u32_s32(r), 16), a_shifted),
+                );
+                vst1q_u32(dst_row.add(px * 4) as *mut u32, bgra_px);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn ycbcr420_cfl_to_bgra_tile(
+        y_plane: &[i32; 64 * 64],
+        cb_plane: &[i32; 32 * 32],
+        cr_plane: &[i32; 32 * 32],
+        a_plane: Option<&[i32; 64 * 64]>,
+        alpha_cb: i8,
+        alpha_cr: i8,
+        bgra: &mut [u8],
+        fb_w: u32,
+        x0: u32,
+        y0: u32,
+        tw: u32,
+        th: u32,
+    ) {
+        if tw < 64 || th == 0 {
+            super::ycbcr420_cfl_to_bgra_tile_scalar(
+                y_plane, cb_plane, cr_plane, a_plane, alpha_cb, alpha_cr, bgra, fb_w, x0, y0, tw,
+                th,
+            );
+            return;
+        }
+        let stride = fb_w as usize * 4;
+        let max_y = (th as usize) - 1;
+        let zero = vdupq_n_s32(0);
+        let two = vdupq_n_s32(2);
+        let c32 = vdupq_n_s32(32);
+        let max255 = vdupq_n_s32(255);
+        let c128 = vdupq_n_s32(128);
+        let alpha_opaque = vdupq_n_u32(0xFF00_0000);
+        let acb = alpha_cb as i32;
+        let acr = alpha_cr as i32;
+
+        for py in 0..(th as usize) {
+            let dst_row = bgra
+                .as_mut_ptr()
+                .add((y0 as usize + py) * stride + (x0 as usize) * 4);
+            let partner_py = (py ^ 1).min(max_y);
+            let y_row = y_plane.as_ptr().add(py * 64);
+            let y_pair_row = y_plane.as_ptr().add(partner_py * 64);
+            let c_row = (py >> 1) * 32;
+            for chunk in 0..16usize {
+                let px = chunk * 4;
+                let y = vld1q_s32(y_row.add(px));
+                let y_pair = vld1q_s32(y_pair_row.add(px));
+                let vsum = vaddq_s32(y, y_pair);
+                let vswap = vrev64q_s32(vsum);
+                let y_avg = vshrq_n_s32(vaddq_s32(vaddq_s32(vsum, vswap), two), 2);
+                let y_ac = vsubq_s32(y, y_avg);
+
+                let c_idx = c_row + (px >> 1);
+                let cb_2 = vld1_s32(cb_plane.as_ptr().add(c_idx));
+                let cr_2 = vld1_s32(cr_plane.as_ptr().add(c_idx));
+                let cb_z = vzip_s32(cb_2, cb_2);
+                let cr_z = vzip_s32(cr_2, cr_2);
+                let cb_base = vcombine_s32(cb_z.0, cb_z.1);
+                let cr_base = vcombine_s32(cr_z.0, cr_z.1);
+
+                let dcb = vshrq_n_s32(vaddq_s32(vmulq_n_s32(y_ac, acb), c32), 6);
+                let dcr = vshrq_n_s32(vaddq_s32(vmulq_n_s32(y_ac, acr), c32), 6);
+                let cb = vminq_s32(vmaxq_s32(vaddq_s32(cb_base, dcb), zero), max255);
+                let cr = vminq_s32(vmaxq_s32(vaddq_s32(cr_base, dcr), zero), max255);
 
                 let c = vsubq_s32(cb, c128);
                 let d = vsubq_s32(cr, c128);

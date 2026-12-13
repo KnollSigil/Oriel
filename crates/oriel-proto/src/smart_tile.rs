@@ -123,6 +123,12 @@ const MODE_TEXT_RAMP: u8 = 12;
 /// AV1-style Screen Content Coding: causal 2D Intra Block Copy (`sub_hdr = 0` whole-tile copy,
 /// `sub_hdr = 1` `u64`-masked 8x8 2D sub-block copy + contiguous block-planar unmatched literals).
 const MODE_INTRABC: u8 = 13;
+/// AV1-style Screen-Content Full-Res Intra DCT: gates off in-loop deblocking/SAO and reconstructs
+/// 4:4:4 colored text/UI edges via 2-byte Q6 Chroma-from-Luma `(alpha_cb, alpha_cr)` weights.
+const MODE_DCT_SCC_INTRA: u8 = 14;
+/// AV1-style Screen-Content Full-Res Inter DCT: gates off in-loop deblocking/SAO and reconstructs
+/// 4:4:4 colored text/UI edges via 2-byte Q6 Chroma-from-Luma `(alpha_cb, alpha_cr)` weights.
+const MODE_DCT_SCC_INTER: u8 = 15;
 
 const CPU_SCAN_OPAQUE: u8 = 1 << 0;
 const CPU_SCAN_SOLID: u8 = 1 << 1;
@@ -580,6 +586,127 @@ fn ycbcr420_to_bgra_tile(
     simd::ycbcr420_to_bgra_tile_scalar(
         y_plane, cb_plane, cr_plane, a_plane, bgra, fb_w, x0, y0, tw, th,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ycbcr420_cfl_to_bgra_tile(
+    y_plane: &[i32; 64 * 64],
+    cb_plane: &[i32; 32 * 32],
+    cr_plane: &[i32; 32 * 32],
+    a_plane: Option<&[i32; 64 * 64]>,
+    alpha_cb: i8,
+    alpha_cr: i8,
+    bgra: &mut [u8],
+    fb_w: u32,
+    x0: u32,
+    y0: u32,
+    tw: u32,
+    th: u32,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if use_simd() && std::arch::is_x86_feature_detected!("avx2") {
+            unsafe {
+                simd::avx2::ycbcr420_cfl_to_bgra_tile(
+                    y_plane, cb_plane, cr_plane, a_plane, alpha_cb, alpha_cr, bgra, fb_w, x0, y0,
+                    tw, th,
+                );
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if use_simd() {
+            unsafe {
+                simd::neon::ycbcr420_cfl_to_bgra_tile(
+                    y_plane, cb_plane, cr_plane, a_plane, alpha_cb, alpha_cr, bgra, fb_w, x0, y0,
+                    tw, th,
+                );
+            }
+            return;
+        }
+    }
+    #[allow(unreachable_code)]
+    simd::ycbcr420_cfl_to_bgra_tile_scalar(
+        y_plane, cb_plane, cr_plane, a_plane, alpha_cb, alpha_cr, bgra, fb_w, x0, y0, tw, th,
+    );
+}
+
+#[inline]
+fn solve_cfl_q6(sum_yy: i32, sum_yc: i32) -> i8 {
+    if sum_yy < 256 {
+        return 0;
+    }
+    let mut uyy = sum_yy as u32;
+    let mut ayc = sum_yc.unsigned_abs();
+    if uyy > 1_048_576 {
+        uyy >>= 6;
+        ayc >>= 6;
+    }
+    let mag = (((ayc << 6) + (uyy >> 1)) / uyy).min(127) as i32;
+    if sum_yc < 0 {
+        (-mag) as i8
+    } else {
+        mag as i8
+    }
+}
+
+/// Bit-exact 32-bit integer least-squares Chroma-from-Luma `(alpha_cb, alpha_cr)` fitter
+/// matching the GPU WGSL `solve_cfl_q6` reduction bit-for-bit.
+#[allow(clippy::too_many_arguments)]
+fn fit_cfl_alphas_cpu(
+    cur_bgra: &[u8],
+    fb_w: u32,
+    x0: u32,
+    local_y0: u32,
+    tw: u32,
+    th: u32,
+    recon_y: &[i32; 64 * 64],
+    recon_cb: &[i32; 32 * 32],
+    recon_cr: &[i32; 32 * 32],
+) -> (i8, i8) {
+    if tw == 0 || th == 0 {
+        return (0, 0);
+    }
+    let stride = fb_w as usize * 4;
+    let tw_u = tw as usize;
+    let th_u = th as usize;
+    let max_x = tw_u - 1;
+    let max_y = th_u - 1;
+    let mut sum_yy: i32 = 0;
+    let mut sum_ycb: i32 = 0;
+    let mut sum_ycr: i32 = 0;
+
+    for py in 0..th_u {
+        let row_off = (local_y0 as usize + py) * stride + (x0 as usize) * 4;
+        let cy = py >> 1;
+        let py0 = cy * 2;
+        let py1 = (py0 + 1).min(max_y);
+        for px in 0..tw_u {
+            let p = row_off + px * 4;
+            let b = cur_bgra[p] as i32;
+            let g = cur_bgra[p + 1] as i32;
+            let r = cur_bgra[p + 2] as i32;
+            let (_, cur_cb, cur_cr) = rgb_to_ycbcr(r, g, b);
+
+            let cx = px >> 1;
+            let px0 = cx * 2;
+            let px1 = (px0 + 1).min(max_x);
+            let y_avg = (recon_y[py0 * 64 + px0]
+                + recon_y[py0 * 64 + px1]
+                + recon_y[py1 * 64 + px0]
+                + recon_y[py1 * 64 + px1]
+                + 2)
+                >> 2;
+            let y_ac = recon_y[py * 64 + px] - y_avg;
+            let c_idx = cy * 32 + cx;
+            sum_yy += y_ac * y_ac;
+            sum_ycb += y_ac * (cur_cb - recon_cb[c_idx]);
+            sum_ycr += y_ac * (cur_cr - recon_cr[c_idx]);
+        }
+    }
+    (solve_cfl_q6(sum_yy, sum_ycb), solve_cfl_q6(sum_yy, sum_ycr))
 }
 
 /// Extract the alpha channel of a tile `(x0, y0, tw, th)` into a padded 64x64 plane.
@@ -1075,6 +1202,31 @@ fn encode_and_reconstruct_plane(
     quant: &[i32; 64],
     out: &mut Vec<u8>,
 ) {
+    encode_and_reconstruct_plane_ext(
+        cur_plane,
+        ref_plane,
+        recon_plane,
+        plane_dim,
+        blocks_x,
+        blocks_y,
+        quant,
+        true,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_and_reconstruct_plane_ext(
+    cur_plane: &[i32],
+    ref_plane: Option<&[i32]>,
+    recon_plane: &mut [i32],
+    plane_dim: usize,
+    blocks_x: usize,
+    blocks_y: usize,
+    quant: &[i32; 64],
+    apply_loop_filter: bool,
+    out: &mut Vec<u8>,
+) {
     let count = blocks_x * blocks_y;
     let mut q_blocks_uninit: [std::mem::MaybeUninit<[i32; 64]>; 64] =
         [const { std::mem::MaybeUninit::uninit() }; 64];
@@ -1156,7 +1308,9 @@ fn encode_and_reconstruct_plane(
         std::slice::from_raw_parts_mut(q_blocks_uninit.as_mut_ptr() as *mut [i32; 64], count)
     };
     encode_plane_qblocks(q_blocks_init, blocks_x, blocks_y, out);
-    deblock_and_sao_plane(recon_plane, plane_dim, blocks_x, blocks_y, quant[0]);
+    if apply_loop_filter {
+        deblock_and_sao_plane(recon_plane, plane_dim, blocks_x, blocks_y, quant[0]);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1169,6 +1323,31 @@ fn decode_plane(
     blocks_x: usize,
     blocks_y: usize,
     quant: &[i32; 64],
+) -> Result<()> {
+    decode_plane_ext(
+        data,
+        pos,
+        ref_plane,
+        recon_plane,
+        plane_dim,
+        blocks_x,
+        blocks_y,
+        quant,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_plane_ext(
+    data: &[u8],
+    pos: &mut usize,
+    ref_plane: Option<&[i32]>,
+    recon_plane: &mut [i32],
+    plane_dim: usize,
+    blocks_x: usize,
+    blocks_y: usize,
+    quant: &[i32; 64],
+    apply_loop_filter: bool,
 ) -> Result<()> {
     let mut prev_dc = 0i32;
     let count = blocks_x * blocks_y;
@@ -1274,7 +1453,9 @@ fn decode_plane(
             }
         }
     }
-    deblock_and_sao_plane(recon_plane, plane_dim, blocks_x, blocks_y, quant[0]);
+    if apply_loop_filter {
+        deblock_and_sao_plane(recon_plane, plane_dim, blocks_x, blocks_y, quant[0]);
+    }
     Ok(())
 }
 
@@ -3016,12 +3197,20 @@ impl SmartTileEncoder {
         let mut cmds = Vec::with_capacity(dirty_tile_count);
         let mut num_lossy_opaque = 0usize;
         let mut num_extract = 0usize;
+        let mut any_scc_fullres = false;
         for (i, &(_tx, _ty, x0, y0, tw, th, tidx, sflags, _solid_px)) in
             dirty_tiles.iter().enumerate()
         {
             let is_opaque = (sflags & vram::SCAN_FLAG_OPAQUE) != 0;
             let is_solid = (sflags & vram::SCAN_FLAG_SOLID) != 0;
+            let is_scc = (sflags & vram::SCAN_FLAG_SCC) != 0;
+            let scc_exempt_lossy = is_scc
+                && !lossy_keyframe
+                && !self.resizing
+                && quality > 28
+                && self.tiles[tidx].motion_streak < MOTION_STREAK_THRESHOLD;
             let wants_lossy = !is_solid
+                && !scc_exempt_lossy
                 && if is_keyframe {
                     lossy_keyframe
                 } else {
@@ -3043,8 +3232,14 @@ impl SmartTileEncoder {
             if is_keyframe {
                 cflags |= vram::CMD_FLAG_INTRA_ONLY;
             }
+            if is_scc {
+                cflags |= vram::CMD_FLAG_SCC;
+            }
 
             let (batch_idx, extract_idx) = if wants_lossy && is_opaque {
+                if is_scc && scale == 2 {
+                    any_scc_fullres = true;
+                }
                 let b = num_lossy_opaque as u32;
                 num_lossy_opaque += 1;
                 (b, u32::MAX)
@@ -3115,25 +3310,41 @@ impl SmartTileEncoder {
                         out_buf.extend_from_slice(&(ty as u16).to_le_bytes());
 
                         let batch_idx = cmd.batch_idx as usize;
-                        let q_tile_base = batch_idx * vram::qblocks_words_per_tile(scale);
-                        let use_inter = qblocks_flat[q_tile_base] != 0;
+                        let q_words =
+                            vram::qblocks_words_per_tile(if any_scc_fullres { 1 } else { scale });
+                        let q_tile_base = batch_idx * q_words;
+                        let q_hdr = qblocks_flat[q_tile_base] as u32;
+                        let use_inter = (q_hdr & 1) != 0;
+                        let is_scc_dct = (q_hdr & 2) != 0;
+                        let alpha_cb = ((q_hdr >> 8) & 0xFF) as u8;
+                        let alpha_cr = ((q_hdr >> 16) & 0xFF) as u8;
                         let q_blocks_base = q_tile_base + 1;
 
                         let mv_flag = (mv_word & 0xFF) as u8;
-                        let (mode_inter, mode_intra, scaled_w, scaled_h) = match scale {
-                            4 => (
-                                MODE_DCT_QUARTER_INTER,
-                                MODE_DCT_QUARTER_INTRA,
-                                (tw as usize).div_ceil(4),
-                                (th as usize).div_ceil(4),
-                            ),
-                            2 => (
-                                MODE_DCT_HALF_INTER,
-                                MODE_DCT_HALF_INTRA,
-                                (tw as usize).div_ceil(2),
-                                (th as usize).div_ceil(2),
-                            ),
-                            _ => (MODE_DCT_INTER, MODE_DCT_INTRA, tw as usize, th as usize),
+                        let eff_scale = if is_scc_dct { 1 } else { scale };
+                        let (mode_inter, mode_intra, scaled_w, scaled_h) = if is_scc_dct {
+                            (
+                                MODE_DCT_SCC_INTER,
+                                MODE_DCT_SCC_INTRA,
+                                tw as usize,
+                                th as usize,
+                            )
+                        } else {
+                            match eff_scale {
+                                4 => (
+                                    MODE_DCT_QUARTER_INTER,
+                                    MODE_DCT_QUARTER_INTRA,
+                                    (tw as usize).div_ceil(4),
+                                    (th as usize).div_ceil(4),
+                                ),
+                                2 => (
+                                    MODE_DCT_HALF_INTER,
+                                    MODE_DCT_HALF_INTRA,
+                                    (tw as usize).div_ceil(2),
+                                    (th as usize).div_ceil(2),
+                                ),
+                                _ => (MODE_DCT_INTER, MODE_DCT_INTRA, tw as usize, th as usize),
+                            }
                         };
                         let luma_bx = scaled_w.div_ceil(8);
                         let luma_by = scaled_h.div_ceil(8);
@@ -3153,6 +3364,10 @@ impl SmartTileEncoder {
                             }
                         } else {
                             out_buf.push(mode_intra);
+                        }
+                        if is_scc_dct {
+                            out_buf.push(alpha_cb);
+                            out_buf.push(alpha_cr);
                         }
 
                         let luma_end = q_blocks_base + num_luma * 32;
@@ -3648,7 +3863,7 @@ fn encode_tiles_with_gpu(
             pred_x: x0 * 2,
             pred_y: y0 * 2,
             has_alpha: 0,
-            use_inter: 1,
+            use_inter: 1 | if is_scc { 2 } else { 0 },
         });
         plans.push(TilePlan::GpuOpaqueLossy {
             tx,
@@ -3856,7 +4071,11 @@ fn encode_tiles_with_gpu(
 
                     let (mv_flag, local_mv) = batch_mv_info[batch_idx];
                     let q_tile_base = batch_idx * 3073;
-                    let use_inter = qblocks_flat[q_tile_base] != 0;
+                    let q_hdr = qblocks_flat[q_tile_base] as u32;
+                    let use_inter = (q_hdr & 1) != 0;
+                    let is_scc_dct = (q_hdr & 2) != 0;
+                    let alpha_cb = ((q_hdr >> 8) & 0xFF) as u8;
+                    let alpha_cr = ((q_hdr >> 16) & 0xFF) as u8;
                     let q_blocks_base = q_tile_base + 1;
 
                     let luma_bx = (tw as usize).div_ceil(8);
@@ -3867,14 +4086,27 @@ fn encode_tiles_with_gpu(
                     let num_chroma = chroma_bx * chroma_by;
 
                     if use_inter {
-                        out_buf.push(MODE_DCT_INTER | mv_flag);
+                        let m = if is_scc_dct {
+                            MODE_DCT_SCC_INTER
+                        } else {
+                            MODE_DCT_INTER
+                        };
+                        out_buf.push(m | mv_flag);
                         if let Some((ldx, ldy)) = local_mv {
                             out_buf.push(ldx as u8);
                             out_buf.push(ldy as u8);
                             *local_mv_used = true;
                         }
                     } else {
-                        out_buf.push(MODE_DCT_INTRA);
+                        out_buf.push(if is_scc_dct {
+                            MODE_DCT_SCC_INTRA
+                        } else {
+                            MODE_DCT_INTRA
+                        });
+                    }
+                    if is_scc_dct {
+                        out_buf.push(alpha_cb);
+                        out_buf.push(alpha_cr);
                     }
 
                     let mut seq_blk = 0usize;
@@ -4412,7 +4644,7 @@ fn encode_tile_batch(
                 th,
             );
             tiles[local_tidx].is_lossy = true;
-        } else if wants_lossy && prefer_half_res {
+        } else if wants_lossy && prefer_half_res && !is_scc {
             *used_lossy = true;
             bgra_tile_to_ycbcr420_half(
                 cur_bgra,
@@ -4607,15 +4839,26 @@ fn encode_tile_batch(
             let luma_by = (th as usize).div_ceil(8);
             let chroma_bx = ((tw as usize).div_ceil(2)).div_ceil(8);
             let chroma_by = ((th as usize).div_ceil(2)).div_ceil(8);
+            let apply_loop_filter = !is_scc;
+            let mut cfl_patch_pos: Option<usize> = None;
 
             if use_inter {
-                out.push(MODE_DCT_INTER | alpha_flag | mv_flag);
+                let m = if is_scc {
+                    MODE_DCT_SCC_INTER
+                } else {
+                    MODE_DCT_INTER
+                };
+                out.push(m | alpha_flag | mv_flag);
                 if let Some((ldx, ldy)) = local_mv {
                     out.push(ldx as u8);
                     out.push(ldy as u8);
                     *used_local_mv = true;
                 }
-                encode_and_reconstruct_plane(
+                if is_scc {
+                    cfl_patch_pos = Some(out.len());
+                    out.extend_from_slice(&[0, 0]);
+                }
+                encode_and_reconstruct_plane_ext(
                     &cur_y,
                     Some(&ref_y),
                     &mut recon_y,
@@ -4623,9 +4866,10 @@ fn encode_tile_batch(
                     luma_bx,
                     luma_by,
                     luma_q,
+                    apply_loop_filter,
                     out,
                 );
-                encode_and_reconstruct_plane(
+                encode_and_reconstruct_plane_ext(
                     &cur_cb,
                     Some(&ref_cb),
                     &mut recon_cb,
@@ -4633,9 +4877,10 @@ fn encode_tile_batch(
                     chroma_bx,
                     chroma_by,
                     chroma_q,
+                    apply_loop_filter,
                     out,
                 );
-                encode_and_reconstruct_plane(
+                encode_and_reconstruct_plane_ext(
                     &cur_cr,
                     Some(&ref_cr),
                     &mut recon_cr,
@@ -4643,10 +4888,11 @@ fn encode_tile_batch(
                     chroma_bx,
                     chroma_by,
                     chroma_q,
+                    apply_loop_filter,
                     out,
                 );
                 if has_alpha {
-                    encode_and_reconstruct_plane(
+                    encode_and_reconstruct_plane_ext(
                         &cur_a,
                         Some(&ref_a),
                         &mut recon_a,
@@ -4654,12 +4900,22 @@ fn encode_tile_batch(
                         luma_bx,
                         luma_by,
                         luma_q,
+                        apply_loop_filter,
                         out,
                     );
                 }
             } else {
-                out.push(MODE_DCT_INTRA | alpha_flag);
-                encode_and_reconstruct_plane(
+                let m = if is_scc {
+                    MODE_DCT_SCC_INTRA
+                } else {
+                    MODE_DCT_INTRA
+                };
+                out.push(m | alpha_flag);
+                if is_scc {
+                    cfl_patch_pos = Some(out.len());
+                    out.extend_from_slice(&[0, 0]);
+                }
+                encode_and_reconstruct_plane_ext(
                     &cur_y,
                     None,
                     &mut recon_y,
@@ -4667,9 +4923,10 @@ fn encode_tile_batch(
                     luma_bx,
                     luma_by,
                     luma_q,
+                    apply_loop_filter,
                     out,
                 );
-                encode_and_reconstruct_plane(
+                encode_and_reconstruct_plane_ext(
                     &cur_cb,
                     None,
                     &mut recon_cb,
@@ -4677,9 +4934,10 @@ fn encode_tile_batch(
                     chroma_bx,
                     chroma_by,
                     chroma_q,
+                    apply_loop_filter,
                     out,
                 );
-                encode_and_reconstruct_plane(
+                encode_and_reconstruct_plane_ext(
                     &cur_cr,
                     None,
                     &mut recon_cr,
@@ -4687,10 +4945,11 @@ fn encode_tile_batch(
                     chroma_bx,
                     chroma_by,
                     chroma_q,
+                    apply_loop_filter,
                     out,
                 );
                 if has_alpha {
-                    encode_and_reconstruct_plane(
+                    encode_and_reconstruct_plane_ext(
                         &cur_a,
                         None,
                         &mut recon_a,
@@ -4698,23 +4957,46 @@ fn encode_tile_batch(
                         luma_bx,
                         luma_by,
                         luma_q,
+                        apply_loop_filter,
                         out,
                     );
                 }
             }
 
-            ycbcr420_to_bgra_tile(
-                &recon_y,
-                &recon_cb,
-                &recon_cr,
-                if has_alpha { Some(&recon_a) } else { None },
-                ref_bgra,
-                fb_w,
-                x0,
-                local_y0,
-                tw,
-                th,
-            );
+            if let Some(patch_pos) = cfl_patch_pos {
+                let (alpha_cb, alpha_cr) = fit_cfl_alphas_cpu(
+                    cur_bgra, fb_w, x0, local_y0, tw, th, &recon_y, &recon_cb, &recon_cr,
+                );
+                out[patch_pos] = alpha_cb as u8;
+                out[patch_pos + 1] = alpha_cr as u8;
+                ycbcr420_cfl_to_bgra_tile(
+                    &recon_y,
+                    &recon_cb,
+                    &recon_cr,
+                    if has_alpha { Some(&recon_a) } else { None },
+                    alpha_cb,
+                    alpha_cr,
+                    ref_bgra,
+                    fb_w,
+                    x0,
+                    local_y0,
+                    tw,
+                    th,
+                );
+            } else {
+                ycbcr420_to_bgra_tile(
+                    &recon_y,
+                    &recon_cb,
+                    &recon_cr,
+                    if has_alpha { Some(&recon_a) } else { None },
+                    ref_bgra,
+                    fb_w,
+                    x0,
+                    local_y0,
+                    tw,
+                    th,
+                );
+            }
             tiles[local_tidx].is_lossy = true;
         } else {
             let allow_ramp = is_scc && is_opaque && !resizing && quality > 28;
@@ -7669,6 +7951,185 @@ impl SmartTileDecoder {
                         tw,
                         th,
                     )?;
+                }
+                MODE_DCT_SCC_INTRA if !use_mv && !use_local_mv => {
+                    if pos + 2 > raw.len() {
+                        bail!("unexpected EOF reading MODE_DCT_SCC_INTRA CfL weights");
+                    }
+                    let alpha_cb = raw[pos] as i8;
+                    let alpha_cr = raw[pos + 1] as i8;
+                    pos += 2;
+                    let sc =
+                        dct_scratch.get_or_insert_with(|| Box::new(DctDecodeScratch::default()));
+                    let luma_bx = (tw as usize).div_ceil(8);
+                    let luma_by = (th as usize).div_ceil(8);
+                    let chroma_bx = ((tw as usize).div_ceil(2)).div_ceil(8);
+                    let chroma_by = ((th as usize).div_ceil(2)).div_ceil(8);
+                    decode_plane_ext(
+                        &raw,
+                        &mut pos,
+                        None,
+                        &mut sc.recon_y,
+                        64,
+                        luma_bx,
+                        luma_by,
+                        &luma_q,
+                        false,
+                    )?;
+                    decode_plane_ext(
+                        &raw,
+                        &mut pos,
+                        None,
+                        &mut sc.recon_cb,
+                        32,
+                        chroma_bx,
+                        chroma_by,
+                        &chroma_q,
+                        false,
+                    )?;
+                    decode_plane_ext(
+                        &raw,
+                        &mut pos,
+                        None,
+                        &mut sc.recon_cr,
+                        32,
+                        chroma_bx,
+                        chroma_by,
+                        &chroma_q,
+                        false,
+                    )?;
+                    if has_alpha {
+                        decode_plane_ext(
+                            &raw,
+                            &mut pos,
+                            None,
+                            &mut sc.recon_a,
+                            64,
+                            luma_bx,
+                            luma_by,
+                            &luma_q,
+                            false,
+                        )?;
+                    }
+                    ycbcr420_cfl_to_bgra_tile(
+                        &sc.recon_y,
+                        &sc.recon_cb,
+                        &sc.recon_cr,
+                        if has_alpha { Some(&sc.recon_a) } else { None },
+                        alpha_cb,
+                        alpha_cr,
+                        bgra_mut,
+                        width,
+                        x0,
+                        y0,
+                        tw,
+                        th,
+                    );
+                }
+                MODE_DCT_SCC_INTER => {
+                    let sc =
+                        dct_scratch.get_or_insert_with(|| Box::new(DctDecodeScratch::default()));
+                    let luma_bx = (tw as usize).div_ceil(8);
+                    let luma_by = (th as usize).div_ceil(8);
+                    let chroma_bx = ((tw as usize).div_ceil(2)).div_ceil(8);
+                    let chroma_by = ((th as usize).div_ceil(2)).div_ceil(8);
+                    let (pred_buf, px0_hpel, py0_hpel): (&[u8], u32, u32) = if use_mv {
+                        let (sx, sy) = mv_src(x0, y0, tw, th)?;
+                        (&self.prev_bgra, sx * 2, sy * 2)
+                    } else if use_local_mv {
+                        let (sx_h, sy_h) = read_local_mv_hpel_src(&mut pos)?;
+                        (&self.prev_bgra, sx_h, sy_h)
+                    } else {
+                        (&*bgra_mut, x0 * 2, y0 * 2)
+                    };
+                    if pos + 2 > raw.len() {
+                        bail!("unexpected EOF reading MODE_DCT_SCC_INTER CfL weights");
+                    }
+                    let alpha_cb = raw[pos] as i8;
+                    let alpha_cr = raw[pos + 1] as i8;
+                    pos += 2;
+                    bgra_tile_to_ycbcr420_hpel(
+                        pred_buf,
+                        width,
+                        px0_hpel,
+                        py0_hpel,
+                        tw,
+                        th,
+                        &mut sc.ref_y,
+                        &mut sc.ref_cb,
+                        &mut sc.ref_cr,
+                    );
+                    if has_alpha {
+                        bgra_tile_to_alpha_hpel(
+                            pred_buf,
+                            width,
+                            px0_hpel,
+                            py0_hpel,
+                            tw,
+                            th,
+                            &mut sc.ref_a,
+                        );
+                    }
+                    decode_plane_ext(
+                        &raw,
+                        &mut pos,
+                        Some(&sc.ref_y),
+                        &mut sc.recon_y,
+                        64,
+                        luma_bx,
+                        luma_by,
+                        &luma_q,
+                        false,
+                    )?;
+                    decode_plane_ext(
+                        &raw,
+                        &mut pos,
+                        Some(&sc.ref_cb),
+                        &mut sc.recon_cb,
+                        32,
+                        chroma_bx,
+                        chroma_by,
+                        &chroma_q,
+                        false,
+                    )?;
+                    decode_plane_ext(
+                        &raw,
+                        &mut pos,
+                        Some(&sc.ref_cr),
+                        &mut sc.recon_cr,
+                        32,
+                        chroma_bx,
+                        chroma_by,
+                        &chroma_q,
+                        false,
+                    )?;
+                    if has_alpha {
+                        decode_plane_ext(
+                            &raw,
+                            &mut pos,
+                            Some(&sc.ref_a),
+                            &mut sc.recon_a,
+                            64,
+                            luma_bx,
+                            luma_by,
+                            &luma_q,
+                            false,
+                        )?;
+                    }
+                    ycbcr420_cfl_to_bgra_tile(
+                        &sc.recon_y,
+                        &sc.recon_cb,
+                        &sc.recon_cr,
+                        if has_alpha { Some(&sc.recon_a) } else { None },
+                        alpha_cb,
+                        alpha_cr,
+                        bgra_mut,
+                        width,
+                        x0,
+                        y0,
+                        tw,
+                        th,
+                    );
                 }
                 MODE_DCT_INTRA if !use_mv && !use_local_mv => {
                     let sc =
@@ -11198,5 +11659,288 @@ mod tests {
             dec.decode(128, 64, &wrap_two_tiles(&solid0, 1, 0, &[MODE_INTRABC, 2]))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn scc_dct_no_deblock_and_cfl_match_across_scalar_simd_gpu_and_vram() {
+        // Non-multiple-of-64 grid (610x350 -> 10x6 = 60 tiles, odd bottom edge 350%64 = 30)
+        // populated with high-chroma colored code glyphs on dark #1e1e1e background.
+        let (w, h) = (610u32, 350u32);
+        let make_colored_code_motion = |step: u32| -> Vec<u8> {
+            let mut fb = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = ((y * w + x) * 4) as usize;
+                    let bg = [0x1e, 0x1e, 0x1e, 255];
+                    // Colored 1-2px antialiased glyph strokes shifting diagonally per step
+                    let gx = x.wrapping_add(step * 5);
+                    let gy = y.wrapping_add(step * 3);
+                    if (gy % 14 >= 2 && gy % 14 <= 10)
+                        && (gx % 9 == 2 || (gy % 14 == 6 && (gx % 9) >= 2 && (gx % 9) <= 6))
+                    {
+                        // Saturating vivid red/orange or electric blue per tile column
+                        let fg = if ((x / 64 + y / 64 + step) & 1) == 0 {
+                            [0x40, 0x50, 0xf2, 255] // vivid red #f25040
+                        } else {
+                            [0xf5, 0x8a, 0x28, 255] // electric blue #288af5
+                        };
+                        fb[i..i + 4].copy_from_slice(&fg);
+                    } else {
+                        fb[i..i + 4].copy_from_slice(&bg);
+                    }
+                }
+            }
+            fb
+        };
+
+        let f0 = make_colored_code_motion(0);
+        let f1 = make_colored_code_motion(1);
+        let f2 = make_colored_code_motion(2); // motion_streak == 2 -> triggers MODE_DCT_SCC_*!
+        let f3 = make_colored_code_motion(3); // consecutive MODE_DCT_SCC_INTER!
+
+        // 1. CPU SIMD vs CPU Scalar bit-exact encoder & decoder parity!
+        let (p2_simd, p3_simd, ref_simd) = {
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    apply_test_overrides((false, false));
+                }
+            }
+            let _r = Reset;
+            apply_test_overrides((false, true)); // SIMD on, GPU off
+            let mut enc = SmartTileEncoder::new();
+            let mut dec = SmartTileDecoder::new();
+            let _ = dec.decode(w, h, &enc.encode(w, h, &f0, 68).payload).unwrap();
+            let _ = dec.decode(w, h, &enc.encode(w, h, &f1, 68).payload).unwrap();
+            let p2 = enc.encode(w, h, &f2, 68);
+            assert!(p2.used_lossy, "motion_streak>=2 SCC should use MODE_DCT_SCC");
+            let d2 = dec.decode(w, h, &p2.payload).unwrap();
+            assert_eq!(d2, enc.ref_bgra);
+            let p3 = enc.encode(w, h, &f3, 52); // Q=52 tests SCC staying Full-Res while in_half_res!
+            let d3 = dec.decode(w, h, &p3.payload).unwrap();
+            assert_eq!(d3, enc.ref_bgra);
+            (p2, p3, enc.ref_bgra)
+        };
+
+        {
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    apply_test_overrides((false, false));
+                }
+            }
+            let _r = Reset;
+            apply_test_overrides((true, true)); // Scalar only
+            let mut enc_sc = SmartTileEncoder::new();
+            let mut dec_sc = SmartTileDecoder::new();
+            let _ = dec_sc
+                .decode(w, h, &enc_sc.encode(w, h, &f0, 68).payload)
+                .unwrap();
+            let _ = dec_sc
+                .decode(w, h, &enc_sc.encode(w, h, &f1, 68).payload)
+                .unwrap();
+            let p2_sc = enc_sc.encode(w, h, &f2, 68);
+            let p3_sc = enc_sc.encode(w, h, &f3, 52);
+            assert_eq!(
+                p2_sc.payload, p2_simd.payload,
+                "Scalar vs SIMD MODE_DCT_SCC packet mismatch"
+            );
+            assert_eq!(p3_sc.payload, p3_simd.payload);
+            let _ = dec_sc.decode(w, h, &p2_sc.payload).unwrap();
+            let d3_sc = dec_sc.decode(w, h, &p3_sc.payload).unwrap();
+            assert_eq!(
+                d3_sc, ref_simd,
+                "Scalar vs SIMD CfL BGRA reconstruction mismatch"
+            );
+        }
+
+        // 2. Verify CfL + no-deblock substantially improves colored-glyph chroma MSE over plain 4:2:0 DCT + deblock!
+        {
+            let lq = build_quant_table(&BASE_LUMA_QUANT, 68);
+            let cq = build_quant_table(&BASE_CHROMA_QUANT, 68);
+            let mut cy = [0i32; 4096];
+            let mut ccb = [0i32; 1024];
+            let mut ccr = [0i32; 1024];
+            bgra_tile_to_ycbcr420(&f2, w, 0, 0, 64, 64, &mut cy, &mut ccb, &mut ccr);
+
+            let mut ry_old = [0i32; 4096];
+            let mut rcb_old = [0i32; 1024];
+            let mut rcr_old = [0i32; 1024];
+            let mut tmp = Vec::new();
+            encode_and_reconstruct_plane(&cy, None, &mut ry_old, 64, 8, 8, &lq, &mut tmp);
+            encode_and_reconstruct_plane(&ccb, None, &mut rcb_old, 32, 4, 4, &cq, &mut tmp);
+            encode_and_reconstruct_plane(&ccr, None, &mut rcr_old, 32, 4, 4, &cq, &mut tmp);
+            let mut out_old = vec![0u8; 64 * 64 * 4];
+            ycbcr420_to_bgra_tile(&ry_old, &rcb_old, &rcr_old, None, &mut out_old, 64, 0, 0, 64, 64);
+
+            let mut ry_scc = [0i32; 4096];
+            let mut rcb_scc = [0i32; 1024];
+            let mut rcr_scc = [0i32; 1024];
+            tmp.clear();
+            encode_and_reconstruct_plane_ext(&cy, None, &mut ry_scc, 64, 8, 8, &lq, false, &mut tmp);
+            encode_and_reconstruct_plane_ext(&ccb, None, &mut rcb_scc, 32, 4, 4, &cq, false, &mut tmp);
+            encode_and_reconstruct_plane_ext(&ccr, None, &mut rcr_scc, 32, 4, 4, &cq, false, &mut tmp);
+            let (acb, acr) = fit_cfl_alphas_cpu(&f2, w, 0, 0, 64, 64, &ry_scc, &rcb_scc, &rcr_scc);
+            assert!(acb != 0 || acr != 0, "expected non-zero CfL weights on vivid colored text");
+            let mut out_scc = vec![0u8; 64 * 64 * 4];
+            ycbcr420_cfl_to_bgra_tile(
+                &ry_scc, &rcb_scc, &rcr_scc, None, acb, acr, &mut out_scc, 64, 0, 0, 64, 64,
+            );
+
+            let rgb_se = |recon: &[u8]| -> u64 {
+                let mut se = 0u64;
+                for py in 0..64usize {
+                    for px in 0..64usize {
+                        let s = (py * w as usize + px) * 4;
+                        let d = (py * 64 + px) * 4;
+                        for c in 0..3 {
+                            let e = f2[s + c].abs_diff(recon[d + c]) as u64;
+                            se += e * e;
+                        }
+                    }
+                }
+                se
+            };
+            let se_old = rgb_se(&out_old);
+            let se_scc = rgb_se(&out_scc);
+            assert!(
+                se_scc * 2 < se_old,
+                "expected SCC DCT + CfL squared error ({se_scc}) to be < 50% of 4:2:0+deblock ({se_old})"
+            );
+        }
+
+        // 3. Hardware GPU batch shader (`smart_tile_gpu`) & zero-copy VRAM (`smart_tile_vram`) parity!
+        #[cfg(feature = "gpu-encoder")]
+        if let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) {
+            // 3a. `encode_tiles_with_gpu` bit-exact packet & ref parity vs CPU `p2_simd`!
+            {
+                let mut enc_g = SmartTileEncoder::new();
+                let _ = enc_g.encode(w, h, &f0, 68);
+                let _ = enc_g.encode(w, h, &f1, 68);
+                let ecols = w.div_ceil(TILE_SIZE) as usize;
+                let erows = h.div_ceil(TILE_SIZE) as usize;
+                let mut dirty = Vec::new();
+                let now = Instant::now();
+                for ty in 0..erows {
+                    let y0 = (ty as u32) * TILE_SIZE;
+                    let th = (h - y0).min(TILE_SIZE);
+                    for tx in 0..ecols {
+                        let x0 = (tx as u32) * TILE_SIZE;
+                        let tw = (w - x0).min(TILE_SIZE);
+                        let tidx = ty * ecols + tx;
+                        if !tile_equals(&enc_g.ref_bgra, &f2, w, x0, y0, tw, th) {
+                            enc_g.tiles[tidx].motion_streak =
+                                enc_g.tiles[tidx].motion_streak.saturating_add(1);
+                            enc_g.tiles[tidx].last_change = Some(now);
+                            dirty.push((tx, ty, x0, y0, tw, th, tidx));
+                        }
+                    }
+                }
+                enc_g.prev_ref_bgra.resize(f2.len(), 0);
+                enc_g.prev_ref_bgra.copy_from_slice(&enc_g.ref_bgra);
+                let lq = build_quant_table(&BASE_LUMA_QUANT, 68);
+                let cq = build_quant_table(&BASE_CHROMA_QUANT, 68);
+                let mut raw_pkt = vec![PACKET_VERSION, 0, 68, 0];
+                raw_pkt.extend_from_slice(&(dirty.len() as u32).to_le_bytes());
+                let (used_lossy_g, used_lmv_g, _) = encode_tiles_with_gpu(
+                    &engine,
+                    &mut enc_g.ref_bgra,
+                    &mut enc_g.prev_ref_bgra,
+                    true,
+                    &f2,
+                    &mut enc_g.tiles,
+                    w,
+                    h,
+                    &dirty,
+                    68,
+                    false,
+                    true,
+                    None,
+                    &lq,
+                    &cq,
+                    &mut raw_pkt,
+                    || {},
+                )
+                .expect("GPU SCC DCT batch encode should succeed");
+                if used_lmv_g {
+                    raw_pkt[1] |= FLAG_PREV_REF;
+                }
+                let gpu_payload = compress_packet_adaptive(&raw_pkt, used_lossy_g);
+                assert_eq!(
+                    gpu_payload, p2_simd.payload,
+                    "smart_tile_gpu MODE_DCT_SCC packet must match CPU bit-for-bit"
+                );
+            }
+
+            // 3b. `encode_gpu_texture` (VRAM) zero-drift across Q=68 (scale=1) & Q=52 (scale=2 override -> scale=1 SCC) + lossless idle convergence!
+            {
+                let tex = engine.device().create_texture(&wgpu::TextureDescriptor {
+                    label: Some("test_scc_vram_cfl"),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Bgra8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let gf = vram::GpuTextureFrame {
+                    engine: Arc::clone(&engine),
+                    texture: tex.clone(),
+                    view,
+                    crop_x: 0,
+                    crop_y: 0,
+                    width: w,
+                    height: h,
+                    rb_swizzle: false,
+                    external_memory: false,
+                };
+                let mut venc = SmartTileEncoder::new();
+                let mut vdec = SmartTileDecoder::new();
+                for (frame, q) in [(&f0, 68u8), (&f1, 68), (&f2, 68), (&f3, 52)] {
+                    engine.queue().write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        frame,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(w * 4),
+                            rows_per_image: Some(h),
+                        },
+                        wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    let pkt = venc.encode_gpu_texture(&gf, q).unwrap();
+                    let dec_fb = vdec.decode(w, h, &pkt.payload).unwrap();
+                    let vram_ref = venc
+                        .vram_state
+                        .as_ref()
+                        .unwrap()
+                        .download_ref_bgra()
+                        .unwrap();
+                    assert_eq!(
+                        dec_fb, vram_ref,
+                        "VRAM vs Decoder drift on MODE_DCT_SCC at Q={q}"
+                    );
+                }
+                let mut final_fb = Vec::new();
+                while let Some(rp) = venc.encode_lossless_refresh(64, 512 * 1024) {
+                    final_fb = vdec.decode(w, h, &rp.payload).unwrap();
+                }
+                assert_eq!(final_fb, f3);
+            }
+        }
     }
 }
