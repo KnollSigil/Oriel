@@ -120,6 +120,9 @@ const MODE_PALETTE: u8 = 11;
 /// Practical Screen Content Coding adaptation for FreeType/GTK antialiased text: 2-endpoint
 /// linear blend ramp (`c_bg`, `c_fg`, 4-bit `t in 0..=15` XOR-above-row plane).
 const MODE_TEXT_RAMP: u8 = 12;
+/// AV1-style Screen Content Coding: causal 2D Intra Block Copy (`sub_hdr = 0` whole-tile copy,
+/// `sub_hdr = 1` `u64`-masked 8x8 2D sub-block copy + contiguous block-planar unmatched literals).
+const MODE_INTRABC: u8 = 13;
 
 const CPU_SCAN_OPAQUE: u8 = 1 << 0;
 const CPU_SCAN_SOLID: u8 = 1 << 1;
@@ -2526,6 +2529,7 @@ impl SmartTileEncoder {
                             let mut local_lossy = false;
                             let mut local_mv_used = false;
                             let mut row_cache = RowColorCache::new();
+                            let mut intrabc = Box::new(IntraBcHashTable::new());
                             encode_tile_batch(
                                 ref_chunk,
                                 prev_ref_slice,
@@ -2547,6 +2551,7 @@ impl SmartTileEncoder {
                                 &luma_q,
                                 &chroma_q,
                                 &mut row_cache,
+                                Some(&mut intrabc),
                                 &mut out,
                                 &mut local_lossy,
                                 &mut local_mv_used,
@@ -2575,6 +2580,7 @@ impl SmartTileEncoder {
                 let mut any_lossy = false;
                 let mut any_local_mv = false;
                 let mut row_cache = RowColorCache::new();
+                let mut intrabc = Box::new(IntraBcHashTable::new());
                 encode_tile_batch(
                     &mut self.ref_bgra,
                     prev_ref_slice,
@@ -2596,6 +2602,7 @@ impl SmartTileEncoder {
                     &luma_q,
                     &chroma_q,
                     &mut row_cache,
+                    Some(&mut intrabc),
                     &mut self.scratch_packet,
                     &mut any_lossy,
                     &mut any_local_mv,
@@ -3250,6 +3257,7 @@ impl SmartTileEncoder {
                             &luma_q,
                             &chroma_q,
                             &mut row_cache,
+                            None,
                             out_buf,
                             &mut local_lossy,
                             &mut local_mv_unused,
@@ -3786,6 +3794,7 @@ fn encode_tiles_with_gpu(
                             qblocks_flat: &[i32],
                             recon_flat: &[u8],
                             row_cache: &mut RowColorCache,
+                            intrabc: &mut IntraBcHashTable,
                             out_buf: &mut Vec<u8>,
                             local_lossy: &mut bool,
                             local_mv_used: &mut bool| {
@@ -3935,6 +3944,7 @@ fn encode_tiles_with_gpu(
                         luma_q,
                         chroma_q,
                         row_cache,
+                        Some(intrabc),
                         out_buf,
                         local_lossy,
                         local_mv_used,
@@ -4018,6 +4028,7 @@ fn encode_tiles_with_gpu(
                             let mut l_lossy = false;
                             let mut l_mv = false;
                             let mut band_cache = RowColorCache::new();
+                            let mut band_ibc = Box::new(IntraBcHashTable::new());
                             apply_plan_range(
                                 plan_chunk,
                                 mv_info_ref,
@@ -4029,6 +4040,7 @@ fn encode_tiles_with_gpu(
                                 qblocks_flat,
                                 recon_flat,
                                 &mut band_cache,
+                                &mut band_ibc,
                                 &mut local_out,
                                 &mut l_lossy,
                                 &mut l_mv,
@@ -4050,6 +4062,7 @@ fn encode_tiles_with_gpu(
                     used_local_mv |= l_mv;
                 }
             } else {
+                let mut single_ibc = Box::new(IntraBcHashTable::new());
                 apply_plan_range(
                     &plans,
                     mv_info_ref,
@@ -4061,6 +4074,7 @@ fn encode_tiles_with_gpu(
                     qblocks_flat,
                     recon_flat,
                     &mut tail_cache,
+                    &mut single_ibc,
                     out,
                     &mut used_lossy,
                     &mut used_local_mv,
@@ -4094,6 +4108,7 @@ fn encode_tile_batch(
     luma_q: &[i32; 64],
     chroma_q: &[i32; 64],
     row_cache: &mut RowColorCache,
+    mut intrabc: Option<&mut IntraBcHashTable>,
     out: &mut Vec<u8>,
     used_lossy: &mut bool,
     used_local_mv: &mut bool,
@@ -4703,6 +4718,7 @@ fn encode_tile_batch(
             tiles[local_tidx].is_lossy = true;
         } else {
             let allow_ramp = is_scc && is_opaque && !resizing && quality > 28;
+            let ibc_ctx = intrabc.as_deref_mut().map(|t| (t, y_offset));
             let ramp_lossy = write_scc_or_lossless_tile(
                 ref_bgra,
                 cur_bgra,
@@ -4712,9 +4728,11 @@ fn encode_tile_batch(
                 tw,
                 th,
                 is_opaque,
+                is_scc,
                 is_keyframe,
                 allow_ramp,
                 row_cache,
+                ibc_ctx,
                 out,
             );
             if ramp_lossy {
@@ -5752,7 +5770,581 @@ fn try_write_text_ramp_core(
     Some((tile_max_err > 0, lut, indices))
 }
 
-/// Encode a screen-content or lossless tile (`MODE_PALETTE` -> `MODE_TEXT_RAMP` -> `XOR/RAW`).
+// ---------------------------------------------------------------------------
+// AV1-Style 2D Intra Block Copy (`MODE_INTRABC` = 13): Whole-Tile & 8x8 Sub-Block
+// ---------------------------------------------------------------------------
+
+const IBC_KX: u64 = 0x517C_C1B7_2722_0A95;
+const IBC_KX8: u64 = IBC_KX.wrapping_pow(8);
+const IBC_KY: u64 = 0xBF58_476D_1CE4_E5B9;
+const IBC_KY8: u64 = IBC_KY.wrapping_pow(8);
+const IBC_SETS: usize = 2048;
+
+#[derive(Clone, Copy, Default)]
+struct IntraBcEntry {
+    tag: u32,
+    src_x: u16,
+    src_local_y: u16,
+}
+
+/// 2-way set-associative L1-resident (`32 KiB`) hash table of non-solid 8x8 blocks in the
+/// current horizontal band (`Way 0` retains first occurrence; `Way 1` holds MRU occurrence).
+struct IntraBcHashTable {
+    sets: [[IntraBcEntry; 2]; IBC_SETS],
+}
+
+impl IntraBcHashTable {
+    fn new() -> Self {
+        Self {
+            sets: [[IntraBcEntry::default(); 2]; IBC_SETS],
+        }
+    }
+
+    #[inline]
+    fn split_hash(h: u64) -> (usize, u32) {
+        let idx = (h as usize) & (IBC_SETS - 1);
+        let tag = ((h >> 16) as u32) | 1; // bit 0 = 1 reserves 0 for empty slot
+        (idx, tag)
+    }
+
+    #[inline]
+    fn insert(&mut self, h: u64, src_x: u16, src_local_y: u16) {
+        let (idx, tag) = Self::split_hash(h);
+        let set = &mut self.sets[idx];
+        let entry = IntraBcEntry {
+            tag,
+            src_x,
+            src_local_y,
+        };
+        if set[0].tag == 0 {
+            set[0] = entry;
+        } else if set[0].tag == tag && set[0].src_x == src_x && set[0].src_local_y == src_local_y {
+            // Already present in pinned slot
+        } else {
+            set[1] = entry;
+        }
+    }
+
+    #[inline]
+    fn lookup(&self, h: u64) -> [Option<(u32, u32)>; 2] {
+        let (idx, tag) = Self::split_hash(h);
+        let set = &self.sets[idx];
+        // Test MRU Way 1 first, then pinned first-occurrence Way 0.
+        let w1 = (set[1].tag == tag).then_some((set[1].src_x as u32, set[1].src_local_y as u32));
+        let w0 = (set[0].tag == tag).then_some((set[0].src_x as u32, set[0].src_local_y as u32));
+        [w1, w0]
+    }
+
+    /// Index all non-solid 8x8 pixel windows of a reconstructed screen-content tile in `O(tw * th)`
+    /// via a 2D Rabin-Karp rolling hash over `Z / 2^64 Z` (exact match to `hash_8x8_direct`).
+    fn insert_tile(&mut self, ref_bgra: &[u8], fb_w: u32, x0: u32, local_y0: u32, tw: u32, th: u32) {
+        let w = tw as usize;
+        let h = th as usize;
+        if w < 8 || h < 8 || (x0 + tw) > u16::MAX as u32 || (local_y0 + th) > u16::MAX as u32 {
+            return;
+        }
+        let stride = fb_w as usize * 4;
+        let nx = w - 7;
+        let ny = h - 7;
+
+        let mut px_grid = [[0u32; 64]; 64];
+        let mut h_rows = [[0u64; 57]; 64];
+        let mut h_solid = [[false; 57]; 64];
+
+        for py in 0..h {
+            let row_off = (local_y0 as usize + py) * stride + (x0 as usize) * 4;
+            let mut ph_row = [0u64; 64];
+            for px in 0..w {
+                let p = row_off + px * 4;
+                let c = u32::from_le_bytes([
+                    ref_bgra[p],
+                    ref_bgra[p + 1],
+                    ref_bgra[p + 2],
+                    ref_bgra[p + 3],
+                ]);
+                px_grid[py][px] = c;
+                ph_row[px] = ibc_px_hash(c);
+            }
+            // Horizontal right-to-left identical-pixel run count for O(1) solid-strip test.
+            let mut run = 1u8;
+            if nx - 1 < w {
+                // Check tail `w-7..w`
+                for px in ((w - 7)..(w - 1)).rev() {
+                    run = if px_grid[py][px] == px_grid[py][px + 1] {
+                        run + 1
+                    } else {
+                        1
+                    };
+                }
+            }
+            for px in (0..nx).rev() {
+                run = if px + 1 < w && px_grid[py][px] == px_grid[py][px + 1] {
+                    run.saturating_add(1)
+                } else {
+                    1
+                };
+                h_solid[py][px] = run >= 8;
+            }
+            let mut acc = 0u64;
+            for &ph in &ph_row[..8] {
+                acc = acc.wrapping_mul(IBC_KX).wrapping_add(ph);
+            }
+            h_rows[py][0] = acc;
+            for px in 1..nx {
+                acc = acc
+                    .wrapping_mul(IBC_KX)
+                    .wrapping_add(ph_row[px + 7])
+                    .wrapping_sub(ph_row[px - 1].wrapping_mul(IBC_KX8));
+                h_rows[py][px] = acc;
+            }
+        }
+
+        for px in 0..nx {
+            let mut v_solid_run = 0u8;
+            for py in 0..7 {
+                if h_solid[py][px] && (py == 0 || px_grid[py][px] == px_grid[py - 1][px]) {
+                    v_solid_run += 1;
+                } else if h_solid[py][px] {
+                    v_solid_run = 1;
+                } else {
+                    v_solid_run = 0;
+                }
+            }
+            let mut acc2d = 0u64;
+            for r in &h_rows[..8] {
+                acc2d = acc2d.wrapping_mul(IBC_KY).wrapping_add(r[px]);
+            }
+            for py in 0..ny {
+                let bot = py + 7;
+                if h_solid[bot][px] && (bot == 0 || px_grid[bot][px] == px_grid[bot - 1][px]) {
+                    v_solid_run = v_solid_run.saturating_add(1);
+                } else if h_solid[bot][px] {
+                    v_solid_run = 1;
+                } else {
+                    v_solid_run = 0;
+                }
+                if v_solid_run < 8 {
+                    self.insert(
+                        acc2d,
+                        (x0 + px as u32) as u16,
+                        (local_y0 + py as u32) as u16,
+                    );
+                }
+                if py + 1 < ny {
+                    acc2d = acc2d
+                        .wrapping_mul(IBC_KY)
+                        .wrapping_add(h_rows[py + 8][px])
+                        .wrapping_sub(h_rows[py][px].wrapping_mul(IBC_KY8));
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn ibc_px_hash(c: u32) -> u64 {
+    let v = (c as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    v ^ (v >> 32)
+}
+
+/// Compute `(is_solid, exact_2d_hash)` for a single 8x8 BGRA block at `(x, y)`.
+#[inline]
+fn hash_8x8_direct(bgra: &[u8], fb_w: u32, x: u32, y: u32, force_opaque_alpha: bool) -> (bool, u64) {
+    let stride = fb_w as usize * 4;
+    let p0 = (y as usize) * stride + (x as usize) * 4;
+    let first = u32::from_le_bytes([
+        bgra[p0],
+        bgra[p0 + 1],
+        bgra[p0 + 2],
+        if force_opaque_alpha { 255 } else { bgra[p0 + 3] },
+    ]);
+    let mut all_same = true;
+    let mut acc2d = 0u64;
+    for dy in 0..8usize {
+        let row_off = (y as usize + dy) * stride + (x as usize) * 4;
+        let mut row_h = 0u64;
+        for dx in 0..8usize {
+            let p = row_off + dx * 4;
+            let c = u32::from_le_bytes([
+                bgra[p],
+                bgra[p + 1],
+                bgra[p + 2],
+                if force_opaque_alpha { 255 } else { bgra[p + 3] },
+            ]);
+            if c != first {
+                all_same = false;
+            }
+            row_h = row_h.wrapping_mul(IBC_KX).wrapping_add(ibc_px_hash(c));
+        }
+        acc2d = acc2d.wrapping_mul(IBC_KY).wrapping_add(row_h);
+    }
+    (all_same, acc2d)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn block_8x8_equals(
+    src_bgra: &[u8],
+    dst_bgra: &[u8],
+    fb_w: u32,
+    sx: u32,
+    sy: u32,
+    dx: u32,
+    dy: u32,
+    force_opaque_alpha: bool,
+) -> bool {
+    let stride = fb_w as usize * 4;
+    for py in 0..8usize {
+        let s_off = (sy as usize + py) * stride + (sx as usize) * 4;
+        let d_off = (dy as usize + py) * stride + (dx as usize) * 4;
+        if !force_opaque_alpha {
+            if src_bgra[s_off..s_off + 32] != dst_bgra[d_off..d_off + 32] {
+                return false;
+            }
+        } else {
+            for px in 0..8usize {
+                let sp = s_off + px * 4;
+                let dp = d_off + px * 4;
+                if src_bgra[sp..sp + 3] != dst_bgra[dp..dp + 3] || src_bgra[sp + 3] != 255 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_write_whole_tile_intrabc(
+    ref_bgra: &mut [u8],
+    cur_bgra: &[u8],
+    fb_w: u32,
+    x0: u32,
+    local_y0: u32,
+    tw: u32,
+    th: u32,
+    is_opaque: bool,
+    y_offset: u32,
+    ibc: &IntraBcHashTable,
+    out: &mut Vec<u8>,
+) -> bool {
+    if tw < 8 || th < 8 {
+        return false;
+    }
+    let band_px_h = (ref_bgra.len() / (fb_w as usize * 4)) as u32;
+    let sub_cols = (tw / 8) as usize;
+    let sub_rows = (th / 8) as usize;
+
+    // Anchor on the first non-solid 8x8 grid sub-block to probe candidate whole-tile copies in O(1).
+    for by in 0..sub_rows {
+        let off_y = (by as u32) * 8;
+        for bx in 0..sub_cols {
+            let off_x = (bx as u32) * 8;
+            let (solid, h) =
+                hash_8x8_direct(cur_bgra, fb_w, x0 + off_x, local_y0 + off_y, is_opaque);
+            if solid {
+                continue;
+            }
+            for cand in ibc.lookup(h).into_iter().flatten() {
+                let (sx_b, sy_b) = cand;
+                if sx_b < off_x || sy_b < off_y {
+                    continue;
+                }
+                let cand_sx = sx_b - off_x;
+                let cand_sy = sy_b - off_y;
+                let global_sy = cand_sy + y_offset;
+                if cand_sx + tw > fb_w
+                    || cand_sy + th > band_px_h
+                    || cand_sx > u16::MAX as u32
+                    || global_sy > u16::MAX as u32
+                {
+                    continue;
+                }
+                // Must be strictly disjoint from current destination tile `(x0, local_y0, tw, th)`.
+                let disjoint = cand_sx + tw <= x0
+                    || x0 + tw <= cand_sx
+                    || cand_sy + th <= local_y0
+                    || local_y0 + th <= cand_sy;
+                if !disjoint {
+                    continue;
+                }
+                if tile_equals_shifted(
+                    ref_bgra, cur_bgra, fb_w, cand_sx, cand_sy, x0, local_y0, tw, th,
+                ) {
+                    out.push(MODE_INTRABC | if is_opaque { 0 } else { MODE_FLAG_ALPHA });
+                    out.push(0); // sub_hdr = 0 (whole-tile copy)
+                    out.extend_from_slice(&(cand_sx as u16).to_le_bytes());
+                    out.extend_from_slice(&(global_sy as u16).to_le_bytes());
+                    let stride = fb_w as usize * 4;
+                    let row_bytes = tw as usize * 4;
+                    for py in 0..(th as usize) {
+                        let off = (local_y0 as usize + py) * stride + (x0 as usize) * 4;
+                        ref_bgra[off..off + row_bytes].copy_from_slice(&cur_bgra[off..off + row_bytes]);
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    false
+}
+
+struct SubBlockIntraBcPlan {
+    bg_mask: u64,
+    bg_color: u32,
+    copy_mask: u64,
+    coords: [(u16, u16); 64],
+    matched_count: usize,
+    bg_count: usize,
+    non_solid_subs: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_subblock_intrabc(
+    ref_bgra: &[u8],
+    cur_bgra: &[u8],
+    fb_w: u32,
+    x0: u32,
+    local_y0: u32,
+    tw: u32,
+    th: u32,
+    is_opaque: bool,
+    y_offset: u32,
+    ibc: &IntraBcHashTable,
+) -> SubBlockIntraBcPlan {
+    let band_px_h = (ref_bgra.len() / (fb_w as usize * 4)) as u32;
+    let stride = fb_w as usize * 4;
+    let sub_cols = (tw as usize).div_ceil(8);
+    let sub_rows = (th as usize).div_ceil(8);
+    let mut plan = SubBlockIntraBcPlan {
+        bg_mask: 0,
+        bg_color: 0,
+        copy_mask: 0,
+        coords: [(0, 0); 64],
+        matched_count: 0,
+        bg_count: 0,
+        non_solid_subs: 0,
+    };
+
+    let mut solid_sub_mask = 0u64;
+    let mut solid_sub_colors = [0u32; 64];
+
+    // Tiny 128-entry stack hash table for intra-tile matches from earlier sub-blocks `< sidx`.
+    let mut intra_tags = [0u32; 128];
+    let mut intra_pos = [(0u16, 0u16); 128];
+
+    for by in 0..sub_rows {
+        let dst_local_y = local_y0 + (by as u32) * 8;
+        let bh = (local_y0 + th - dst_local_y).min(8);
+        for bx in 0..sub_cols {
+            let sidx = by * sub_cols + bx;
+            let dst_x = x0 + (bx as u32) * 8;
+            let bw = (x0 + tw - dst_x).min(8);
+            if bw == 8 && bh == 8 {
+                let (solid, h) = hash_8x8_direct(cur_bgra, fb_w, dst_x, dst_local_y, is_opaque);
+                if solid {
+                    let p0 = (dst_local_y as usize) * stride + (dst_x as usize) * 4;
+                    solid_sub_mask |= 1u64 << sidx;
+                    solid_sub_colors[sidx] = u32::from_le_bytes([
+                        cur_bgra[p0],
+                        cur_bgra[p0 + 1],
+                        cur_bgra[p0 + 2],
+                        if is_opaque { 255 } else { cur_bgra[p0 + 3] },
+                    ]);
+                } else {
+                    plan.non_solid_subs += 1;
+                    let mut hit: Option<(u16, u16)> = None;
+
+                    // 1. Search external causal tiles in `ibc`.
+                    for (cand_sx, cand_sy) in ibc.lookup(h).into_iter().flatten() {
+                        let global_sy = cand_sy + y_offset;
+                        if cand_sx + 8 > fb_w
+                            || cand_sy + 8 > band_px_h
+                            || cand_sx > u16::MAX as u32
+                            || global_sy > u16::MAX as u32
+                        {
+                            continue;
+                        }
+                        let disjoint = cand_sx + 8 <= x0
+                            || x0 + tw <= cand_sx
+                            || cand_sy + 8 <= local_y0
+                            || local_y0 + th <= cand_sy;
+                        if disjoint
+                            && block_8x8_equals(
+                                ref_bgra,
+                                cur_bgra,
+                                fb_w,
+                                cand_sx,
+                                cand_sy,
+                                dst_x,
+                                dst_local_y,
+                                is_opaque,
+                            )
+                        {
+                            hit = Some((cand_sx as u16, global_sy as u16));
+                            break;
+                        }
+                    }
+
+                    // 2. Search already-completed intra-tile sub-blocks `< sidx`.
+                    if hit.is_none() {
+                        let i_slot = (h as usize) & 127;
+                        let i_tag = ((h >> 16) as u32) | 1;
+                        if intra_tags[i_slot] == i_tag {
+                            let (isx, isy) =
+                                (intra_pos[i_slot].0 as u32, intra_pos[i_slot].1 as u32);
+                            let global_sy = isy + y_offset;
+                            let causal_in_tile = isx >= x0
+                                && isx + 8 <= x0 + tw
+                                && isy >= local_y0
+                                && isy + 8 <= local_y0 + th
+                                && (isy + 8 <= dst_local_y
+                                    || (isy + 8 <= dst_local_y + 8 && isx + 8 <= dst_x));
+                            if causal_in_tile
+                                && isx <= u16::MAX as u32
+                                && global_sy <= u16::MAX as u32
+                                && block_8x8_equals(
+                                    cur_bgra,
+                                    cur_bgra,
+                                    fb_w,
+                                    isx,
+                                    isy,
+                                    dst_x,
+                                    dst_local_y,
+                                    is_opaque,
+                                )
+                            {
+                                hit = Some((isx as u16, global_sy as u16));
+                            }
+                        }
+                    }
+
+                    if let Some(coord) = hit {
+                        plan.copy_mask |= 1u64 << sidx;
+                        plan.coords[plan.matched_count] = coord;
+                        plan.matched_count += 1;
+                    } else if dst_x <= u16::MAX as u32 && dst_local_y <= u16::MAX as u32 {
+                        let i_slot = (h as usize) & 127;
+                        intra_tags[i_slot] = ((h >> 16) as u32) | 1;
+                        intra_pos[i_slot] = (dst_x as u16, dst_local_y as u16);
+                    }
+                }
+            }
+        }
+    }
+
+    // Identify dominant solid 8x8 background color so solid background sub-blocks cost 0 literal bytes.
+    if solid_sub_mask != 0 {
+        let mut uniq_c = [0u32; 64];
+        let mut uniq_n = [0u8; 64];
+        let mut n_u = 0usize;
+        let num_subs = sub_cols * sub_rows;
+        for sidx in 0..num_subs {
+            if (solid_sub_mask & (1u64 << sidx)) != 0 {
+                let c = solid_sub_colors[sidx];
+                let mut found = None;
+                for i in 0..n_u {
+                    if uniq_c[i] == c {
+                        found = Some(i);
+                        break;
+                    }
+                }
+                if let Some(i) = found {
+                    uniq_n[i] += 1;
+                } else {
+                    uniq_c[n_u] = c;
+                    uniq_n[n_u] = 1;
+                    n_u += 1;
+                }
+            }
+        }
+        let mut best_i = 0usize;
+        for i in 1..n_u {
+            if uniq_n[i] > uniq_n[best_i] {
+                best_i = i;
+            }
+        }
+        let dom_bg = uniq_c[best_i];
+        plan.bg_color = dom_bg;
+        for sidx in 0..num_subs {
+            if (solid_sub_mask & (1u64 << sidx)) != 0 && solid_sub_colors[sidx] == dom_bg {
+                plan.bg_mask |= 1u64 << sidx;
+                plan.bg_count += 1;
+            }
+        }
+    }
+    plan
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_subblock_intrabc(
+    ref_bgra: &mut [u8],
+    cur_bgra: &[u8],
+    fb_w: u32,
+    x0: u32,
+    local_y0: u32,
+    tw: u32,
+    th: u32,
+    is_opaque: bool,
+    plan: &SubBlockIntraBcPlan,
+    out: &mut Vec<u8>,
+) {
+    let stride = fb_w as usize * 4;
+    let sub_cols = (tw as usize).div_ceil(8);
+    let sub_rows = (th as usize).div_ceil(8);
+    let ch_bytes = if is_opaque { 3usize } else { 4usize };
+
+    out.push(MODE_INTRABC | if is_opaque { 0 } else { MODE_FLAG_ALPHA });
+    out.push(1); // sub_hdr = 1 (bg_mask + optional bg_color + copy_mask + coords + literals)
+    out.extend_from_slice(&plan.bg_mask.to_le_bytes());
+    if plan.bg_mask != 0 {
+        let b = plan.bg_color.to_le_bytes();
+        if is_opaque {
+            out.extend_from_slice(&b[..3]);
+        } else {
+            out.extend_from_slice(&b);
+        }
+    }
+    out.extend_from_slice(&plan.copy_mask.to_le_bytes());
+    for &(sx, sy) in &plan.coords[..plan.matched_count] {
+        out.extend_from_slice(&sx.to_le_bytes());
+        out.extend_from_slice(&sy.to_le_bytes());
+    }
+    let skip_mask = plan.bg_mask | plan.copy_mask;
+    for by in 0..sub_rows {
+        let dst_local_y = local_y0 + (by as u32) * 8;
+        let bh = (local_y0 + th - dst_local_y).min(8) as usize;
+        for bx in 0..sub_cols {
+            let sidx = by * sub_cols + bx;
+            if (skip_mask & (1u64 << sidx)) != 0 {
+                continue;
+            }
+            let dst_x = x0 + (bx as u32) * 8;
+            let bw = (x0 + tw - dst_x).min(8) as usize;
+            for py in 0..bh {
+                let row_off = (dst_local_y as usize + py) * stride + (dst_x as usize) * 4;
+                if is_opaque {
+                    for px in 0..bw {
+                        let p = row_off + px * 4;
+                        out.extend_from_slice(&cur_bgra[p..p + 3]);
+                    }
+                } else {
+                    out.extend_from_slice(&cur_bgra[row_off..row_off + bw * ch_bytes]);
+                }
+            }
+        }
+    }
+
+    let row_bytes = tw as usize * 4;
+    for py in 0..(th as usize) {
+        let off = (local_y0 as usize + py) * stride + (x0 as usize) * 4;
+        ref_bgra[off..off + row_bytes].copy_from_slice(&cur_bgra[off..off + row_bytes]);
+    }
+}
+
+/// Encode a screen-content or lossless tile (`MODE_INTRABC` whole -> `MODE_PALETTE` ->
+/// `MODE_INTRABC` 8x8 / `MODE_TEXT_RAMP` -> `XOR/RAW`).
 /// Returns `true` iff `MODE_TEXT_RAMP` was chosen with non-zero (`<= 8`) AA quantization error
 /// so the caller marks the tile for idle lossless cleanup.
 #[allow(clippy::too_many_arguments)]
@@ -5765,11 +6357,22 @@ fn write_scc_or_lossless_tile(
     tw: u32,
     th: u32,
     is_opaque: bool,
+    is_scc: bool,
     force_raw: bool,
     allow_ramp: bool,
     row_cache: &mut RowColorCache,
+    intrabc: Option<(&mut IntraBcHashTable, u32)>,
     out: &mut Vec<u8>,
 ) -> bool {
+    if is_scc {
+        if let Some((ref ibc, y_offset)) = intrabc {
+            if try_write_whole_tile_intrabc(
+                ref_bgra, cur_bgra, fb_w, x0, y0, tw, th, is_opaque, y_offset, ibc, out,
+            ) {
+                return false;
+            }
+        }
+    }
     if try_write_palette_tile(
         Some(ref_bgra),
         cur_bgra,
@@ -5782,8 +6385,37 @@ fn write_scc_or_lossless_tile(
         row_cache,
         out,
     ) {
+        if is_scc {
+            if let Some((ibc, _)) = intrabc {
+                ibc.insert_tile(ref_bgra, fb_w, x0, y0, tw, th);
+            }
+        }
         return false;
     }
+
+    let ibc_plan = if is_scc && tw >= 8 && th >= 8 {
+        intrabc.as_ref().map(|&(ref ibc, y_offset)| {
+            plan_subblock_intrabc(
+                ref_bgra, cur_bgra, fb_w, x0, y0, tw, th, is_opaque, y_offset, ibc,
+            )
+        })
+    } else {
+        None
+    };
+
+    if let Some(ref plan) = ibc_plan {
+        let unmatched_non_solid = plan.non_solid_subs.saturating_sub(plan.matched_count);
+        if plan.matched_count >= 2 && (!allow_ramp || !is_opaque || unmatched_non_solid <= 3) {
+            emit_subblock_intrabc(
+                ref_bgra, cur_bgra, fb_w, x0, y0, tw, th, is_opaque, plan, out,
+            );
+            if let Some((ibc, _)) = intrabc {
+                ibc.insert_tile(ref_bgra, fb_w, x0, y0, tw, th);
+            }
+            return false;
+        }
+    }
+
     if allow_ramp && is_opaque {
         if let Some((has_err, lut, indices)) =
             try_write_text_ramp_core(cur_bgra, fb_w, x0, y0, tw, th, row_cache, out)
@@ -5797,10 +6429,33 @@ fn write_scc_or_lossless_tile(
                     ref_bgra[p..p + 4].copy_from_slice(&c);
                 }
             }
+            if is_scc {
+                if let Some((ibc, _)) = intrabc {
+                    ibc.insert_tile(ref_bgra, fb_w, x0, y0, tw, th);
+                }
+            }
             return has_err;
         }
     }
+
+    if let Some(ref plan) = ibc_plan {
+        if plan.matched_count >= 2 || plan.bg_count >= 16 {
+            emit_subblock_intrabc(
+                ref_bgra, cur_bgra, fb_w, x0, y0, tw, th, is_opaque, plan, out,
+            );
+            if let Some((ibc, _)) = intrabc {
+                ibc.insert_tile(ref_bgra, fb_w, x0, y0, tw, th);
+            }
+            return false;
+        }
+    }
+
     write_lossless_tile(ref_bgra, cur_bgra, fb_w, x0, y0, tw, th, force_raw, out);
+    if is_scc {
+        if let Some((ibc, _)) = intrabc {
+            ibc.insert_tile(ref_bgra, fb_w, x0, y0, tw, th);
+        }
+    }
     false
 }
 
@@ -6126,7 +6781,20 @@ fn write_lossless_refinement_tile(
         }
     } else {
         let _ = write_scc_or_lossless_tile(
-            ref_bgra, cur_bgra, fb_w, x0, y0, tw, th, !has_alpha, false, false, row_cache, out,
+            ref_bgra,
+            cur_bgra,
+            fb_w,
+            x0,
+            y0,
+            tw,
+            th,
+            !has_alpha,
+            false,
+            false,
+            false,
+            row_cache,
+            None,
+            out,
         );
     }
 }
@@ -6361,6 +7029,233 @@ fn decode_text_ramp_tile(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn validate_intrabc_ext_tiles(
+    sx: u32,
+    sy: u32,
+    bw: u32,
+    bh: u32,
+    decoded_tile_mask: &[bool],
+    cols: usize,
+) -> Result<()> {
+    if decoded_tile_mask.is_empty() || bw == 0 || bh == 0 {
+        return Ok(());
+    }
+    let stx0 = (sx / TILE_SIZE) as usize;
+    let stx1 = ((sx + bw - 1) / TILE_SIZE) as usize;
+    let sty0 = (sy / TILE_SIZE) as usize;
+    let sty1 = ((sy + bh - 1) / TILE_SIZE) as usize;
+    for sty in sty0..=sty1 {
+        for stx in stx0..=stx1 {
+            if !decoded_tile_mask[sty * cols + stx] {
+                bail!("MODE_INTRABC referenced un-decoded keyframe tile ({stx}, {sty})");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_intrabc_tile(
+    raw: &[u8],
+    pos: &mut usize,
+    has_alpha: bool,
+    decoded_tile_mask: &[bool],
+    cols: usize,
+    bgra_mut: &mut [u8],
+    fb_w: u32,
+    fb_h: u32,
+    x0: u32,
+    y0: u32,
+    tw: u32,
+    th: u32,
+) -> Result<()> {
+    if *pos >= raw.len() {
+        bail!("unexpected EOF reading MODE_INTRABC sub_hdr");
+    }
+    let sub_hdr = raw[*pos];
+    *pos += 1;
+    let stride = fb_w as usize * 4;
+
+    match sub_hdr {
+        0 => {
+            if *pos + 4 > raw.len() {
+                bail!("unexpected EOF reading MODE_INTRABC whole-tile coords");
+            }
+            let sx = u16::from_le_bytes([raw[*pos], raw[*pos + 1]]) as u32;
+            let sy = u16::from_le_bytes([raw[*pos + 2], raw[*pos + 3]]) as u32;
+            *pos += 4;
+            if sx + tw > fb_w || sy + th > fb_h {
+                bail!("MODE_INTRABC whole-tile source ({sx}, {sy}) out of bounds");
+            }
+            let disjoint = sx + tw <= x0 || x0 + tw <= sx || sy + th <= y0 || y0 + th <= sy;
+            if !disjoint {
+                bail!("MODE_INTRABC whole-tile source ({sx}, {sy}) overlaps destination ({x0}, {y0})");
+            }
+            validate_intrabc_ext_tiles(sx, sy, tw, th, decoded_tile_mask, cols)?;
+            let copy_bytes = tw as usize * 4;
+            for py in 0..(th as usize) {
+                let s_off = (sy as usize + py) * stride + (sx as usize) * 4;
+                let d_off = (y0 as usize + py) * stride + (x0 as usize) * 4;
+                bgra_mut.copy_within(s_off..s_off + copy_bytes, d_off);
+                if !has_alpha {
+                    for px in 0..(tw as usize) {
+                        bgra_mut[d_off + px * 4 + 3] = 255;
+                    }
+                }
+            }
+            Ok(())
+        }
+        1 => {
+            if *pos + 8 > raw.len() {
+                bail!("unexpected EOF reading MODE_INTRABC bg_mask");
+            }
+            let bg_mask = u64::from_le_bytes([
+                raw[*pos],
+                raw[*pos + 1],
+                raw[*pos + 2],
+                raw[*pos + 3],
+                raw[*pos + 4],
+                raw[*pos + 5],
+                raw[*pos + 6],
+                raw[*pos + 7],
+            ]);
+            *pos += 8;
+            let ch_bytes = if has_alpha { 4usize } else { 3usize };
+            let mut bg_px = [0u8, 0, 0, 255];
+            if bg_mask != 0 {
+                if *pos + ch_bytes > raw.len() {
+                    bail!("unexpected EOF reading MODE_INTRABC bg_color");
+                }
+                bg_px[0] = raw[*pos];
+                bg_px[1] = raw[*pos + 1];
+                bg_px[2] = raw[*pos + 2];
+                if has_alpha {
+                    bg_px[3] = raw[*pos + 3];
+                }
+                *pos += ch_bytes;
+            }
+            if *pos + 8 > raw.len() {
+                bail!("unexpected EOF reading MODE_INTRABC copy_mask");
+            }
+            let copy_mask = u64::from_le_bytes([
+                raw[*pos],
+                raw[*pos + 1],
+                raw[*pos + 2],
+                raw[*pos + 3],
+                raw[*pos + 4],
+                raw[*pos + 5],
+                raw[*pos + 6],
+                raw[*pos + 7],
+            ]);
+            *pos += 8;
+            let sub_cols = (tw as usize).div_ceil(8);
+            let sub_rows = (th as usize).div_ceil(8);
+            let num_subs = sub_cols * sub_rows;
+            if (bg_mask | copy_mask) == 0 {
+                bail!("invalid zero bg_mask|copy_mask in MODE_INTRABC");
+            }
+            if (bg_mask & copy_mask) != 0 {
+                bail!("overlapping bg_mask and copy_mask in MODE_INTRABC");
+            }
+            if num_subs < 64 && ((bg_mask | copy_mask) >> num_subs) != 0 {
+                bail!("MODE_INTRABC mask sets bits beyond {num_subs} sub-blocks");
+            }
+
+            let num_copied = copy_mask.count_ones() as usize;
+            let mut coord_pos = *pos;
+            let mut lit_pos = coord_pos
+                .checked_add(num_copied * 4)
+                .context("MODE_INTRABC coord stream overflow")?;
+            if lit_pos > raw.len() {
+                bail!("unexpected EOF reading MODE_INTRABC coords");
+            }
+
+            for by in 0..sub_rows {
+                let dst_y = y0 + (by as u32) * 8;
+                let bh = (y0 + th - dst_y).min(8);
+                for bx in 0..sub_cols {
+                    let sidx = by * sub_cols + bx;
+                    let dst_x = x0 + (bx as u32) * 8;
+                    let bw = (x0 + tw - dst_x).min(8);
+                    let bit = 1u64 << sidx;
+                    if (bg_mask & bit) != 0 {
+                        for py in 0..(bh as usize) {
+                            let d_off = (dst_y as usize + py) * stride + (dst_x as usize) * 4;
+                            for px in 0..(bw as usize) {
+                                let p = d_off + px * 4;
+                                bgra_mut[p..p + 4].copy_from_slice(&bg_px);
+                            }
+                        }
+                    } else if (copy_mask & bit) != 0 {
+                        let sx = u16::from_le_bytes([raw[coord_pos], raw[coord_pos + 1]]) as u32;
+                        let sy =
+                            u16::from_le_bytes([raw[coord_pos + 2], raw[coord_pos + 3]]) as u32;
+                        coord_pos += 4;
+                        if sx + bw > fb_w || sy + bh > fb_h {
+                            bail!("MODE_INTRABC sub-block source ({sx}, {sy}) out of bounds");
+                        }
+                        let disjoint_tile =
+                            sx + bw <= x0 || x0 + tw <= sx || sy + bh <= y0 || y0 + th <= sy;
+                        if disjoint_tile {
+                            validate_intrabc_ext_tiles(sx, sy, bw, bh, decoded_tile_mask, cols)?;
+                        } else {
+                            let valid_intra = sx >= x0
+                                && sx + bw <= x0 + tw
+                                && sy >= y0
+                                && sy + bh <= y0 + th
+                                && (sy + bh <= dst_y
+                                    || (sy + bh <= dst_y + bh && sx + bw <= dst_x));
+                            if !valid_intra {
+                                bail!(
+                                    "non-causal intra-tile MODE_INTRABC source ({sx}, {sy}) for dst ({dst_x}, {dst_y})"
+                                );
+                            }
+                        }
+                        let copy_bytes = bw as usize * 4;
+                        for py in 0..(bh as usize) {
+                            let s_off = (sy as usize + py) * stride + (sx as usize) * 4;
+                            let d_off = (dst_y as usize + py) * stride + (dst_x as usize) * 4;
+                            bgra_mut.copy_within(s_off..s_off + copy_bytes, d_off);
+                            if !has_alpha {
+                                for px in 0..(bw as usize) {
+                                    bgra_mut[d_off + px * 4 + 3] = 255;
+                                }
+                            }
+                        }
+                    } else {
+                        let need = (bw as usize) * (bh as usize) * ch_bytes;
+                        if lit_pos + need > raw.len() {
+                            bail!("unexpected EOF reading MODE_INTRABC literals");
+                        }
+                        for py in 0..(bh as usize) {
+                            let d_off = (dst_y as usize + py) * stride + (dst_x as usize) * 4;
+                            if has_alpha {
+                                let row_len = bw as usize * 4;
+                                bgra_mut[d_off..d_off + row_len]
+                                    .copy_from_slice(&raw[lit_pos..lit_pos + row_len]);
+                                lit_pos += row_len;
+                            } else {
+                                for px in 0..(bw as usize) {
+                                    let p = d_off + px * 4;
+                                    bgra_mut[p] = raw[lit_pos];
+                                    bgra_mut[p + 1] = raw[lit_pos + 1];
+                                    bgra_mut[p + 2] = raw[lit_pos + 2];
+                                    bgra_mut[p + 3] = 255;
+                                    lit_pos += 3;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            *pos = lit_pos;
+            Ok(())
+        }
+        _ => bail!("invalid MODE_INTRABC sub_hdr: {sub_hdr}"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn decode_lossless_residual_tile(
     raw: &[u8],
     pos: &mut usize,
@@ -6532,14 +7427,31 @@ impl SmartTileDecoder {
             || width != self.width
             || height != self.height
             || bgra_mut.len() != expected_len;
+        let mut decoded_tile_mask = Vec::new();
         if full_damage {
+            let old_w = self.width;
+            let old_h = self.height;
             let preserve_overlap = (flags & FLAG_RESIZE_OVERLAP) != 0
-                && self.width > 0
-                && self.height > 0
-                && bgra_mut.len() == (self.width as usize) * (self.height as usize) * 4;
+                && old_w > 0
+                && old_h > 0
+                && bgra_mut.len() == (old_w as usize) * (old_h as usize) * 4;
+            decoded_tile_mask.resize(max_tiles, false);
             if preserve_overlap {
-                *bgra_mut =
-                    resize_bgra_preserve_overlap(bgra_mut, self.width, self.height, width, height);
+                *bgra_mut = resize_bgra_preserve_overlap(bgra_mut, old_w, old_h, width, height);
+                for ty in 0..rows {
+                    let y0 = (ty as u32) * TILE_SIZE;
+                    let th = (height - y0).min(TILE_SIZE);
+                    if y0 + th > old_h {
+                        continue;
+                    }
+                    for tx in 0..cols {
+                        let x0 = (tx as u32) * TILE_SIZE;
+                        let tw = (width - x0).min(TILE_SIZE);
+                        if x0 + tw <= old_w {
+                            decoded_tile_mask[ty * cols + tx] = true;
+                        }
+                    }
+                }
             } else {
                 bgra_mut.resize(expected_len, 0);
             }
@@ -6736,6 +7648,22 @@ impl SmartTileDecoder {
                         &mut row_cache,
                         bgra_mut,
                         width,
+                        x0,
+                        y0,
+                        tw,
+                        th,
+                    )?;
+                }
+                MODE_INTRABC if !use_mv && !use_local_mv => {
+                    decode_intrabc_tile(
+                        &raw,
+                        &mut pos,
+                        has_alpha,
+                        &decoded_tile_mask,
+                        cols,
+                        bgra_mut,
+                        width,
+                        height,
                         x0,
                         y0,
                         tw,
@@ -7208,6 +8136,9 @@ impl SmartTileDecoder {
                     );
                 }
                 _ => bail!("unknown SmartTile mode: {mode}"),
+            }
+            if !decoded_tile_mask.is_empty() {
+                decoded_tile_mask[(ty as usize) * cols + (tx as usize)] = true;
             }
         }
 
@@ -10070,6 +11001,201 @@ mod tests {
         // 8. MODE_TEXT_RAMP with MODE_FLAG_ALPHA (disallowed)
         assert!(
             dec.decode(16, 16, &wrap(&[MODE_TEXT_RAMP | MODE_FLAG_ALPHA, 0x00]))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn scc_intrabc_2d_subblock_and_whole_tile_deduplicate_glyphs_and_icons() {
+        // 1. Verify 2D Rabin-Karp rolling hash matches `hash_8x8_direct` at arbitrary (px, py) offsets.
+        {
+            let mut tile = vec![0x1eu8; 64 * 64 * 4];
+            for y in 0..64u32 {
+                for x in 0..64u32 {
+                    let i = ((y * 64 + x) * 4) as usize;
+                    if (x >= 5 && x < 49) && (y >= 7 && y < 53) && ((x * 3 + y * 5) % 4 == 0) {
+                        tile[i] = ((x * 17 + y * 3) & 0xFF) as u8;
+                        tile[i + 1] = ((x * 9 + y * 29) & 0xFF) as u8;
+                        tile[i + 2] = ((x * 31 + y * 11) & 0xFF) as u8;
+                    }
+                    tile[i + 3] = 255;
+                }
+            }
+            let mut ibc = IntraBcHashTable::new();
+            ibc.insert_tile(&tile, 64, 0, 0, 64, 64);
+            for &(px, py) in &[(5u32, 7u32), (11, 13), (23, 19), (37, 41), (41, 45)] {
+                let (solid, h) = hash_8x8_direct(&tile, 64, px, py, true);
+                assert!(!solid);
+                let hits = ibc.lookup(h);
+                assert!(
+                    hits.into_iter().flatten().any(|c| c == (px, py)),
+                    "rolling 2D hash failed to index non-8-aligned position ({px}, {py})"
+                );
+            }
+        }
+
+        // 2. Build a multi-band 640x384 (10x6 = 60 tiles) dark-mode code/icon canvas where each
+        // non-empty tile contains > 24 multicolored antialiased shades (exceeding 16-color
+        // MODE_PALETTE and 2-endpoint MODE_TEXT_RAMP), with repeated 8x8 glyph stamps placed at
+        // non-8-aligned pixel coordinates AND repeated whole 64x64 tiles.
+        let (w, h) = (640u32, 384u32);
+        let mut fb = vec![0u8; (w * h * 4) as usize];
+        for px in fb.as_chunks_mut::<4>().0 {
+            *px = [0x1e, 0x1e, 0x1e, 255];
+        }
+
+        let stamp_glyph = |fb: &mut [u8], x0: u32, y0: u32, kind: u32| {
+            for dy in 0..8u32 {
+                for dx in 0..8u32 {
+                    if ((dx + dy * 2 + kind) % 3) == 0 && (1..7).contains(&dx) && (1..7).contains(&dy) {
+                        let i = (((y0 + dy) * w + (x0 + dx)) * 4) as usize;
+                        // Mix of blue, orange, purple, and teal antialiased shades (>24 colors/tile)
+                        let c = match (dx + dy + kind) % 4 {
+                            0 => [0xd6 - (dx as u8 * 7), 0x9c - (dy as u8 * 5), 0x56 + (dx as u8 * 4), 255],
+                            1 => [0x78 + (dy as u8 * 6), 0x91 - (dx as u8 * 4), 0xce - (dy as u8 * 5), 255],
+                            2 => [0xc0 - (dx as u8 * 5), 0x86 + (dy as u8 * 6), 0xc5 - (dx as u8 * 3), 255],
+                            _ => [0xb0 - (dy as u8 * 4), 0xc9 - (dx as u8 * 5), 0x4e + (dy as u8 * 6), 255],
+                        };
+                        fb[i..i + 4].copy_from_slice(&c);
+                    }
+                }
+            }
+        };
+
+        for ty in 0..6u32 {
+            for tx in 0..10u32 {
+                let bx = tx * 64;
+                let by = ty * 64;
+                if tx == 5 && ty >= 1 {
+                    // Exact whole-tile duplicate of (tx=1, ty) -> exercises `sub_hdr == 0`!
+                    for py in 0..64u32 {
+                        let s = (((by + py) * w + 64) * 4) as usize;
+                        let d = (((by + py) * w + bx) * 4) as usize;
+                        fb.copy_within(s..s + 64 * 4, d);
+                    }
+                    continue;
+                }
+                // Stamp 10 repeated glyphs per tile: source tile `tx == 0` places them at
+                // non-8-aligned `(3, 5)` offsets (`IntraBcHashTable::insert_tile` indexes all offsets),
+                // while later tiles `tx >= 1` place them on 8x8 sub-block boundaries + intra-tile repeats!
+                let off_x = if tx == 0 { 3 } else { 0 };
+                let off_y = if tx == 0 { 5 } else { 0 };
+                for g in 0..10u32 {
+                    let gx = bx + off_x + (g % 5) * 8;
+                    let gy = by + off_y + (g / 5) * 24;
+                    let kind = (g + (ty % 2) * 3) % 6;
+                    stamp_glyph(&mut fb, gx, gy, kind);
+                }
+            }
+        }
+
+        let mut enc = SmartTileEncoder::new();
+        let mut dec = SmartTileDecoder::new();
+        let pkt = enc.encode(w, h, &fb, 80);
+        assert!(
+            !pkt.used_lossy,
+            "IntraBC multi-color code canvas should encode 100% losslessly on frame 1"
+        );
+        let raw = decompress_lz4_bounded(&pkt.payload, MAX_DECODED_FRAME_BYTES).unwrap();
+        // Verify raw pre-LZ4 stream is drastically smaller than 60 * 16,384 = 983,040 B
+        assert!(
+            raw.len() < 420_000,
+            "expected IntraBC to shrink pre-LZ4 multi-color stream (<420 KB), got {} B",
+            raw.len()
+        );
+        // Compare against pure 1D LZ4 of the raw BGRA buffer:
+        let lz4_1d = lz4_flex::compress_prepend_size(&fb).len();
+        assert!(
+            pkt.payload.len() * 10 < lz4_1d * 8,
+            "2D IntraBC packet ({} B) should beat 1D scanline LZ4 ({} B) by >20%",
+            pkt.payload.len(),
+            lz4_1d
+        );
+        let decoded = dec.decode(w, h, &pkt.payload).unwrap();
+        assert_eq!(decoded, fb, "IntraBC decode must be 100% bit-exact");
+    }
+
+    #[test]
+    fn scc_decoder_rejects_adversarial_intrabc_packets() {
+        let wrap_two_tiles = |tile0_body: &[u8], tile1_tx: u16, tile1_ty: u16, tile1_body: &[u8]| -> Vec<u8> {
+            let mut raw = vec![PACKET_VERSION, FLAG_KEYFRAME, 80, 0];
+            raw.extend_from_slice(&2u32.to_le_bytes());
+            raw.extend_from_slice(&0u16.to_le_bytes());
+            raw.extend_from_slice(&0u16.to_le_bytes());
+            raw.extend_from_slice(tile0_body);
+            raw.extend_from_slice(&tile1_tx.to_le_bytes());
+            raw.extend_from_slice(&tile1_ty.to_le_bytes());
+            raw.extend_from_slice(tile1_body);
+            lz4_flex::compress_prepend_size(&raw)
+        };
+
+        let mut dec = SmartTileDecoder::new();
+        let solid0 = [MODE_SOLID, 10, 20, 30];
+
+        // 1. Keyframe tile (0, 0) trying whole-tile copy from un-decoded future tile (64, 0)
+        let future_whole = [MODE_INTRABC, 0, 64, 0, 0, 0];
+        assert!(
+            dec.decode(128, 64, &wrap_two_tiles(&future_whole, 1, 0, &solid0))
+                .is_err()
+        );
+
+        // 2. Whole-tile copy overlapping destination tile (64, 0) via sx = 32
+        let overlap_whole = [MODE_INTRABC, 0, 32, 0, 0, 0];
+        assert!(
+            dec.decode(128, 64, &wrap_two_tiles(&solid0, 1, 0, &overlap_whole))
+                .is_err()
+        );
+
+        // 3. Whole-tile copy out of frame bounds (sx = 80 on width = 128, tw = 64)
+        let oob_whole = [MODE_INTRABC, 0, 80, 0, 0, 0];
+        assert!(
+            dec.decode(128, 64, &wrap_two_tiles(&solid0, 1, 0, &oob_whole))
+                .is_err()
+        );
+
+        // 4. Sub-block IntraBC with zero bg_mask and zero copy_mask
+        let mut zero_mask = vec![MODE_INTRABC, 1];
+        zero_mask.extend_from_slice(&0u64.to_le_bytes());
+        zero_mask.extend_from_slice(&0u64.to_le_bytes());
+        assert!(
+            dec.decode(128, 64, &wrap_two_tiles(&solid0, 1, 0, &zero_mask))
+                .is_err()
+        );
+
+        // 4b. Sub-block IntraBC with overlapping bg_mask and copy_mask
+        let mut overlap_masks = vec![MODE_INTRABC, 1];
+        overlap_masks.extend_from_slice(&1u64.to_le_bytes());
+        overlap_masks.extend_from_slice(&[10, 20, 30]);
+        overlap_masks.extend_from_slice(&1u64.to_le_bytes());
+        assert!(
+            dec.decode(128, 64, &wrap_two_tiles(&solid0, 1, 0, &overlap_masks))
+                .is_err()
+        );
+
+        // 5. Sub-block IntraBC on partial 16x16 edge tile setting bit 5 (>= 4 sub-blocks)
+        let mut high_bit = vec![MODE_INTRABC, 1];
+        high_bit.extend_from_slice(&0u64.to_le_bytes());
+        high_bit.extend_from_slice(&(1u64 << 5).to_le_bytes());
+        assert!(
+            dec.decode(80, 16, &wrap_two_tiles(&solid0, 1, 0, &high_bit))
+                .is_err()
+        );
+
+        // 6. Sub-block IntraBC with non-causal intra-tile self-reference (sidx 0 copying from itself)
+        let mut self_sub = vec![MODE_INTRABC, 1];
+        self_sub.extend_from_slice(&0u64.to_le_bytes());
+        self_sub.extend_from_slice(&1u64.to_le_bytes());
+        self_sub.extend_from_slice(&64u16.to_le_bytes());
+        self_sub.extend_from_slice(&0u16.to_le_bytes());
+        self_sub.resize(self_sub.len() + 63 * 64 * 3, 0);
+        assert!(
+            dec.decode(128, 64, &wrap_two_tiles(&solid0, 1, 0, &self_sub))
+                .is_err()
+        );
+
+        // 7. Unknown sub_hdr = 2
+        assert!(
+            dec.decode(128, 64, &wrap_two_tiles(&solid0, 1, 0, &[MODE_INTRABC, 2]))
                 .is_err()
         );
     }
