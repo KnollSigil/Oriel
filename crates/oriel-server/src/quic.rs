@@ -1875,6 +1875,7 @@ impl EventForwarder {
             .encoder
             .encode_lossless_refresh(st.width, st.height, pts_ns)
         else {
+            st.last_refresh_sent = Some(Instant::now());
             return Ok(());
         };
         st.last_refresh_sent = Some(Instant::now());
@@ -2709,6 +2710,7 @@ async fn run_window_video_pipeline(
             }
             let Some(frame) = frame_opt else {
                 refining_stage = None;
+                last_motion_frame_at = Instant::now();
                 continue;
             };
             last_pts_ns = pts_ns;

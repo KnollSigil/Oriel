@@ -3446,10 +3446,10 @@ impl SmartTileEncoder {
                 for (cmd_idx, &(tx, ty, x0, y0, tw, th, tidx, _sflags, solid_px)) in
                     dirty_tiles.iter().enumerate()
                 {
-                    row_cache.advance_tile(tx as u32, ty as u32);
                     let cmd = cmds[cmd_idx];
                     let mv_word = mv_res[cmd_idx];
                     if (mv_word & vram::MV_RESULT_SKIP) != 0 {
+                        row_cache.advance_tile(tx as u32, ty as u32);
                         out_buf.extend_from_slice(&(tx as u16).to_le_bytes());
                         out_buf.extend_from_slice(&(ty as u16).to_le_bytes());
                         out_buf.push(MODE_MV_SKIP);
@@ -3463,6 +3463,7 @@ impl SmartTileEncoder {
                     let is_scc_hint = (cmd.flags & vram::CMD_FLAG_SCC) != 0;
 
                     if wants_lossy && is_opaque {
+                        row_cache.advance_tile(tx as u32, ty as u32);
                         any_lossy = true;
                         out_buf.extend_from_slice(&(tx as u16).to_le_bytes());
                         out_buf.extend_from_slice(&(ty as u16).to_le_bytes());
@@ -3555,11 +3556,13 @@ impl SmartTileEncoder {
                             out_buf,
                         );
                     } else if !wants_lossy && is_solid {
+                        row_cache.advance_tile(tx as u32, ty as u32);
                         out_buf.extend_from_slice(&(tx as u16).to_le_bytes());
                         out_buf.extend_from_slice(&(ty as u16).to_le_bytes());
                         write_solid_tile(solid_px, is_opaque, &mut row_cache, out_buf);
                         tiles_slice[tidx].fidelity = TileFidelity::Lossless;
                     } else if !wants_lossy {
+                        row_cache.advance_tile(tx as u32, ty as u32);
                         out_buf.extend_from_slice(&(tx as u16).to_le_bytes());
                         out_buf.extend_from_slice(&(ty as u16).to_le_bytes());
                         let ex_base = (cmd.extract_idx as usize) * 32768;
@@ -3770,7 +3773,7 @@ impl SmartTileEncoder {
                 tile_limit.min(32)
             } else {
                 (byte_budget / self.vram_stage1_bytes_per_tile.max(96))
-                    .clamp(16, tile_limit)
+                    .clamp(16.min(tile_limit), tile_limit)
             };
             let candidates =
                 self.collect_refresh_candidates(cols, rows, RefreshStage::FastDct, vram_batch_limit);
@@ -6229,8 +6232,8 @@ impl RowColorCache {
 
     #[inline]
     fn find(&self, color: u32) -> Option<u8> {
-        for i in 0..(self.len as usize) {
-            if self.colors[i] == color {
+        for (i, &c) in self.colors.iter().enumerate().take(self.len as usize) {
+            if c == color {
                 return Some(i as u8);
             }
         }
@@ -6424,8 +6427,8 @@ fn try_write_palette_tile(
             ]);
             // Check MRU slot 0 first (hits 70-95% of background pixels on 1st comparison).
             let mut found = None;
-            for i in 0..n_uniq {
-                if uniq_colors[i] == c {
+            for (i, &uc) in uniq_colors.iter().enumerate().take(n_uniq) {
+                if uc == c {
                     found = Some(i);
                     break;
                 }
@@ -6458,8 +6461,12 @@ fn try_write_palette_tile(
     let mut palette = [0u32; 16];
     let mut pal_len = 0usize;
 
-    for ci in 0..(row_cache.len as usize) {
-        let cc = row_cache.colors[ci];
+    for (ci, &cc) in row_cache
+        .colors
+        .iter()
+        .enumerate()
+        .take(row_cache.len as usize)
+    {
         if is_opaque && (cc >> 24) != 0xFF {
             continue;
         }
@@ -6698,8 +6705,8 @@ fn try_write_text_ramp_core(
                 let mut best_t = t_est as u8;
                 let mut best_l1 = u32::MAX;
                 let mut best_merr = u8::MAX;
-                for ti in lo..=hi {
-                    let lc = lut[ti].to_le_bytes();
+                for (ti, &lut_c) in lut.iter().enumerate().take(hi + 1).skip(lo) {
+                    let lc = lut_c.to_le_bytes();
                     let eb = b.abs_diff(lc[0]);
                     let eg = g.abs_diff(lc[1]);
                     let er = r.abs_diff(lc[2]);
@@ -7039,12 +7046,11 @@ fn try_write_whole_tile_intrabc(
                 {
                     continue;
                 }
-                // Must be strictly disjoint from current destination tile `(x0, local_y0, tw, th)`.
-                let disjoint = cand_sx + tw <= x0
-                    || x0 + tw <= cand_sx
-                    || cand_sy + th <= local_y0
-                    || local_y0 + th <= cand_sy;
-                if !disjoint {
+                // Enforce strict raster causality (also implies disjointness from `(x0, local_y0, tw, th)`),
+                // ensuring every tile touched by `(cand_sx, cand_sy, tw, th)` has already been decoded.
+                let causal = cand_sy + th <= local_y0
+                    || (cand_sy + th <= local_y0 + th && cand_sx + tw <= x0);
+                if !causal {
                     continue;
                 }
                 if tile_equals_shifted(
@@ -7219,12 +7225,11 @@ fn plan_subblock_intrabc(
         let mut uniq_n = [0u8; 64];
         let mut n_u = 0usize;
         let num_subs = sub_cols * sub_rows;
-        for sidx in 0..num_subs {
+        for (sidx, &c) in solid_sub_colors.iter().enumerate().take(num_subs) {
             if (solid_sub_mask & (1u64 << sidx)) != 0 {
-                let c = solid_sub_colors[sidx];
                 let mut found = None;
-                for i in 0..n_u {
-                    if uniq_c[i] == c {
+                for (i, &uc) in uniq_c.iter().enumerate().take(n_u) {
+                    if uc == c {
                         found = Some(i);
                         break;
                     }
@@ -7246,8 +7251,8 @@ fn plan_subblock_intrabc(
         }
         let dom_bg = uniq_c[best_i];
         plan.bg_color = dom_bg;
-        for sidx in 0..num_subs {
-            if (solid_sub_mask & (1u64 << sidx)) != 0 && solid_sub_colors[sidx] == dom_bg {
+        for (sidx, &c) in solid_sub_colors.iter().enumerate().take(num_subs) {
+            if (solid_sub_mask & (1u64 << sidx)) != 0 && c == dom_bg {
                 plan.bg_mask |= 1u64 << sidx;
                 plan.bg_count += 1;
             }
@@ -7974,9 +7979,8 @@ fn decode_palette_tile(
         if num_cached > pal_len {
             bail!("MODE_PALETTE cache_mask count {num_cached} exceeds pal_len {pal_len}");
         }
-        for ci in 0..16usize {
+        for (ci, &c) in row_cache.colors.iter().enumerate() {
             if (mask & (1u16 << ci)) != 0 {
-                let c = row_cache.colors[ci];
                 if !has_alpha && (c >> 24) != 0xFF {
                     bail!("opaque MODE_PALETTE referenced translucent cached color");
                 }
@@ -12311,7 +12315,7 @@ mod tests {
             for y in 0..64u32 {
                 for x in 0..64u32 {
                     let i = ((y * 64 + x) * 4) as usize;
-                    if (x >= 5 && x < 49) && (y >= 7 && y < 53) && ((x * 3 + y * 5) % 4 == 0) {
+                    if (5..49).contains(&x) && (7..53).contains(&y) && ((x * 3 + y * 5) % 4 == 0) {
                         tile[i] = ((x * 17 + y * 3) & 0xFF) as u8;
                         tile[i + 1] = ((x * 9 + y * 29) & 0xFF) as u8;
                         tile[i + 2] = ((x * 31 + y * 11) & 0xFF) as u8;
@@ -12345,7 +12349,7 @@ mod tests {
         let stamp_glyph = |fb: &mut [u8], x0: u32, y0: u32, kind: u32| {
             for dy in 0..8u32 {
                 for dx in 0..8u32 {
-                    if ((dx + dy * 2 + kind) % 3) == 0 && (1..7).contains(&dx) && (1..7).contains(&dy) {
+                    if (dx + dy * 2 + kind).is_multiple_of(3) && (1..7).contains(&dx) && (1..7).contains(&dy) {
                         let i = (((y0 + dy) * w + (x0 + dx)) * 4) as usize;
                         // Mix of blue, orange, purple, and teal antialiased shades (>24 colors/tile)
                         let c = match (dx + dy + kind) % 4 {
