@@ -6995,7 +6995,9 @@ impl<'a> RiceBitReader<'a> {
 }
 
 /// Encode a lossless refinement tile reusing the lossy `ref_bgra` preview already on the client
-/// via signed modular delta (`cur - ref`) + Golomb-Rice coding, falling back to raw/XOR if larger.
+/// via 16x16 sub-block adaptive Golomb-Rice coding (`u16` non-zero sub-block skip mask + per-sub-block
+/// 3-bit `k in 0..=5`), falling back to `MODE_SOLID` / `MODE_PALETTE` / `XOR` / `RAW` when estimated
+/// LZ4-compressed fallback size is smaller (eliminating DCT-ringing residual bloat on flat UI).
 #[allow(clippy::too_many_arguments)]
 fn write_lossless_refinement_tile(
     ref_bgra: &mut [u8],
@@ -7012,52 +7014,156 @@ fn write_lossless_refinement_tile(
     let stride = fb_w as usize * 4;
     let has_alpha = !tile_is_opaque(cur_bgra, fb_w, x0, y0, tw, th);
     let channels = if has_alpha { 4usize } else { 3usize };
-    let num_pixels = (tw as usize) * (th as usize);
+    let tw_u = tw as usize;
+    let th_u = th as usize;
+    let num_pixels = tw_u * th_u;
     let raw_bytes = num_pixels * 4;
 
-    samples.clear();
-    let mut costs = [0usize; 6];
-    for py in 0..(th as usize) {
+    // 1. Estimate LZ4-compressed fallback cost (`MODE_SOLID`, `MODE_PALETTE`, or `RAW/XOR + LZ4`)
+    //    in one quick scan over `cur_bgra` so DCT ringing on flat UI never emits 1-4 KB Rice blocks.
+    let mut uniq_colors = [0u32; 16];
+    let mut n_uniq = 0usize;
+    let mut overflow_palette = false;
+    let mut horiz_transitions = 0usize;
+    for py in 0..th_u {
         let row_off = (y0 as usize + py) * stride + (x0 as usize) * 4;
-        for px in 0..(tw as usize) {
+        let mut prev_c = 0u32;
+        for px in 0..tw_u {
             let p = row_off + px * 4;
-            for c in 0..channels {
-                let d = cur_bgra[p + c].wrapping_sub(ref_bgra[p + c]) as i8;
-                let u = zigzag_i8(d);
-                samples.push(u);
-                for k in 0..6u8 {
-                    let q = (u >> k) as u32;
-                    costs[k as usize] += if q < RICE_MAX_UNARY {
-                        (q + 1 + k as u32) as usize
+            let c = u32::from_le_bytes([
+                cur_bgra[p],
+                cur_bgra[p + 1],
+                cur_bgra[p + 2],
+                if has_alpha { cur_bgra[p + 3] } else { 255 },
+            ]);
+            if px > 0 && c != prev_c {
+                horiz_transitions += 1;
+            }
+            prev_c = c;
+            if !overflow_palette {
+                let mut found = false;
+                for &uc in &uniq_colors[..n_uniq] {
+                    if uc == c {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    if n_uniq < 16 {
+                        uniq_colors[n_uniq] = c;
+                        n_uniq += 1;
                     } else {
-                        (RICE_MAX_UNARY + 1 + 8) as usize
-                    };
+                        overflow_palette = true;
+                    }
                 }
             }
         }
     }
 
-    let best_k = (0..6u8).min_by_key(|&k| costs[k as usize]).unwrap();
-    let encoded_bytes = costs[best_k as usize].div_ceil(8);
+    let est_fallback_bytes = if !overflow_palette && n_uniq <= 1 {
+        5usize
+    } else if !overflow_palette {
+        let bits = if n_uniq <= 2 {
+            1usize
+        } else if n_uniq <= 4 {
+            2
+        } else {
+            4
+        };
+        let raw_pal = 2 + n_uniq * channels + th_u * (tw_u * bits).div_ceil(8);
+        let lz4_pal = 20 + n_uniq * channels + (horiz_transitions * bits).div_ceil(4);
+        lz4_pal.min(raw_pal)
+    } else {
+        (horiz_transitions * 4 + 48).min((raw_bytes * 7) / 8)
+    };
 
-    // Only emit Golomb-Rice residual if it meaningfully beats raw BGRA (and fits u16 length).
-    if encoded_bytes + 3 < (raw_bytes * 7) / 8 && encoded_bytes <= u16::MAX as usize {
+    // 2. Partition into up to 16 `16x16` sub-blocks, skipping exact-zero sub-blocks via `nonzero_mask`
+    //    and selecting the optimal Rice parameter `k in 0..=5` independently per sub-block.
+    let sb_cols = tw_u.div_ceil(16);
+    let sb_rows = th_u.div_ceil(16);
+    let num_sbs = sb_cols * sb_rows;
+
+    samples.clear();
+    let mut sb_offsets = [(0usize, 0usize); 16];
+    let mut sb_best_k = [0u8; 16];
+    let mut nonzero_mask = 0u16;
+    let mut total_bits = 0usize;
+
+    for sby in 0..sb_rows {
+        let py0 = sby * 16;
+        let py1 = (py0 + 16).min(th_u);
+        for sbx in 0..sb_cols {
+            let sb_idx = sby * sb_cols + sbx;
+            let px0 = sbx * 16;
+            let px1 = (px0 + 16).min(tw_u);
+            let start = samples.len();
+            let mut costs = [0usize; 6];
+            let mut any_nz = false;
+
+            for py in py0..py1 {
+                let row_off = (y0 as usize + py) * stride + (x0 as usize) * 4;
+                for px in px0..px1 {
+                    let p = row_off + px * 4;
+                    for c in 0..channels {
+                        let d = cur_bgra[p + c].wrapping_sub(ref_bgra[p + c]) as i8;
+                        if d != 0 {
+                            any_nz = true;
+                        }
+                        let u = zigzag_i8(d);
+                        samples.push(u);
+                        for k in 0..6u8 {
+                            let q = (u >> k) as u32;
+                            costs[k as usize] += if q < RICE_MAX_UNARY {
+                                (q + 1 + k as u32) as usize
+                            } else {
+                                (RICE_MAX_UNARY + 1 + 8) as usize
+                            };
+                        }
+                    }
+                }
+            }
+            let end = samples.len();
+            sb_offsets[sb_idx] = (start, end);
+            if any_nz {
+                nonzero_mask |= 1u16 << sb_idx;
+                let bk = (0..6u8).min_by_key(|&k| costs[k as usize]).unwrap();
+                sb_best_k[sb_idx] = bk;
+                total_bits += 3 + costs[bk as usize];
+            } else {
+                samples.truncate(start);
+                sb_offsets[sb_idx] = (start, start);
+            }
+        }
+    }
+
+    let encoded_bytes = total_bits.div_ceil(8);
+
+    if encoded_bytes + 5 < est_fallback_bytes && encoded_bytes <= u16::MAX as usize {
         let alpha_flag = if has_alpha { MODE_FLAG_ALPHA } else { 0 };
         out.push(MODE_LOSSLESS_RESIDUAL | alpha_flag);
-        out.push(best_k);
+        out.extend_from_slice(&nonzero_mask.to_le_bytes());
         out.extend_from_slice(&(encoded_bytes as u16).to_le_bytes());
 
-        let start_len = out.len();
-        out.reserve(encoded_bytes);
-        let mut bw = RiceBitWriter::new(out);
-        for &u in samples.iter() {
-            bw.write_rice(u, best_k);
+        if encoded_bytes > 0 {
+            let start_len = out.len();
+            out.reserve(encoded_bytes);
+            let mut bw = RiceBitWriter::new(out);
+            for sb_idx in 0..num_sbs {
+                if (nonzero_mask & (1u16 << sb_idx)) != 0 {
+                    let bk = sb_best_k[sb_idx];
+                    bw.write_bits(bk as u32, 3);
+                    let (s, e) = sb_offsets[sb_idx];
+                    for &u in &samples[s..e] {
+                        bw.write_rice(u, bk);
+                    }
+                }
+            }
+            bw.finish();
+            debug_assert_eq!(out.len() - start_len, encoded_bytes);
         }
-        bw.finish();
-        debug_assert_eq!(out.len() - start_len, encoded_bytes);
 
-        let row_bytes = tw as usize * 4;
-        for py in 0..(th as usize) {
+        let row_bytes = tw_u * 4;
+        for py in 0..th_u {
             let off = (y0 as usize + py) * stride + (x0 as usize) * 4;
             ref_bgra[off..off + row_bytes].copy_from_slice(&cur_bgra[off..off + row_bytes]);
         }
@@ -7549,15 +7655,24 @@ fn decode_lossless_residual_tile(
     tw: u32,
     th: u32,
 ) -> Result<()> {
-    if *pos + 3 > raw.len() {
+    if *pos + 4 > raw.len() {
         bail!("unexpected EOF reading lossless residual header");
     }
-    let k = raw[*pos];
-    if k > 5 {
-        bail!("invalid Rice parameter k={k} in lossless residual");
+    let nonzero_mask = u16::from_le_bytes([raw[*pos], raw[*pos + 1]]);
+    let bitstream_len = u16::from_le_bytes([raw[*pos + 2], raw[*pos + 3]]) as usize;
+    *pos += 4;
+
+    let tw_u = tw as usize;
+    let th_u = th as usize;
+    let sb_cols = tw_u.div_ceil(16);
+    let sb_rows = th_u.div_ceil(16);
+    let num_sbs = sb_cols * sb_rows;
+    if num_sbs < 16 && (nonzero_mask >> num_sbs) != 0 {
+        bail!("lossless residual nonzero_mask sets bits beyond {num_sbs} sub-blocks");
     }
-    let bitstream_len = u16::from_le_bytes([raw[*pos + 1], raw[*pos + 2]]) as usize;
-    *pos += 3;
+    if nonzero_mask == 0 && bitstream_len != 0 {
+        bail!("non-empty bitstream with zero nonzero_mask in lossless residual");
+    }
     if *pos + bitstream_len > raw.len() {
         bail!("unexpected EOF reading lossless residual payload");
     }
@@ -7567,17 +7682,42 @@ fn decode_lossless_residual_tile(
     let stride = fb_w as usize * 4;
     let channels = if has_alpha { 4usize } else { 3usize };
     let mut br = RiceBitReader::new(bitstream);
-    for py in 0..(th as usize) {
-        let row_off = (y0 as usize + py) * stride + (x0 as usize) * 4;
-        for px in 0..(tw as usize) {
-            let p = row_off + px * 4;
-            for c in 0..channels {
-                let u = br.read_rice(k)?;
-                let d = unzigzag_u8(u) as u8;
-                bgra_mut[p + c] = bgra_mut[p + c].wrapping_add(d);
-            }
-            if !has_alpha {
-                bgra_mut[p + 3] = 255;
+
+    for sby in 0..sb_rows {
+        let py0 = sby * 16;
+        let py1 = (py0 + 16).min(th_u);
+        for sbx in 0..sb_cols {
+            let sb_idx = sby * sb_cols + sbx;
+            let px0 = sbx * 16;
+            let px1 = (px0 + 16).min(tw_u);
+            if (nonzero_mask & (1u16 << sb_idx)) == 0 {
+                if !has_alpha {
+                    for py in py0..py1 {
+                        let row_off = (y0 as usize + py) * stride + (x0 as usize) * 4;
+                        for px in px0..px1 {
+                            bgra_mut[row_off + px * 4 + 3] = 255;
+                        }
+                    }
+                }
+            } else {
+                let k = br.read_bits(3)? as u8;
+                if k > 5 {
+                    bail!("invalid sub-block Rice parameter k={k} in lossless residual");
+                }
+                for py in py0..py1 {
+                    let row_off = (y0 as usize + py) * stride + (x0 as usize) * 4;
+                    for px in px0..px1 {
+                        let p = row_off + px * 4;
+                        for c in 0..channels {
+                            let u = br.read_rice(k)?;
+                            let d = unzigzag_u8(u) as u8;
+                            bgra_mut[p + c] = bgra_mut[p + c].wrapping_add(d);
+                        }
+                        if !has_alpha {
+                            bgra_mut[p + 3] = 255;
+                        }
+                    }
+                }
             }
         }
     }
@@ -11942,5 +12082,133 @@ mod tests {
                 assert_eq!(final_fb, f3);
             }
         }
+    }
+
+    #[test]
+    fn subblock_16x16_rice_and_lz4_fallback_beat_global_rice_and_reject_bad_headers() {
+        // 1. Mixed natural tile (3 exact-zero 16x16 quadrants + 1 textured quadrant with ±6 deltas):
+        //    16x16 sub-block Rice skips the 3 zero quadrants (`nonzero_mask` has 4 bits set out of 16).
+        {
+            let w = 64u32;
+            let mut cur = vec![0u8; 64 * 64 * 4];
+            for y in 0..64u32 {
+                for x in 0..64u32 {
+                    let i = ((y * 64 + x) * 4) as usize;
+                    cur[i] = ((x * 7 + y * 5) & 0xFF) as u8;
+                    cur[i + 1] = (((x * 11) ^ (y * 13)) & 0xFF) as u8;
+                    cur[i + 2] = ((x * 3 + y * 17) & 0xFF) as u8;
+                    cur[i + 3] = 255;
+                }
+            }
+            let mut rf = cur.clone();
+            // Perturb only top-left 32x32 (4 of the 16 sub-blocks) with ±6 error
+            for y in 0..32u32 {
+                for x in 0..32u32 {
+                    let i = ((y * 64 + x) * 4) as usize;
+                    rf[i] = rf[i].wrapping_add(((x + y) % 11) as u8).wrapping_sub(5);
+                }
+            }
+            let mut dec_buf = rf.clone();
+            let mut samples = Vec::new();
+            let mut cache = RowColorCache::new();
+            let mut tile_body = Vec::new();
+            write_lossless_refinement_tile(
+                &mut rf,
+                &cur,
+                w,
+                0,
+                0,
+                64,
+                64,
+                &mut cache,
+                &mut samples,
+                &mut tile_body,
+            );
+            assert_eq!(tile_body[0], MODE_LOSSLESS_RESIDUAL);
+            let mask = u16::from_le_bytes([tile_body[1], tile_body[2]]);
+            assert_eq!(mask.count_ones(), 4, "only 4 of 16 sub-blocks had non-zero deltas");
+            // Tile-global Rice would need >= 2100 B (~1152 B just for the 12 zero sub-blocks + ~1026 B for the 4 active sub-blocks)!
+            assert!(
+                tile_body.len() < 1150,
+                "expected 16x16 sub-block skip to stay < 1150 B (<55% of global Rice), got {} B",
+                tile_body.len()
+            );
+            let mut pos = 1usize;
+            decode_lossless_residual_tile(
+                &tile_body,
+                &mut pos,
+                false,
+                &mut dec_buf,
+                w,
+                0,
+                0,
+                64,
+                64,
+            )
+            .unwrap();
+            assert_eq!(pos, tile_body.len());
+            assert_eq!(dec_buf, cur);
+        }
+
+        // 2. DCT-ringing-polluted flat UI card (3 colors in `cur`, noisy ringing in `ref`):
+        //    LZ4-aware fallback estimator picks `MODE_PALETTE` instead of bloated Rice!
+        {
+            let mut cur = vec![0u8; 64 * 64 * 4];
+            let mut rf = vec![0u8; 64 * 64 * 4];
+            for y in 0..64u32 {
+                for x in 0..64u32 {
+                    let i = ((y * 64 + x) * 4) as usize;
+                    let c = if x == 0 || y == 0 {
+                        [0x3c, 0x3c, 0x3c, 255]
+                    } else if (8..24).contains(&y) && (8..40).contains(&x) {
+                        [0xd6, 0x9c, 0x56, 255]
+                    } else {
+                        [0x1e, 0x1e, 0x1e, 255]
+                    };
+                    cur[i..i + 4].copy_from_slice(&c);
+                    // Simulate ±4 DCT ringing noise everywhere in `rf`
+                    let ring = (((x * 13 + y * 7) % 9) as i8 - 4) as u8;
+                    rf[i] = c[0].wrapping_add(ring);
+                    rf[i + 1] = c[1].wrapping_sub(ring);
+                    rf[i + 2] = c[2].wrapping_add(ring / 2);
+                    rf[i + 3] = 255;
+                }
+            }
+            let mut samples = Vec::new();
+            let mut cache = RowColorCache::new();
+            let mut tile_body = Vec::new();
+            write_lossless_refinement_tile(
+                &mut rf,
+                &cur,
+                64,
+                0,
+                0,
+                64,
+                64,
+                &mut cache,
+                &mut samples,
+                &mut tile_body,
+            );
+            assert_eq!(
+                tile_body[0], MODE_PALETTE,
+                "ringing-polluted flat UI card should fall back to compact MODE_PALETTE"
+            );
+        }
+
+        // 3. Adversarial residual headers rejected cleanly.
+        let wrap = |w: u32, h: u32, body: &[u8]| -> Result<Vec<u8>> {
+            let mut raw = vec![PACKET_VERSION, FLAG_KEYFRAME, 80, 0];
+            raw.extend_from_slice(&1u32.to_le_bytes());
+            raw.extend_from_slice(&0u16.to_le_bytes());
+            raw.extend_from_slice(&0u16.to_le_bytes());
+            raw.extend_from_slice(body);
+            SmartTileDecoder::new().decode(w, h, &lz4_flex::compress_prepend_size(&raw))
+        };
+        // 3a. 20x20 partial tile has 2x2 = 4 sub-blocks -> bit 4 (0x0010) is out of range!
+        assert!(wrap(20, 20, &[MODE_LOSSLESS_RESIDUAL, 0x10, 0x00, 0x01, 0x00, 0x00]).is_err());
+        // 3b. nonzero_mask == 0 with non-zero bitstream_len
+        assert!(wrap(32, 32, &[MODE_LOSSLESS_RESIDUAL, 0x00, 0x00, 0x01, 0x00, 0x00]).is_err());
+        // 3c. sub-block Rice parameter k = 6 (top 3 bits 0b110 = 0xC0) > 5
+        assert!(wrap(16, 16, &[MODE_LOSSLESS_RESIDUAL, 0x01, 0x00, 0x01, 0x00, 0xC0]).is_err());
     }
 }
