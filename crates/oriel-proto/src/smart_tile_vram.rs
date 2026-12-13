@@ -45,6 +45,7 @@ pub const CMD_FLAG_INTRA_ONLY: u32 = 1 << 3;
 pub const CMD_FLAG_SCC: u32 = 1 << 4;
 
 pub const MV_RESULT_SKIP: u32 = 1 << 31;
+pub const MV_RESULT_NEAR_SKIP: u32 = 1 << 30;
 
 const SMART_TILE_VRAM_WGSL: &str = r#"
 const C1: i32 = 8034;
@@ -384,13 +385,18 @@ fn compute_scroll_summaries(
             ch = (ch ^ cv) * 16777619u;
         }
 
-        let seg_w = max(span >> 2u, 1u);
+        // Cover 4 independent vertical bands across [8%, 92%] of the window width so split-pane
+        // scrolling (left sidebar, center editor, or right chat panel) is detected cleanly.
+        let p_x_start = w / 12u;
+        let p_x_end = w - p_x_start;
+        let p_span = max(p_x_end - p_x_start, 1u);
+        let seg_w = max(p_span >> 2u, 1u);
         let p_step = max(seg_w >> 4u, 1u);
         var p_prof: u32 = 0u;
         var c_prof: u32 = 0u;
         for (var s = 0u; s < 4u; s = s + 1u) {
-            let sx0 = x_start + s * seg_w;
-            let sx1 = min(sx0 + seg_w, x_end);
+            let sx0 = p_x_start + s * seg_w;
+            let sx1 = min(sx0 + seg_w, p_x_end);
             var p_sum = 0u;
             var c_sum = 0u;
             var cnt = 0u;
@@ -628,7 +634,79 @@ fn prepare_vram_tile_mvs(
     }
     workgroupBarrier();
 
-    if (mv_in_bounds && atomicLoad(&wg_mv_diff) == 0u) {
+    let exact_skip = mv_in_bounds && atomicLoad(&wg_mv_diff) == 0u;
+    var near_skip = false;
+    if (mv_in_bounds && !exact_skip && !intra_only && is_opaque) {
+        let bx = lane & 7u;
+        let by = lane >> 3u;
+        let px0 = bx * 8u;
+        let py0 = by * 8u;
+        var blk_px = 0u;
+        var sum_db = 0;
+        var sum_dg = 0;
+        var sum_dr = 0;
+        var blk_mv_sad = 0u;
+        var blk_zero_sad = 0u;
+        var alpha_bad = 0u;
+        if (px0 < cmd.tw && py0 < cmd.th) {
+            let py_end = min(py0 + 8u, cmd.th);
+            let px_end = min(px0 + 8u, cmd.tw);
+            for (var py = py0; py < py_end; py = py + 1u) {
+                let s_row = (mv_sy + py) * fb_w + mv_sx;
+                let d_row = (cmd.y0 + py) * fb_w + cmd.x0;
+                for (var px = px0; px < px_end; px = px + 1u) {
+                    let cp = prep_cur_bgra[d_row + px];
+                    let sp = prep_prev_ref_bgra[s_row + px];
+                    let zp = prep_prev_ref_bgra[d_row + px];
+                    if ((cp >> 24u) != (sp >> 24u)) {
+                        alpha_bad = 1u;
+                    }
+                    let cb = i32(cp & 0xFFu);
+                    let cg = i32((cp >> 8u) & 0xFFu);
+                    let cr = i32((cp >> 16u) & 0xFFu);
+                    let db = cb - i32(sp & 0xFFu);
+                    let dg = cg - i32((sp >> 8u) & 0xFFu);
+                    let dr = cr - i32((sp >> 16u) & 0xFFu);
+                    sum_db = sum_db + db;
+                    sum_dg = sum_dg + dg;
+                    sum_dr = sum_dr + dr;
+                    blk_mv_sad = blk_mv_sad + u32(abs(db) + abs(dg) + abs(dr));
+                    blk_zero_sad = blk_zero_sad
+                        + u32(abs(cb - i32(zp & 0xFFu))
+                            + abs(cg - i32((zp >> 8u) & 0xFFu))
+                            + abs(cr - i32((zp >> 16u) & 0xFFu)));
+                    blk_px = blk_px + 1u;
+                }
+            }
+            let max_mean = i32(blk_px) * 14;
+            if (alpha_bad != 0u
+                || abs(sum_db) > max_mean
+                || abs(sum_dg) > max_mean
+                || abs(sum_dr) > max_mean)
+            {
+                atomicOr(&wg_mv_diff, 2u);
+            }
+        }
+        wg_sad_acc[lane] = blk_mv_sad;
+        wg_sad_acc2[lane] = blk_zero_sad;
+        workgroupBarrier();
+        for (var s = 32u; s > 0u; s = s >> 1u) {
+            if (lane < s) {
+                wg_sad_acc[lane] = wg_sad_acc[lane] + wg_sad_acc[lane + s];
+                wg_sad_acc2[lane] = wg_sad_acc2[lane] + wg_sad_acc2[lane + s];
+            }
+            workgroupBarrier();
+        }
+        let total_mv_sad = wg_sad_acc[0];
+        let total_zero_sad = wg_sad_acc2[0];
+        let total_px = cmd.tw * cmd.th;
+        near_skip = (atomicLoad(&wg_mv_diff) & 2u) == 0u
+            && total_mv_sad <= total_px * 36u
+            && total_mv_sad * 3u < total_zero_sad;
+        workgroupBarrier();
+    }
+
+    if (exact_skip || near_skip) {
         if (lane < cmd.th) {
             let s_base = (mv_sy + lane) * fb_w + mv_sx;
             let d_base = (cmd.y0 + lane) * fb_w + cmd.x0;
@@ -637,7 +715,7 @@ fn prepare_vram_tile_mvs(
             }
         }
         if (lane == 0u) {
-            prep_mv_results[cmd_idx] = 0x80000000u;
+            prep_mv_results[cmd_idx] = select(0x80000000u, 0xC0000000u, near_skip);
             if (is_gpu_lossy) {
                 prep_descs[cmd.batch_idx] = VramTileDesc(
                     cmd.x0, cmd.y0, cmd.tw, cmd.th,
@@ -3831,10 +3909,6 @@ fn unpack_prof(p: u32) -> [i32; 4] {
     ]
 }
 
-fn prof_sad(a: &[i32; 4], b: &[i32; 4]) -> i32 {
-    (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs() + (a[3] - b[3]).abs()
-}
-
 fn detect_1d_scroll_shift(summaries: &[u32], len: usize) -> Option<isize> {
     // 1. Exact hash vote pass
     let mut prev_map: HashMap<u32, usize> = HashMap::with_capacity(len);
@@ -3885,7 +3959,9 @@ fn detect_1d_scroll_shift(summaries: &[u32], len: usize) -> Option<isize> {
         }
     }
 
-    // 2. Fuzzy 4-segment luma profile SAD pass (smooth / fractional scrolling)
+    // 2. Fuzzy 4-band luma profile SAD pass (smooth / fractional & split-pane scrolling).
+    //    Evaluate each active band independently (plus the combined active set) so a stationary
+    //    splitter or an animating/streaming neighbor pane can never poison scroll detection.
     let max_fuzzy = (len / 3).min(240) as isize;
     let lo = (len / 8).max(16);
     let hi = len.saturating_sub(lo);
@@ -3893,98 +3969,213 @@ fn detect_1d_scroll_shift(summaries: &[u32], len: usize) -> Option<isize> {
         return None;
     }
 
-    let mut base_sad: i64 = 0;
-    let mut changed = 0usize;
+    let mut band_sad = [0i64; 4];
+    let mut band_changed = [0usize; 4];
     for i in (lo..hi).step_by(2) {
         let pp = unpack_prof(summaries[i * 4 + 2]);
         let cp = unpack_prof(summaries[i * 4 + 3]);
-        let d = prof_sad(&cp, &pp);
-        base_sad += d as i64;
-        if d > 6 {
-            changed += 1;
+        for s in 0..4 {
+            let d = (cp[s] - pp[s]).abs();
+            band_sad[s] += d as i64;
+            if d > 1 {
+                band_changed[s] += 1;
+            }
         }
     }
-    if changed < 16 || base_sad < 200 {
+
+    let mut combined_mask = 0u8;
+    let mut candidate_masks = [0u8; 5];
+    let mut num_cands = 0usize;
+    for s in 0..4 {
+        if band_changed[s] >= 10 && band_sad[s] >= 40 {
+            let bit = 1u8 << s;
+            combined_mask |= bit;
+            candidate_masks[num_cands] = bit;
+            num_cands += 1;
+        }
+    }
+    if combined_mask == 0 {
         return None;
     }
-
-    let mut best_d: isize = 0;
-    let mut best_sad: i64 = i64::MAX;
-    for d in (-max_fuzzy..=max_fuzzy).step_by(2) {
-        if d == 0 {
-            continue;
-        }
-        let mut sad = 0i64;
-        let mut cnt = 0i64;
-        for i in (lo..hi).step_by(4) {
-            let pi = i as isize - d;
-            if pi >= 0 && (pi as usize) < len {
-                let pp = unpack_prof(summaries[(pi as usize) * 4 + 2]);
-                let cp = unpack_prof(summaries[i * 4 + 3]);
-                sad += prof_sad(&cp, &pp) as i64;
-                cnt += 1;
-            }
-        }
-        if cnt > 0 {
-            let norm = sad * ((hi - lo) as i64 / 2) / cnt;
-            if norm < best_sad {
-                best_sad = norm;
-                best_d = d;
-            }
-        }
+    if combined_mask.count_ones() > 1 {
+        candidate_masks[num_cands] = combined_mask;
+        num_cands += 1;
     }
 
-    let center = best_d;
-    for d in (center - 2).max(-max_fuzzy)..=(center + 2).min(max_fuzzy) {
-        if d == 0 {
-            continue;
-        }
-        let mut sad = 0i64;
-        let mut cnt = 0i64;
-        for i in (lo..hi).step_by(2) {
-            let pi = i as isize - d;
-            if pi >= 0 && (pi as usize) < len {
-                let pp = unpack_prof(summaries[(pi as usize) * 4 + 2]);
-                let cp = unpack_prof(summaries[i * 4 + 3]);
-                sad += prof_sad(&cp, &pp) as i64;
-                cnt += 1;
+    let eval_mask = |active_mask: u8| -> Option<(isize, f64)> {
+        let mut base_sad: i64 = 0;
+        let mut max_band_changed = 0usize;
+        for s in 0..4 {
+            if (active_mask & (1u8 << s)) != 0 {
+                base_sad += band_sad[s];
+                max_band_changed = max_band_changed.max(band_changed[s]);
             }
         }
-        if cnt > 0 {
-            let norm = sad * ((hi - lo) as i64 / 2) / cnt;
-            if norm < best_sad {
-                best_sad = norm;
-                best_d = d;
-            }
+        if max_band_changed < 12 || base_sad < 60 {
+            return None;
         }
-    }
-
-    if best_d == 0 || best_sad * 100 > base_sad * 35 {
-        return None;
-    }
-
-    let mut best_run = 0usize;
-    let mut run = 0usize;
-    for i in 0..len {
-        let pi = i as isize - best_d;
-        let ok = if pi >= 0 && (pi as usize) < len {
-            let pp_s = unpack_prof(summaries[(pi as usize) * 4 + 2]);
-            let pp_z = unpack_prof(summaries[i * 4 + 2]);
-            let cp = unpack_prof(summaries[i * 4 + 3]);
-            let ds = prof_sad(&cp, &pp_s);
-            let dz = prof_sad(&cp, &pp_z);
-            ds <= 12 && (ds <= dz || dz <= 2)
-        } else {
-            false
+        let active_bands = active_mask.count_ones() as i32;
+        let prof_sad_masked = |a: &[i32; 4], b: &[i32; 4]| -> i32 {
+            let mut s = 0i32;
+            for k in 0..4 {
+                if (active_mask & (1u8 << k)) != 0 {
+                    s += (a[k] - b[k]).abs();
+                }
+            }
+            s
         };
-        if ok {
-            run += 1;
-            best_run = best_run.max(run);
+
+        let mut best_d: isize = 0;
+        let mut best_sad: i64 = i64::MAX;
+        for d in -max_fuzzy..=max_fuzzy {
+            if d == 0 {
+                continue;
+            }
+            let mut sad = 0i64;
+            let mut cnt = 0i64;
+            for i in (lo..hi).step_by(4) {
+                let pi = i as isize - d;
+                if pi >= 0 && (pi as usize) < len {
+                    let pp = unpack_prof(summaries[(pi as usize) * 4 + 2]);
+                    let cp = unpack_prof(summaries[i * 4 + 3]);
+                    sad += prof_sad_masked(&cp, &pp) as i64;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                let norm = sad * ((hi - lo) as i64 / 2) / cnt;
+                if norm < best_sad {
+                    best_sad = norm;
+                    best_d = d;
+                }
+            }
+        }
+
+        let center = best_d;
+        best_sad = i64::MAX;
+        for d in (center - 2).max(-max_fuzzy)..=(center + 2).min(max_fuzzy) {
+            if d == 0 {
+                continue;
+            }
+            let mut sad = 0i64;
+            let mut cnt = 0i64;
+            for i in lo..hi {
+                let pi = i as isize - d;
+                if pi >= 0 && (pi as usize) < len {
+                    let pp = unpack_prof(summaries[(pi as usize) * 4 + 2]);
+                    let cp = unpack_prof(summaries[i * 4 + 3]);
+                    sad += prof_sad_masked(&cp, &pp) as i64;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                let norm = sad * ((hi - lo) as i64 / 2) / cnt;
+                if norm < best_sad {
+                    best_sad = norm;
+                    best_d = d;
+                }
+            }
+        }
+
+        let subpel_prof_sad = |i: usize, d: isize| -> i32 {
+            let pi = i as isize - d;
+            let cp = unpack_prof(summaries[i * 4 + 3]);
+            let p0 = unpack_prof(summaries[(pi as usize) * 4 + 2]);
+            let p_prev =
+                unpack_prof(summaries[((pi - 1).clamp(0, (len - 1) as isize) as usize) * 4 + 2]);
+            let p_next =
+                unpack_prof(summaries[((pi + 1).clamp(0, (len - 1) as isize) as usize) * 4 + 2]);
+            let mut s_prev = 0i32;
+            let mut s_next = 0i32;
+            for k in 0..4 {
+                if (active_mask & (1u8 << k)) == 0 {
+                    continue;
+                }
+                let c = cp[k];
+                let lo0 = p0[k].min(p_prev[k]);
+                let hi0 = p0[k].max(p_prev[k]);
+                s_prev += if c < lo0 {
+                    lo0 - c
+                } else if c > hi0 {
+                    c - hi0
+                } else {
+                    0
+                };
+                let lo1 = p0[k].min(p_next[k]);
+                let hi1 = p0[k].max(p_next[k]);
+                s_next += if c < lo1 {
+                    lo1 - c
+                } else if c > hi1 {
+                    c - hi1
+                } else {
+                    0
+                };
+            }
+            s_prev.min(s_next)
+        };
+
+        let mut subpel_sad: i64 = 0;
+        let mut subpel_cnt: i64 = 0;
+        for i in (lo..hi).step_by(2) {
+            let pi = i as isize - best_d;
+            if pi >= 0 && (pi as usize) < len {
+                subpel_sad += subpel_prof_sad(i, best_d) as i64;
+                subpel_cnt += 1;
+            }
+        }
+        let eff_best_sad = if subpel_cnt > 0 {
+            best_sad.min(subpel_sad * ((hi - lo) as i64 / 2) / subpel_cnt)
         } else {
-            run = 0;
+            best_sad
+        };
+
+        if best_d == 0 || eff_best_sad * 100 > base_sad * 35 {
+            return None;
+        }
+
+        let row_ds_limit = active_bands * 5;
+        let mut best_run = 0usize;
+        let mut run = 0usize;
+        let mut gap = 0usize;
+        for i in 0..len {
+            let pi = i as isize - best_d;
+            let ok = if pi >= 0 && (pi as usize) < len {
+                let pp_z = unpack_prof(summaries[i * 4 + 2]);
+                let cp = unpack_prof(summaries[i * 4 + 3]);
+                let ds = subpel_prof_sad(i, best_d);
+                let dz = prof_sad_masked(&cp, &pp_z);
+                ds <= row_ds_limit && (ds <= dz || dz <= 2)
+            } else {
+                false
+            };
+            if ok {
+                run += 1;
+                gap = 0;
+                best_run = best_run.max(run);
+            } else {
+                gap += 1;
+                if gap > 2 {
+                    run = 0;
+                    gap = 0;
+                }
+            }
+        }
+        if best_run >= 64 {
+            Some((best_d, eff_best_sad as f64 / base_sad as f64))
+        } else {
+            None
+        }
+    };
+
+    let mut winner: Option<(isize, f64)> = None;
+    for &mask in &candidate_masks[..num_cands] {
+        if let Some((d, ratio)) = eval_mask(mask) {
+            if winner.is_none_or(|(_, best_r)| ratio < best_r) {
+                winner = Some((d, ratio));
+            }
         }
     }
-    if best_run >= 64 {
+    if let Some((best_d, _)) = winner {
         let _ = CopyRectOp {
             dst_x: 0,
             dst_y: 0,

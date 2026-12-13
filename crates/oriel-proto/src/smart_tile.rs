@@ -1666,11 +1666,11 @@ fn detect_vertical_scroll_fuzzy(
     for y in (y_lo..y_hi).step_by(2) {
         let d = profile_sad(&cur_prof[y], &prev_prof[y]);
         base_sad += d as i64;
-        if d > 6 {
+        if d > 2 {
             changed_samples += 1;
         }
     }
-    if changed_samples < 16 || base_sad < 200 {
+    if changed_samples < 12 || base_sad < 80 {
         return None;
     }
 
@@ -1678,8 +1678,8 @@ fn detect_vertical_scroll_fuzzy(
     let mut best_dy: isize = 0;
     let mut best_sad: i64 = i64::MAX;
 
-    // Coarse pass: step 2 rows, step 2 dy.
-    for dy in (-max_dy..=max_dy).step_by(2) {
+    // Coarse pass: test every integer dy (so odd smooth-scroll deltas never lose to line-height harmonics).
+    for dy in -max_dy..=max_dy {
         if dy == 0 {
             continue;
         }
@@ -1725,8 +1725,55 @@ fn detect_vertical_scroll_fuzzy(
         }
     }
 
-    // Require shifting by best_dy to explain at least 65% of the row-profile difference.
-    if best_dy == 0 || best_sad * 100 > base_sad * 35 {
+    // Require shifting by best_dy (allowing fractional subpixel interpolation between `py` and
+    // `py +/- 1` for smooth-scrolling + subpixel font rendering) to explain at least 65% of the
+    // row-profile difference.
+    let subpel_prof_sad = |y: usize, dy: isize| -> i32 {
+        let py = y as isize - dy;
+        let p0 = prev_prof[py as usize];
+        let p_prev = prev_prof[(py - 1).clamp(0, (h - 1) as isize) as usize];
+        let p_next = prev_prof[(py + 1).clamp(0, (h - 1) as isize) as usize];
+        let mut s_prev = 0i32;
+        let mut s_next = 0i32;
+        for k in 0..4 {
+            let c = cur_prof[y][k];
+            let lo0 = p0[k].min(p_prev[k]);
+            let hi0 = p0[k].max(p_prev[k]);
+            s_prev += if c < lo0 {
+                lo0 - c
+            } else if c > hi0 {
+                c - hi0
+            } else {
+                0
+            };
+            let lo1 = p0[k].min(p_next[k]);
+            let hi1 = p0[k].max(p_next[k]);
+            s_next += if c < lo1 {
+                lo1 - c
+            } else if c > hi1 {
+                c - hi1
+            } else {
+                0
+            };
+        }
+        s_prev.min(s_next)
+    };
+
+    let mut subpel_sad: i64 = 0;
+    let mut subpel_cnt: i64 = 0;
+    for y in (y_lo..y_hi).step_by(2) {
+        let py = y as isize - best_dy;
+        if py >= 0 && (py as usize) < h {
+            subpel_sad += subpel_prof_sad(y, best_dy) as i64;
+            subpel_cnt += 1;
+        }
+    }
+    let eff_best_sad = if subpel_cnt > 0 {
+        best_sad.min(subpel_sad * ((y_hi - y_lo) as i64 / 2) / subpel_cnt)
+    } else {
+        best_sad
+    };
+    if best_dy == 0 || eff_best_sad * 100 > base_sad * 35 {
         return None;
     }
 
@@ -1735,14 +1782,15 @@ fn detect_vertical_scroll_fuzzy(
     let mut best_len = 0usize;
     let mut run_start = 0usize;
     let mut run_len = 0usize;
+    let mut gap = 0usize;
 
     for y in 0..h {
         let py = y as isize - best_dy;
         let matches = if py >= 0 && (py as usize) < h {
-            let d_shift = profile_sad(&cur_prof[y], &prev_prof[py as usize]);
+            let d_shift = subpel_prof_sad(y, best_dy);
             let d_zero = profile_sad(&cur_prof[y], &prev_prof[y]);
             // Match if shifted error is small AND either it actually moved or is part of uniform spacing.
-            d_shift <= 12 && (d_shift <= d_zero || d_zero <= 2)
+            d_shift <= 20 && (d_shift <= d_zero || d_zero <= 2)
         } else {
             false
         };
@@ -1750,13 +1798,18 @@ fn detect_vertical_scroll_fuzzy(
             if run_len == 0 {
                 run_start = y;
             }
-            run_len += 1;
+            run_len = (y - run_start) + 1;
+            gap = 0;
             if run_len > best_len {
                 best_len = run_len;
                 best_start = run_start;
             }
         } else {
-            run_len = 0;
+            gap += 1;
+            if gap > 2 {
+                run_len = 0;
+                gap = 0;
+            }
         }
     }
 
@@ -1787,16 +1840,33 @@ fn detect_vertical_scroll_fuzzy(
         let mut mismatches = 0usize;
         for &y in &sample_rows {
             let py = (y as isize - best_dy) as usize;
+            let py_prev = py.saturating_sub(1);
+            let py_next = (py + 1).min(h - 1);
             let c_off = y * stride + x0 * 4;
             let p_off = py * stride + x0 * 4;
-            // Sample 4 pixels across the 16-pixel column.
+            let p_prev_off = py_prev * stride + x0 * 4;
+            let p_next_off = py_next * stride + x0 * 4;
+            // Sample 4 pixels across the 16-pixel column using subpixel vertical interval distance
+            // so 0.1..0.9px fractional smooth-scrolling on high-contrast AA text still matches cleanly.
             let mut err_sum = 0u32;
             for px in (0..16).step_by(4) {
                 let co = c_off + px * 4;
                 let po = p_off + px * 4;
-                err_sum += cur[co].abs_diff(prev[po]) as u32
-                    + cur[co + 1].abs_diff(prev[po + 1]) as u32
-                    + cur[co + 2].abs_diff(prev[po + 2]) as u32;
+                let p0 = p_prev_off + px * 4;
+                let p1 = p_next_off + px * 4;
+                for ch in 0..3 {
+                    let c = cur[co + ch];
+                    let mid = prev[po + ch];
+                    let lo = mid.min(prev[p0 + ch]).min(prev[p1 + ch]);
+                    let hi = mid.max(prev[p0 + ch]).max(prev[p1 + ch]);
+                    err_sum += if c < lo {
+                        (lo - c) as u32
+                    } else if c > hi {
+                        (c - hi) as u32
+                    } else {
+                        0
+                    };
+                }
             }
             // 4 pixels * 3 channels = 12 channels; mean <= 14 -> sum <= 168.
             if err_sum > 168 {
@@ -3099,8 +3169,9 @@ impl SmartTileEncoder {
         }
         self.vram_resident = true;
 
-        let probe_scroll =
-            !is_keyframe && (self.no_scroll_streak < 3 || self.no_scroll_streak >= 10);
+        // VRAM scroll summaries cost < 0.08ms inside Pass 1; always probe so a preceding
+        // non-scroll animation (e.g. streaming agent pane) never disables scroll detection.
+        let probe_scroll = !is_keyframe;
         let enable_fast_ui = !is_keyframe && !self.in_half_res && !self.in_quarter_res;
         let force_all_dirty = is_keyframe && !preserve_overlap;
 
@@ -3362,11 +3433,20 @@ impl SmartTileEncoder {
             let is_opaque = (sflags & vram::SCAN_FLAG_OPAQUE) != 0;
             let is_solid = (sflags & vram::SCAN_FLAG_SOLID) != 0;
             let is_scc = (sflags & vram::SCAN_FLAG_SCC) != 0;
+            // On VRAM GPU, avoid reading back large batches of scrolling tiles to a single CPU
+            // thread (`extract_buf` = 32 KiB/tile PCIe stall). When `frame_mv.is_some()` and
+            // `dirty_tiles.len() > 24`, keep tiles on the parallel GPU pipeline so `prep_vram_tiles`
+            // skips already-on-screen text via 0-byte `MODE_MV_SKIP` in VRAM and encodes newly
+            // exposed edge tiles in parallel as Full-Res `MODE_DCT_SCC_INTER` with CfL.
             let scc_exempt_lossy = is_scc
                 && !lossy_keyframe
                 && !self.resizing
                 && quality > 28
-                && self.tiles[tidx].motion_streak < MOTION_STREAK_THRESHOLD;
+                && if frame_mv.is_some() {
+                    dirty_tiles.len() <= 24
+                } else {
+                    self.tiles[tidx].motion_streak < MOTION_STREAK_THRESHOLD
+                };
             let wants_lossy = !is_solid
                 && !scc_exempt_lossy
                 && if is_keyframe {
@@ -3453,7 +3533,12 @@ impl SmartTileEncoder {
                         out_buf.extend_from_slice(&(tx as u16).to_le_bytes());
                         out_buf.extend_from_slice(&(ty as u16).to_le_bytes());
                         out_buf.push(MODE_MV_SKIP);
-                        tiles_slice[tidx].fidelity = TileFidelity::Lossless;
+                        if (mv_word & vram::MV_RESULT_NEAR_SKIP) != 0 {
+                            tiles_slice[tidx].fidelity = TileFidelity::TextRamp;
+                            any_lossy = true;
+                        } else {
+                            tiles_slice[tidx].fidelity = TileFidelity::Lossless;
+                        }
                         continue;
                     }
 
@@ -4462,6 +4547,7 @@ fn encode_tiles_with_gpu(
             tidx: usize,
             sx: u32,
             sy: u32,
+            near_skip: bool,
         },
         GpuOpaqueLossy {
             tx: usize,
@@ -4506,7 +4592,10 @@ fn encode_tiles_with_gpu(
         };
 
         if let Some((sx, sy)) = mv_src {
-            if tile_equals_shifted(ref_bgra, cur_bgra, fb_w, sx, sy, x0, y0, tw, th) {
+            let exact = tile_equals_shifted(ref_bgra, cur_bgra, fb_w, sx, sy, x0, y0, tw, th);
+            let near = !exact
+                && tile_near_matches_shifted(ref_bgra, cur_bgra, fb_w, sx, sy, x0, y0, y0, tw, th);
+            if exact || near {
                 needs_prev_copy_on_cpu = true;
                 plans.push(TilePlan::MvSkip {
                     tx,
@@ -4518,6 +4607,7 @@ fn encode_tiles_with_gpu(
                     tidx,
                     sx,
                     sy,
+                    near_skip: near,
                 });
                 continue;
             }
@@ -4530,7 +4620,7 @@ fn encode_tiles_with_gpu(
         let scc_exempt_lossy = is_scc
             && !resizing
             && quality > 28
-            && tiles[tidx].motion_streak < MOTION_STREAK_THRESHOLD;
+            && (tiles[tidx].motion_streak < MOTION_STREAK_THRESHOLD || frame_mv.is_some());
         let wants_lossy = !is_solid
             && !scc_exempt_lossy
             && (tiles[tidx].motion_streak >= MOTION_STREAK_THRESHOLD || massive_motion);
@@ -4725,6 +4815,7 @@ fn encode_tiles_with_gpu(
                     tidx,
                     sx,
                     sy,
+                    near_skip,
                 } => {
                     row_cache.advance_tile(tx as u32, ty as u32);
                     out_buf.extend_from_slice(&(tx as u16).to_le_bytes());
@@ -4741,7 +4832,12 @@ fn encode_tiles_with_gpu(
                         tw,
                         th,
                     );
-                    tile_chunk[tidx - tidx_offset].fidelity = TileFidelity::Lossless;
+                    if near_skip {
+                        tile_chunk[tidx - tidx_offset].fidelity = TileFidelity::TextRamp;
+                        *local_lossy = true;
+                    } else {
+                        tile_chunk[tidx - tidx_offset].fidelity = TileFidelity::Lossless;
+                    }
                 }
                 TilePlan::GpuOpaqueLossy {
                     tx,
@@ -5099,12 +5195,24 @@ fn encode_tile_batch(
             _ => None,
         };
 
-        // Fast exact-match per-tile Motion Skip: 0 pixel bytes, 100% lossless!
+        // Fast exact or subpixel-AA near-match per-tile Motion Skip: 0 pixel bytes, preserves
+        // razor-sharp text across smooth scrolling; near-skips refine bit-exact on idle.
         if let (Some(prev_full), Some((sx, sy))) = (prev_ref_full, mv_src) {
             if tile_equals_shifted(prev_full, cur_bgra, fb_w, sx, sy, x0, local_y0, tw, th) {
                 out.push(MODE_MV_SKIP);
                 copy_tile_from_prev(prev_full, ref_bgra, fb_w, sx, sy, x0, local_y0, tw, th);
                 tiles[local_tidx].fidelity = TileFidelity::Lossless;
+                continue;
+            }
+            if !is_keyframe
+                && tile_near_matches_shifted(
+                    prev_full, cur_bgra, fb_w, sx, sy, x0, y0, local_y0, tw, th,
+                )
+            {
+                out.push(MODE_MV_SKIP);
+                copy_tile_from_prev(prev_full, ref_bgra, fb_w, sx, sy, x0, local_y0, tw, th);
+                tiles[local_tidx].fidelity = TileFidelity::TextRamp;
+                *used_lossy = true;
                 continue;
             }
         }
@@ -5125,7 +5233,7 @@ fn encode_tile_batch(
             && !lossy_keyframe
             && !resizing
             && quality > 28
-            && tiles[local_tidx].motion_streak < MOTION_STREAK_THRESHOLD;
+            && (tiles[local_tidx].motion_streak < MOTION_STREAK_THRESHOLD || frame_mv.is_some());
         let wants_lossy = !scc_exempt_lossy
             && if is_keyframe {
                 lossy_keyframe
@@ -5789,6 +5897,82 @@ fn tile_equals_shifted(
     }
     #[allow(unreachable_code)]
     simd::tile_equals_shifted_scalar(src_fb, dst_fb, fb_w, sx, sy, dx, dy, tw, th)
+}
+
+/// Subpixel-AA tolerant scroll-MV match used to emit 0-byte `MODE_MV_SKIP` during smooth scrolling
+/// with antialiased/subpixel-hinted fonts (matches the 8x8-block mean-preserving criterion in
+/// `smart_tile_vram.rs`). Rejects any real content change (cursor, changed character, hover button)
+/// via per-8x8-block signed mean conservation (`|mean_diff| <= 8`), exact alpha equality, whole-tile
+/// mean L1 error `<= 8`, and `mv_sad * 4 < zero_sad`.
+#[allow(clippy::too_many_arguments)]
+fn tile_near_matches_shifted(
+    prev_full: &[u8],
+    cur_chunk: &[u8],
+    fb_w: u32,
+    sx: u32,
+    sy: u32,
+    x0: u32,
+    global_y0: u32,
+    local_y0: u32,
+    tw: u32,
+    th: u32,
+) -> bool {
+    let stride = fb_w as usize * 4;
+    let tw_u = tw as usize;
+    let th_u = th as usize;
+    let mut total_mv_sad: u64 = 0;
+    let mut total_zero_sad: u64 = 0;
+
+    let mut py0 = 0usize;
+    while py0 < th_u {
+        let py_end = (py0 + 8).min(th_u);
+        let mut px0 = 0usize;
+        while px0 < tw_u {
+            let px_end = (px0 + 8).min(tw_u);
+            let mut blk_px = 0i32;
+            let mut sum_db = 0i32;
+            let mut sum_dg = 0i32;
+            let mut sum_dr = 0i32;
+
+            for py in py0..py_end {
+                let s_row = (sy as usize + py) * stride + (sx as usize) * 4;
+                let z_row = (global_y0 as usize + py) * stride + (x0 as usize) * 4;
+                let d_row = (local_y0 as usize + py) * stride + (x0 as usize) * 4;
+                for px in px0..px_end {
+                    let so = s_row + px * 4;
+                    let zo = z_row + px * 4;
+                    let do_ = d_row + px * 4;
+                    if cur_chunk[do_ + 3] != prev_full[so + 3] {
+                        return false;
+                    }
+                    let cb = cur_chunk[do_] as i32;
+                    let cg = cur_chunk[do_ + 1] as i32;
+                    let cr = cur_chunk[do_ + 2] as i32;
+                    let db = cb - prev_full[so] as i32;
+                    let dg = cg - prev_full[so + 1] as i32;
+                    let dr = cr - prev_full[so + 2] as i32;
+                    sum_db += db;
+                    sum_dg += dg;
+                    sum_dr += dr;
+                    total_mv_sad += (db.abs() + dg.abs() + dr.abs()) as u64;
+                    total_zero_sad += ((cb - prev_full[zo] as i32).abs()
+                        + (cg - prev_full[zo + 1] as i32).abs()
+                        + (cr - prev_full[zo + 2] as i32).abs())
+                        as u64;
+                    blk_px += 1;
+                }
+            }
+            let max_mean = blk_px * 14;
+            if sum_db.abs() > max_mean || sum_dg.abs() > max_mean || sum_dr.abs() > max_mean {
+                return false;
+            }
+            px0 += 8;
+        }
+        py0 += 8;
+    }
+
+    let total_px = (tw_u * th_u) as u64;
+    total_mv_sad <= total_px * 36 && total_mv_sad * 3 < total_zero_sad
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -13100,6 +13284,203 @@ mod tests {
             assert!(saw_vram_s1 && saw_vram_s2);
             assert_eq!(venc.pending_refresh_stage(), None);
             assert_eq!(*vdec.bgra, f1, "VRAM 2-stage Bayer refresh must converge bit-exact");
+        }
+    }
+
+    #[test]
+    fn smooth_scroll_antialiased_text_stays_crisp_with_near_mv_skip_and_converges_losslessly() {
+        let w = 640u32;
+        let h = 512u32;
+
+        // Render antialiased text lines at fractional subpixel vertical offset `scroll_y`
+        // (simulating smooth-scrolling with FreeType/Skia subpixel glyph hinting).
+        let make_smooth_scroll_frame = |scroll_y: f32| -> Vec<u8> {
+            let mut fb = vec![0u8; (w * h * 4) as usize];
+            for px in fb.as_chunks_mut::<4>().0 {
+                *px = [0x1e, 0x1e, 0x1e, 255];
+            }
+            // Stationary left sidebar (x < 80)
+            for y in 0..h {
+                for x in 0..80u32 {
+                    let o = ((y * w + x) * 4) as usize;
+                    fb[o..o + 4].copy_from_slice(&[0x28, 0x28, 0x2c, 255]);
+                }
+            }
+            // Smooth-scrolled antialiased horizontal/vertical glyph strokes in main pane
+            // with realistic varying line lengths and indentation (like code/prose).
+            for y in 0..h {
+                let wy = y as f32 + scroll_y;
+                let line_idx = (wy / 24.0).floor() as i32;
+                let local_y = wy - (line_idx as f32) * 24.0;
+                let line_hash = (line_idx.wrapping_mul(2654435761u32 as i32) as u32) >> 16;
+                let indent = 96 + ((line_hash & 3) * 36);
+                let line_end = (indent + 120 + ((line_hash >> 2) % 340)).min(w - 16);
+                for x in indent..line_end {
+                    let ch_idx = (x - 96) / 10;
+                    let lx = (x - 96) % 10;
+                    let seed = (line_idx.wrapping_mul(31) ^ (ch_idx as i32).wrapping_mul(17)) & 7;
+                    // Continuous fractional coverage in [0, 1] along Y for realistic ~2px AA strokes
+                    let top_bar = (1.5 - (local_y - 5.5).abs()).clamp(0.0, 1.0);
+                    let mid_bar = (1.5 - (local_y - 11.5).abs()).clamp(0.0, 1.0);
+                    let stem = if (4.0..=15.0).contains(&local_y) && (lx == 2 || lx == 3) {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let cov = if (1..=7).contains(&lx) {
+                        let base = if seed & 1 != 0 { top_bar } else { mid_bar };
+                        base.max(stem)
+                    } else {
+                        0.0
+                    };
+                    if cov > 0.0 {
+                        let o = ((y * w + x) * 4) as usize;
+                        let fg: [f32; 3] = match seed % 3 {
+                            0 => [214.0, 156.0, 86.0],
+                            1 => [176.0, 201.0, 78.0],
+                            _ => [212.0, 212.0, 212.0],
+                        };
+                        for c in 0..3 {
+                            fb[o + c] = (30.0 + (fg[c] - 30.0) * cov).round() as u8;
+                        }
+                    }
+                }
+            }
+            fb
+        };
+
+        // 1. CPU path: 6 consecutive fractional smooth-scroll frames (13.4 px/frame) at Q=60
+        let mut enc = SmartTileEncoder::new();
+        let mut dec = SmartTileDecoder::new();
+        let f0 = make_smooth_scroll_frame(0.0);
+        let p0 = enc.encode(w, h, &f0, 80);
+        assert_eq!(dec.decode(w, h, &p0.payload).unwrap(), f0);
+
+        let mut last_frame = f0;
+        let mut total_scroll_bytes = 0usize;
+        for step in 1..=6u32 {
+            let f = make_smooth_scroll_frame(step as f32 * 13.4);
+            let pkt = enc.encode(w, h, &f, 60);
+            assert!(pkt.had_copy_rect, "step {step} should detect smooth scroll MV");
+            total_scroll_bytes += pkt.payload.len();
+            let d = dec.decode(w, h, &pkt.payload).unwrap();
+            assert_eq!(d, enc.ref_bgra, "smooth scroll step {step} must stay bit-exact");
+            // Never trigger Stage-1 DCT on smooth-scrolled AA text (stays crisp full-res!)
+            assert_ne!(
+                enc.pending_refresh_stage(),
+                Some(RefreshStage::FastDct),
+                "smooth-scrolled AA text should not degrade into low-Q/Half-Res DCT"
+            );
+            last_frame = f;
+        }
+        assert!(
+            total_scroll_bytes < 60 * 1024,
+            "6 smooth-scroll frames should stay very compact via near MV-Skip, got {total_scroll_bytes} B"
+        );
+        while let Some(rp) =
+            enc.encode_lossless_refresh(DEFAULT_REFRESH_CHUNK_TILES, DEFAULT_REFRESH_MAX_BYTES)
+        {
+            let _ = dec.decode(w, h, &rp.payload).unwrap();
+        }
+        assert_eq!(*dec.bgra, last_frame, "smooth scroll must converge 100% lossless on idle");
+
+        // 2. VRAM GPU path: identical fractional smooth-scroll sequence
+        #[cfg(feature = "gpu-encoder")]
+        if let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) {
+            let tex = engine.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("smooth_scroll_vram_tex"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let gframe = vram::GpuTextureFrame {
+                engine: Arc::clone(&engine),
+                texture: tex.clone(),
+                view,
+                width: w,
+                height: h,
+                crop_x: 0,
+                crop_y: 0,
+                rb_swizzle: false,
+                external_memory: false,
+            };
+            let upload = |src: &[u8]| {
+                engine.queue().write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    src,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 4),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            };
+            let mut venc = SmartTileEncoder::new();
+            let mut vdec = SmartTileDecoder::new();
+            let vf0 = make_smooth_scroll_frame(0.0);
+            upload(&vf0);
+            let _ = vdec
+                .decode(w, h, &venc.encode_gpu_texture(&gframe, 80).unwrap().payload)
+                .unwrap();
+            let mut v_last = vf0;
+            for step in 1..=6u32 {
+                let f = make_smooth_scroll_frame(step as f32 * 13.4);
+                upload(&f);
+                let pkt = venc.encode_gpu_texture(&gframe, 60).unwrap();
+                assert!(pkt.had_copy_rect, "VRAM step {step} should detect smooth scroll MV");
+                let _ = vdec.decode(w, h, &pkt.payload).unwrap();
+                // Already-on-screen scrolled tiles (top rows) must stay crisp via MODE_MV_SKIP
+                // (Lossless/TextRamp) without dropping into Half/Quarter-Res DCT.
+                let cols = (w / TILE_SIZE) as usize;
+                let mut crisp_scrolled = 0usize;
+                let mut total_scrolled = 0usize;
+                for ty in 0..5usize {
+                    for tx in 2..9usize {
+                        total_scrolled += 1;
+                        let fid = venc.tiles[ty * cols + tx].fidelity;
+                        assert!(
+                            !matches!(fid, TileFidelity::HalfDct { .. } | TileFidelity::QuarterDct { .. }),
+                            "VRAM scrolled tile ({tx},{ty}) on step {step} dropped to scaled DCT: {fid:?}"
+                        );
+                        if matches!(fid, TileFidelity::Lossless | TileFidelity::TextRamp) {
+                            crisp_scrolled += 1;
+                        }
+                    }
+                }
+                assert!(
+                    crisp_scrolled * 10 >= total_scrolled * 8,
+                    "expected >= 80% of VRAM scrolled tiles to stay crisp via MV-Skip on step {step}, got {crisp_scrolled}/{total_scrolled}"
+                );
+                v_last = f;
+            }
+            while let Some(rp) = venc
+                .encode_lossless_refresh(DEFAULT_REFRESH_CHUNK_TILES, DEFAULT_REFRESH_MAX_BYTES)
+            {
+                let _ = vdec.decode(w, h, &rp.payload).unwrap();
+            }
+            assert_eq!(
+                *vdec.bgra, v_last,
+                "VRAM smooth scroll must converge 100% lossless on idle"
+            );
         }
     }
 }

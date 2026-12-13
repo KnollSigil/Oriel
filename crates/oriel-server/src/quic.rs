@@ -2698,11 +2698,11 @@ async fn run_window_video_pipeline(
             encoder = Some(enc);
             if next_stage.is_none() {
                 refining_stage = None;
-                quality_ceiling = quality_ceiling.saturating_add(6).min(MAX_QUALITY);
+                quality_ceiling = quality_ceiling.saturating_add(12).min(MAX_QUALITY);
                 if !experienced_backpressure
                     && last_congestion.is_none_or(|t| t.elapsed() >= CONGESTION_COOLDOWN)
                 {
-                    quality = quality.saturating_add(4).min(quality_ceiling);
+                    quality = quality.saturating_add(20).min(quality_ceiling);
                 }
             } else if next_stage != refining_stage {
                 // Stage 1 finished; wait until `IDLE_REFRESH_DELAY` before Stage 2 lossless lock-in.
@@ -2720,6 +2720,17 @@ async fn run_window_video_pipeline(
             let Some(raw) = latest_frame.lock().unwrap().take() else {
                 continue;
             };
+            // If the window was idle for >= 1.5s without recent congestion, restore quality so a
+            // past burst never leaves the window stuck in low-quality mode.
+            const IDLE_QUALITY_RESET: Duration = Duration::from_millis(1500);
+            if last_motion_frame_at.elapsed() >= IDLE_QUALITY_RESET
+                && last_congestion.is_none_or(|t| t.elapsed() >= IDLE_QUALITY_RESET)
+            {
+                quality_ceiling = MAX_QUALITY;
+                quality = quality.max(76).min(quality_ceiling);
+                clean_lossy_streak = 0;
+                backpressure_streak = 0;
+            }
             last_motion_frame_at = Instant::now();
             last_pts_ns = pts_ns;
             let logical_width = raw.logical_width;
