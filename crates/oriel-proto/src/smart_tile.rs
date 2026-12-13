@@ -3355,7 +3355,7 @@ impl SmartTileEncoder {
         let mut cmds = Vec::with_capacity(dirty_tile_count);
         let mut num_lossy_opaque = 0usize;
         let mut num_extract = 0usize;
-        let mut any_scc_fullres = false;
+        let mut next_q_word_offset = 0u32;
         for (i, &(_tx, _ty, x0, y0, tw, th, tidx, sflags, _solid_px)) in
             dirty_tiles.iter().enumerate()
         {
@@ -3394,19 +3394,19 @@ impl SmartTileEncoder {
                 cflags |= vram::CMD_FLAG_SCC;
             }
 
-            let (batch_idx, extract_idx) = if wants_lossy && is_opaque {
-                if is_scc && scale == 2 {
-                    any_scc_fullres = true;
-                }
+            let (batch_idx, extract_idx, q_word_offset) = if wants_lossy && is_opaque {
+                let eff_scale = if is_scc && scale <= 2 { 1 } else { scale };
+                let q_off = next_q_word_offset;
+                next_q_word_offset += vram::qblocks_words_per_tile(eff_scale) as u32;
                 let b = num_lossy_opaque as u32;
                 num_lossy_opaque += 1;
-                (b, u32::MAX)
+                (b, u32::MAX, q_off)
             } else if !wants_lossy && is_solid {
-                (u32::MAX, u32::MAX)
+                (u32::MAX, u32::MAX, 0)
             } else {
                 let e = num_extract as u32;
                 num_extract += 1;
-                (u32::MAX, e)
+                (u32::MAX, e, 0)
             };
 
             cmds.push(vram::VramTileCmd {
@@ -3417,7 +3417,7 @@ impl SmartTileEncoder {
                 flags: cflags,
                 batch_idx,
                 extract_idx,
-                _pad: 0,
+                q_word_offset,
             });
         }
 
@@ -3467,10 +3467,7 @@ impl SmartTileEncoder {
                         out_buf.extend_from_slice(&(tx as u16).to_le_bytes());
                         out_buf.extend_from_slice(&(ty as u16).to_le_bytes());
 
-                        let batch_idx = cmd.batch_idx as usize;
-                        let q_words =
-                            vram::qblocks_words_per_tile(if any_scc_fullres { 1 } else { scale });
-                        let q_tile_base = batch_idx * q_words;
+                        let q_tile_base = cmd.q_word_offset as usize;
                         let q_hdr = qblocks_flat[q_tile_base] as u32;
                         let use_inter = (q_hdr & 1) != 0;
                         let is_scc_dct = (q_hdr & 2) != 0;
@@ -3785,6 +3782,7 @@ impl SmartTileEncoder {
             let mut cmds = Vec::with_capacity(candidates.len());
             let mut num_lossy_opaque = 0usize;
             let mut num_extract = 0usize;
+            let mut next_q_word_offset = 0u32;
             for &(_tx, _ty, x0, y0, tw, th, tidx) in &candidates {
                 let sflags = vram_state.scan_flags(tidx);
                 let is_opaque = (sflags & vram::SCAN_FLAG_OPAQUE) != 0;
@@ -3797,14 +3795,16 @@ impl SmartTileEncoder {
                 if is_scc {
                     cflags |= vram::CMD_FLAG_SCC;
                 }
-                let (batch_idx, extract_idx) = if is_opaque {
+                let (batch_idx, extract_idx, q_word_offset) = if is_opaque {
+                    let q_off = next_q_word_offset;
+                    next_q_word_offset += vram::qblocks_words_per_tile(1) as u32;
                     let b = num_lossy_opaque as u32;
                     num_lossy_opaque += 1;
-                    (b, u32::MAX)
+                    (b, u32::MAX, q_off)
                 } else {
                     let e = num_extract as u32;
                     num_extract += 1;
-                    (u32::MAX, e)
+                    (u32::MAX, e, 0)
                 };
                 cmds.push(vram::VramTileCmd {
                     x0,
@@ -3814,7 +3814,7 @@ impl SmartTileEncoder {
                     flags: cflags,
                     batch_idx,
                     extract_idx,
-                    _pad: 0,
+                    q_word_offset,
                 });
             }
 
@@ -3842,7 +3842,6 @@ impl SmartTileEncoder {
                 &luma_q,
                 &chroma_q,
                 |_mv_res, qblocks_flat, extract_bytes| {
-                    let q_words = vram::qblocks_words_per_tile(1);
                     for (cmd_idx, &(tx, ty, x0, y0, tw, th, tidx)) in candidates.iter().enumerate()
                     {
                         let cmd = cmds[cmd_idx];
@@ -3852,8 +3851,7 @@ impl SmartTileEncoder {
                         out_buf.extend_from_slice(&(ty as u16).to_le_bytes());
 
                         if is_opaque {
-                            let batch_idx = cmd.batch_idx as usize;
-                            let q_tile_base = batch_idx * q_words;
+                            let q_tile_base = cmd.q_word_offset as usize;
                             let q_hdr = qblocks_flat[q_tile_base] as u32;
                             let use_inter = (q_hdr & 1) != 0;
                             let is_scc_dct = (q_hdr & 2) != 0;

@@ -486,7 +486,7 @@ struct VramTileCmd {
     flags: u32,
     batch_idx: u32,
     extract_idx: u32,
-    _pad: u32,
+    q_word_offset: u32,
 }
 
 struct VramTileDesc {
@@ -824,7 +824,7 @@ fn prepare_vram_tile_mvs(
             let scc_dct_bit = select(0u, 2u, is_scc && prep_params.scale <= 2u);
             prep_descs[cmd.batch_idx] = VramTileDesc(
                 cmd.x0, cmd.y0, cmd.tw, cmd.th,
-                pred_x_h, pred_y_h, pred_from_prev, select(1u, 0u, intra_only) | scc_dct_bit,
+                pred_x_h, pred_y_h, pred_from_prev | (cmd.q_word_offset << 1u), select(1u, 0u, intra_only) | scc_dct_bit,
             );
         }
     }
@@ -979,9 +979,10 @@ fn encode_vram_tiles_batch(
         return;
     }
     let lane = lid.x;
+    let pred_from_prev = desc.pred_from_prev & 1u;
+    let qout_tile_base = desc.pred_from_prev >> 1u;
     let fb_w = vtb_params.fb_w;
     let raw_scale = vtb_params.scale & 0xFFu;
-    let qstride_override = vtb_params.scale >> 8u;
     let is_scc_dct = (raw_scale <= 2u) && ((desc.use_inter & 2u) != 0u);
     let scale = select(raw_scale, 1u, is_scc_dct);
     let max_x = desc.tw - 1u;
@@ -1027,10 +1028,10 @@ fn encode_vram_tiles_batch(
             let cb_cur = (rgb_to_cb(r00, g00, b00) + rgb_to_cb(r01, g01, b01) + rgb_to_cb(r10, g10, b10) + rgb_to_cb(r11, g11, b11) + 2) >> 2u;
             let cr_cur = (rgb_to_cr(r00, g00, b00) + rgb_to_cr(r01, g01, b01) + rgb_to_cr(r10, g10, b10) + rgb_to_cr(r11, g11, b11) + 2) >> 2u;
 
-            let rgb00 = vsample_pred_rgb_hpel(base_sx, base_sy, px0, py0, max_x, max_y, hx, hy, fb_w, desc.pred_from_prev);
-            let rgb01 = vsample_pred_rgb_hpel(base_sx, base_sy, px1, py0, max_x, max_y, hx, hy, fb_w, desc.pred_from_prev);
-            let rgb10 = vsample_pred_rgb_hpel(base_sx, base_sy, px0, py1, max_x, max_y, hx, hy, fb_w, desc.pred_from_prev);
-            let rgb11 = vsample_pred_rgb_hpel(base_sx, base_sy, px1, py1, max_x, max_y, hx, hy, fb_w, desc.pred_from_prev);
+            let rgb00 = vsample_pred_rgb_hpel(base_sx, base_sy, px0, py0, max_x, max_y, hx, hy, fb_w, pred_from_prev);
+            let rgb01 = vsample_pred_rgb_hpel(base_sx, base_sy, px1, py0, max_x, max_y, hx, hy, fb_w, pred_from_prev);
+            let rgb10 = vsample_pred_rgb_hpel(base_sx, base_sy, px0, py1, max_x, max_y, hx, hy, fb_w, pred_from_prev);
+            let rgb11 = vsample_pred_rgb_hpel(base_sx, base_sy, px1, py1, max_x, max_y, hx, hy, fb_w, pred_from_prev);
 
             let ry00 = rgb_to_y(rgb00.x, rgb00.y, rgb00.z);
             let ry01 = rgb_to_y(rgb01.x, rgb01.y, rgb01.z);
@@ -1072,10 +1073,10 @@ fn encode_vram_tiles_batch(
             let ccb_v = rgb_to_cb(cr, cg, cb);
             let ccr_v = rgb_to_cr(cr, cg, cb);
 
-            let r00 = read_pred_px((base_sy + oy0) * fb_w + (base_sx + ox0), desc.pred_from_prev);
-            let r01 = read_pred_px((base_sy + oy0) * fb_w + (base_sx + ox1), desc.pred_from_prev);
-            let r10 = read_pred_px((base_sy + oy1) * fb_w + (base_sx + ox0), desc.pred_from_prev);
-            let r11 = read_pred_px((base_sy + oy1) * fb_w + (base_sx + ox1), desc.pred_from_prev);
+            let r00 = read_pred_px((base_sy + oy0) * fb_w + (base_sx + ox0), pred_from_prev);
+            let r01 = read_pred_px((base_sy + oy0) * fb_w + (base_sx + ox1), pred_from_prev);
+            let r10 = read_pred_px((base_sy + oy1) * fb_w + (base_sx + ox0), pred_from_prev);
+            let r11 = read_pred_px((base_sy + oy1) * fb_w + (base_sx + ox1), pred_from_prev);
             let rb = (i32(r00 & 0xFFu) + i32(r01 & 0xFFu) + i32(r10 & 0xFFu) + i32(r11 & 0xFFu) + 2) >> 2u;
             let rg = (i32((r00 >> 8u) & 0xFFu) + i32((r01 >> 8u) & 0xFFu) + i32((r10 >> 8u) & 0xFFu) + i32((r11 >> 8u) & 0xFFu) + 2) >> 2u;
             let rr = (i32((r00 >> 16u) & 0xFFu) + i32((r01 >> 16u) & 0xFFu) + i32((r10 >> 16u) & 0xFFu) + i32((r11 >> 16u) & 0xFFu) + 2) >> 2u;
@@ -1100,7 +1101,7 @@ fn encode_vram_tiles_batch(
                 for (var dx = 0u; dx < 4u; dx = dx + 1u) {
                     let ox = min(qx_p * 4u + dx, max_x);
                     let cp = vtb_cur_bgra[(desc.y0 + oy) * fb_w + (desc.x0 + ox)];
-                    let rp = read_pred_px((base_sy + oy) * fb_w + (base_sx + ox), desc.pred_from_prev);
+                    let rp = read_pred_px((base_sy + oy) * fb_w + (base_sx + ox), pred_from_prev);
                     csb = csb + i32(cp & 0xFFu); csg = csg + i32((cp >> 8u) & 0xFFu); csr = csr + i32((cp >> 16u) & 0xFFu);
                     rsb = rsb + i32(rp & 0xFFu); rsg = rsg + i32((rp >> 8u) & 0xFFu); rsr = rsr + i32((rp >> 16u) & 0xFFu);
                 }
@@ -1220,9 +1221,6 @@ fn encode_vram_tiles_batch(
     let num_chroma = chroma_bx * chroma_by;
     let total_active_blocks = num_luma + 2u * num_chroma;
 
-    let default_qstride = select(select(3073u, 769u, scale == 2u), 193u, scale == 4u);
-    let tile_qstride = select(default_qstride, qstride_override, qstride_override != 0u);
-    let qout_tile_base = tidx * tile_qstride;
     if (lane == 0u) {
         vtb_qblocks[qout_tile_base] = select(0, 1, is_inter);
     }
@@ -1867,7 +1865,7 @@ pub struct VramTileCmd {
     pub flags: u32,
     pub batch_idx: u32,
     pub extract_idx: u32,
-    pub _pad: u32,
+    pub q_word_offset: u32,
 }
 
 #[repr(C)]
@@ -3205,13 +3203,18 @@ impl VramWindowState {
             self.cmd_capacity = cap;
         }
 
-        let any_scc_fullres = scale == 2
-            && cmds.iter().any(|c| {
-                (c.flags & (CMD_FLAG_WANTS_LOSSY | CMD_FLAG_OPAQUE | CMD_FLAG_SCC))
-                    == (CMD_FLAG_WANTS_LOSSY | CMD_FLAG_OPAQUE | CMD_FLAG_SCC)
-            });
-        let words_per_tile = qblocks_words_per_tile(if any_scc_fullres { 1 } else { scale });
-        let q_bytes = (num_lossy_opaque * words_per_tile * 4) as u64;
+        let total_q_words: usize = cmds
+            .iter()
+            .filter(|c| {
+                (c.flags & (CMD_FLAG_WANTS_LOSSY | CMD_FLAG_OPAQUE))
+                    == (CMD_FLAG_WANTS_LOSSY | CMD_FLAG_OPAQUE)
+            })
+            .map(|c| {
+                let is_scc_full = (c.flags & CMD_FLAG_SCC) != 0 && scale <= 2;
+                qblocks_words_per_tile(if is_scc_full { 1 } else { scale })
+            })
+            .sum();
+        let q_bytes = (total_q_words * 4) as u64;
 
         if num_lossy_opaque > 0 && self.lossy_capacity < num_lossy_opaque {
             let cap = num_lossy_opaque.next_power_of_two().max(128);
@@ -3280,7 +3283,7 @@ impl VramWindowState {
                 fb_w: self.width,
                 fb_h: self.height,
                 num_tiles: num_lossy_opaque as u32,
-                scale: scale | ((words_per_tile as u32) << 8),
+                scale,
                 luma_q: *luma_q,
                 chroma_q: *chroma_q,
             };
