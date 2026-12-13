@@ -6,7 +6,8 @@
 
 use anyhow::Result;
 use oriel_proto::smart_tile::{
-    xor_encode_row, SmartTileEncoder, DEFAULT_REFRESH_CHUNK_TILES, DEFAULT_REFRESH_MAX_BYTES,
+    xor_encode_row, RefreshStage, SmartTileEncoder, DEFAULT_REFRESH_CHUNK_TILES,
+    DEFAULT_REFRESH_MAX_BYTES,
 };
 use oriel_proto::VideoCodec;
 
@@ -116,6 +117,13 @@ impl WindowVideoEncoder {
         }
     }
 
+    pub fn pending_refresh_stage(&self) -> Option<RefreshStage> {
+        match self {
+            Self::Lz4Delta(_) => None,
+            Self::SmartTile(enc) => enc.pending_refresh_stage(),
+        }
+    }
+
     pub fn has_pending_lossless_refresh(&self) -> bool {
         match self {
             Self::Lz4Delta(_) => false,
@@ -138,7 +146,7 @@ impl WindowVideoEncoder {
                     width,
                     height,
                     is_keyframe: false,
-                    used_lossy: false,
+                    used_lossy: pkt.used_lossy,
                     had_copy_rect: false,
                     dirty_tiles: pkt.dirty_tiles,
                     data: pkt.payload,

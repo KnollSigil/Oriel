@@ -1582,9 +1582,12 @@ struct PopupEncoderState {
     geometry: FrameRect,
     input_bounds: FrameRect,
     last_update: Instant,
+    last_refresh_sent: Option<Instant>,
 }
 
+const POPUP_STAGE1_REFRESH_DELAY: Duration = Duration::from_millis(35);
 const POPUP_IDLE_REFRESH_DELAY: Duration = Duration::from_millis(120);
+const POPUP_REFRESH_CHUNK_PACING: Duration = Duration::from_millis(4);
 
 /// Fetch types of the client's selections over `conn` (see `oriel_proto::selection`).
 fn selection_fetcher(conn: quinn::Connection) -> SelectionFetcher {
@@ -1838,16 +1841,23 @@ impl EventForwarder {
         Ok(())
     }
 
-    /// The popup whose pending lossless refresh is due next, and how long until it is.
+    /// The popup whose pending progressive refresh is due next, and how long until it is.
     fn next_popup_refresh(&self) -> Option<(WindowId, Duration)> {
         self.popup_encoders
             .iter()
-            .filter(|(_, st)| st.encoder.has_pending_lossless_refresh())
-            .map(|(&wid, st)| {
-                (
-                    wid,
-                    POPUP_IDLE_REFRESH_DELAY.saturating_sub(st.last_update.elapsed()),
-                )
+            .filter_map(|(&wid, st)| {
+                let stage = st.encoder.pending_refresh_stage()?;
+                let target_delay = match stage {
+                    oriel_proto::smart_tile::RefreshStage::FastDct => POPUP_STAGE1_REFRESH_DELAY,
+                    oriel_proto::smart_tile::RefreshStage::Lossless => POPUP_IDLE_REFRESH_DELAY,
+                };
+                let stage_wait = target_delay.saturating_sub(st.last_update.elapsed());
+                let pace_wait = st
+                    .last_refresh_sent
+                    .map_or(Duration::ZERO, |t| {
+                        POPUP_REFRESH_CHUNK_PACING.saturating_sub(t.elapsed())
+                    });
+                Some((wid, stage_wait.max(pace_wait)))
             })
             .min_by_key(|&(_, wait)| wait)
     }
@@ -1867,7 +1877,7 @@ impl EventForwarder {
         else {
             return Ok(());
         };
-        st.last_update = Instant::now();
+        st.last_refresh_sent = Some(Instant::now());
         write_control_message(
             send,
             &ControlMessage::PopupFrame {
@@ -2058,6 +2068,7 @@ impl EventForwarder {
                             geometry,
                             input_bounds,
                             last_update: Instant::now(),
+                            last_refresh_sent: None,
                         });
                 st.width = width;
                 st.height = height;
@@ -2066,6 +2077,7 @@ impl EventForwarder {
                 st.geometry = geometry;
                 st.input_bounds = input_bounds;
                 st.last_update = Instant::now();
+                st.last_refresh_sent = None;
                 let pts_ns = self.session_start.elapsed().as_nanos() as u64;
                 let frame = st.encoder.encode_bgra(width, height, pts_ns, &bgra, 80);
                 write_control_message(
@@ -2542,9 +2554,11 @@ async fn run_window_video_pipeline(
     let mut backpressure_streak: u8 = 0;
     let mut last_congestion: Option<Instant> = None;
     let mut last_dims: Option<(u32, u32, u32, u32, FrameRect, FrameRect)> = None;
-    let mut refining_idle = false;
+    let mut last_motion_frame_at = Instant::now();
+    let mut refining_stage: Option<oriel_proto::smart_tile::RefreshStage> = None;
     // After a failed encode, the next frame's damage no longer describes what the encoder has.
     let mut damage_valid = true;
+    const STAGE1_REFRESH_DELAY: Duration = Duration::from_millis(35);
     const IDLE_REFRESH_DELAY: Duration = Duration::from_millis(120);
     const CONGESTION_COOLDOWN: Duration = Duration::from_millis(500);
     const CEILING_PROBE_STREAK: u32 = 90;
@@ -2555,45 +2569,62 @@ async fn run_window_video_pipeline(
 
     loop {
         // 1. Wait until a new frame is available in the 1-slot mailbox,
-        //    or stream progressive lossless refinement chunks after 120ms idle.
+        //    or stream 2-stage progressive refinement (35ms Full-Res Q80 de-blur, 120ms lossless lock-in).
         let mut do_idle_refresh = false;
         loop {
             let notified = notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if latest_frame.lock().unwrap().is_some() {
-                refining_idle = false;
+                refining_stage = None;
                 break;
             }
-            let needs_refresh = !resizing.load(Ordering::Relaxed)
-                && encoder
-                    .as_ref()
-                    .is_some_and(|e| e.has_pending_lossless_refresh())
-                && last_dims.is_some();
-            if needs_refresh && refining_idle {
-                do_idle_refresh = true;
-                break;
-            }
-            tokio::select! {
-                _ = notified => {}
-                res = ack_rx.changed() => {
-                    if res.is_err() {
-                        let _ = stream.finish();
-                        return;
-                    }
-                    prune_acked_pts(&mut in_flight_pts, *ack_rx.borrow_and_update());
+            let pending_stage = if !resizing.load(Ordering::Relaxed) && last_dims.is_some() {
+                encoder.as_ref().and_then(|e| e.pending_refresh_stage())
+            } else {
+                None
+            };
+            if let Some(stage) = pending_stage {
+                let target_delay = match stage {
+                    oriel_proto::smart_tile::RefreshStage::FastDct => STAGE1_REFRESH_DELAY,
+                    oriel_proto::smart_tile::RefreshStage::Lossless => IDLE_REFRESH_DELAY,
+                };
+                let wait = if refining_stage == Some(stage) {
+                    Duration::ZERO
+                } else {
+                    target_delay.saturating_sub(last_motion_frame_at.elapsed())
+                };
+                if wait.is_zero() {
+                    refining_stage = Some(stage);
+                    do_idle_refresh = true;
+                    break;
                 }
-                _ = async {
-                    if needs_refresh {
-                        tokio::time::sleep(IDLE_REFRESH_DELAY).await;
-                    } else {
-                        std::future::pending::<()>().await;
+                tokio::select! {
+                    _ = notified => {}
+                    res = ack_rx.changed() => {
+                        if res.is_err() {
+                            let _ = stream.finish();
+                            return;
+                        }
+                        prune_acked_pts(&mut in_flight_pts, *ack_rx.borrow_and_update());
                     }
-                } => {
-                    if latest_frame.lock().unwrap().is_none() {
-                        refining_idle = true;
-                        do_idle_refresh = true;
-                        break;
+                    _ = tokio::time::sleep(wait) => {
+                        if latest_frame.lock().unwrap().is_none() {
+                            refining_stage = Some(stage);
+                            do_idle_refresh = true;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                tokio::select! {
+                    _ = notified => {}
+                    res = ack_rx.changed() => {
+                        if res.is_err() {
+                            let _ = stream.finish();
+                            return;
+                        }
+                        prune_acked_pts(&mut in_flight_pts, *ack_rx.borrow_and_update());
                     }
                 }
             }
@@ -2641,11 +2672,11 @@ async fn run_window_video_pipeline(
         let (logical_width, logical_height, geometry, input_bounds, frame) = if do_idle_refresh {
             // Re-check mailbox in case a new frame arrived while waiting for credit.
             if latest_frame.lock().unwrap().is_some() {
-                refining_idle = false;
+                refining_stage = None;
                 continue;
             }
             let Some((lw_phys, lh_phys, log_w, log_h, geometry, input_bounds)) = last_dims else {
-                refining_idle = false;
+                refining_stage = None;
                 continue;
             };
             let mut enc = encoder.take().unwrap();
@@ -2662,14 +2693,22 @@ async fn run_window_video_pipeline(
                     return;
                 }
             };
-            let still_has_lossy = enc.has_pending_lossless_refresh();
+            let next_stage = enc.pending_refresh_stage();
             encoder = Some(enc);
-            if !still_has_lossy {
-                refining_idle = false;
+            if next_stage.is_none() {
+                refining_stage = None;
                 quality_ceiling = quality_ceiling.saturating_add(6).min(MAX_QUALITY);
+                if !experienced_backpressure
+                    && last_congestion.is_none_or(|t| t.elapsed() >= CONGESTION_COOLDOWN)
+                {
+                    quality = quality.saturating_add(4).min(quality_ceiling);
+                }
+            } else if next_stage != refining_stage {
+                // Stage 1 finished; wait until `IDLE_REFRESH_DELAY` before Stage 2 lossless lock-in.
+                refining_stage = None;
             }
             let Some(frame) = frame_opt else {
-                refining_idle = false;
+                refining_stage = None;
                 continue;
             };
             last_pts_ns = pts_ns;
@@ -2679,6 +2718,7 @@ async fn run_window_video_pipeline(
             let Some(raw) = latest_frame.lock().unwrap().take() else {
                 continue;
             };
+            last_motion_frame_at = Instant::now();
             last_pts_ns = pts_ns;
             let logical_width = raw.logical_width;
             let logical_height = raw.logical_height;

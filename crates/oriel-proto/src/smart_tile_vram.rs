@@ -2814,6 +2814,12 @@ impl VramWindowState {
         self.download_vram_buffer(self.ref_buf.as_ref()?)
     }
 
+    /// Return the latest `SCAN_FLAG_*` word recorded for tile `tidx` by `ingest_and_scan`.
+    #[inline]
+    pub fn scan_flags(&self, tidx: usize) -> u32 {
+        self.scan_host.get(tidx * 2).copied().unwrap_or(0)
+    }
+
     /// Pass 1: Ingest `GpuTextureFrame` into `cur_buf`, scan dirty/opaque/solid tiles,
     /// optimistically extract up to `FAST_UI_MAX_TILES` non-solid UI tiles, and optionally
     /// compute scroll hashes/profiles in the same GPU submit.
