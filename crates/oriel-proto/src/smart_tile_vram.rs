@@ -26,6 +26,9 @@ pub const SCAN_FLAG_SOLID: u32 = 1 << 2;
 pub const SCAN_FLAG_SRC_CHANGED: u32 = 1 << 3;
 /// Tile exhibits screen-content bimodal flat runs + sharp edges (UI, text, code, icons).
 pub const SCAN_FLAG_SCC: u32 = 1 << 4;
+/// Tile has real motion (>= 16 pixels changed by >= 6 per channel vs previous source),
+/// distinguishing active video from subtle +/-1..3 ambient glow or compositor dither.
+pub const SCAN_FLAG_STRONG_MOTION: u32 = 1 << 5;
 
 pub const FAST_UI_MAX_TILES: usize = 8;
 
@@ -43,6 +46,9 @@ pub const CMD_FLAG_OPAQUE: u32 = 1 << 1;
 pub const CMD_FLAG_SOLID: u32 = 1 << 2;
 pub const CMD_FLAG_INTRA_ONLY: u32 = 1 << 3;
 pub const CMD_FLAG_SCC: u32 = 1 << 4;
+pub const CMD_FLAG_FORCE_FULLRES: u32 = 1 << 5;
+/// Prevent `prep_vram_tiles` from applying `MODE_MV_SKIP` to settled refinement tiles.
+pub const CMD_FLAG_NO_MV_SKIP: u32 = 1 << 6;
 
 pub const MV_RESULT_SKIP: u32 = 1 << 31;
 pub const MV_RESULT_NEAR_SKIP: u32 = 1 << 30;
@@ -142,6 +148,9 @@ struct ScanOutBuffer {
 @group(0) @binding(5) var<storage, read_write> ingest_fast_extract: array<u32>;
 
 var<workgroup> wg_scan_dirty: atomic<u32>;
+var<workgroup> wg_scan_sb_dirty: atomic<u32>;
+var<workgroup> wg_scan_sb_strong: atomic<u32>;
+var<workgroup> wg_scan_strong_px: atomic<u32>;
 var<workgroup> wg_scan_src_changed: atomic<u32>;
 var<workgroup> wg_scan_non_opaque: atomic<u32>;
 var<workgroup> wg_scan_non_solid: atomic<u32>;
@@ -182,6 +191,9 @@ fn ingest_and_scan_vram(
 
     if (lid.x == 0u) {
         atomicStore(&wg_scan_dirty, 0u);
+        atomicStore(&wg_scan_sb_dirty, 0u);
+        atomicStore(&wg_scan_sb_strong, 0u);
+        atomicStore(&wg_scan_strong_px, 0u);
         atomicStore(&wg_scan_src_changed, 0u);
         atomicStore(&wg_scan_non_opaque, 0u);
         atomicStore(&wg_scan_non_solid, 0u);
@@ -203,6 +215,11 @@ fn ingest_and_scan_vram(
     if (py < th) {
         let row_base = (y0 + py) * ingest_params.fb_w + x0;
         var row_dirty = select(0u, 1u, force_dirty);
+        var row_sb_dirty = 0u;
+        var row_sb_strong = 0u;
+        var row_strong_px = 0u;
+        let sb_cols = (tw + 15u) >> 4u;
+        let sby = py >> 4u;
         var row_src_changed = select(0u, 1u, force_dirty);
         var row_non_opaque = 0u;
         var row_non_solid = 0u;
@@ -232,8 +249,22 @@ fn ingest_and_scan_vram(
                 prev_px = cur_px;
             }
             let idx = row_base + px;
-            if (row_src_changed == 0u && cur_px != ingest_cur_bgra[idx]) {
+            let prev_src_px = ingest_cur_bgra[idx];
+            if (cur_px != prev_src_px) {
+                let sb_bit = 1u << (sby * sb_cols + (px >> 4u));
                 row_src_changed = 1u;
+                row_sb_dirty = row_sb_dirty | sb_bit;
+                let sdb = abs(i32(cur_px & 0xFFu) - i32(prev_src_px & 0xFFu));
+                let sdg = abs(i32((cur_px >> 8u) & 0xFFu) - i32((prev_src_px >> 8u) & 0xFFu));
+                let sdr = abs(i32((cur_px >> 16u) & 0xFFu) - i32((prev_src_px >> 16u) & 0xFFu));
+                let sda = abs(i32((cur_px >> 24u) & 0xFFu) - i32((prev_src_px >> 24u) & 0xFFu));
+                let smax = max(max(sdb, sdg), max(sdr, sda));
+                if (smax >= 4) {
+                    row_sb_strong = row_sb_strong | sb_bit;
+                }
+                if (smax >= 6) {
+                    row_strong_px = row_strong_px + 1u;
+                }
             }
             ingest_cur_bgra[idx] = cur_px;
             if (row_dirty == 0u && cur_px != ingest_ref_bgra[idx]) {
@@ -248,6 +279,15 @@ fn ingest_and_scan_vram(
         }
         if (row_dirty != 0u) {
             atomicOr(&wg_scan_dirty, 1u);
+        }
+        if (row_sb_dirty != 0u) {
+            atomicOr(&wg_scan_sb_dirty, row_sb_dirty);
+        }
+        if (row_sb_strong != 0u) {
+            atomicOr(&wg_scan_sb_strong, row_sb_strong);
+        }
+        if (row_strong_px != 0u) {
+            atomicAdd(&wg_scan_strong_px, row_strong_px);
         }
         if (row_src_changed != 0u) {
             atomicOr(&wg_scan_src_changed, 1u);
@@ -304,7 +344,10 @@ fn ingest_and_scan_vram(
         }
         wg_fast_slot = slot;
         let slot_enc = select(0u, (slot + 1u) << 8u, slot < 8u);
-        ingest_scan_out.tiles[tidx * 2u] = dirty | opaque | solid | src_changed | scc | slot_enc;
+        let strong_motion = select(0u, 32u, atomicLoad(&wg_scan_strong_px) >= 16u);
+        let sb_strong = atomicLoad(&wg_scan_sb_strong) & 0xFFFFu;
+        let sb_dirty = select(atomicLoad(&wg_scan_sb_dirty) & 0xFFFFu, sb_strong, sb_strong != 0u);
+        ingest_scan_out.tiles[tidx * 2u] = dirty | opaque | solid | src_changed | scc | strong_motion | slot_enc | (sb_dirty << 16u);
         ingest_scan_out.tiles[tidx * 2u + 1u] = solid_ref;
     }
     workgroupBarrier();
@@ -595,7 +638,8 @@ fn prepare_vram_tile_mvs(
     let is_solid = (cmd.flags & 4u) != 0u;
     let intra_only = (cmd.flags & 8u) != 0u;
     let is_scc = (cmd.flags & 16u) != 0u;
-    let is_gpu_lossy = wants_lossy && is_opaque;
+    let no_mv_skip = (cmd.flags & 64u) != 0u;
+    let is_gpu_lossy = cmd.batch_idx != 0xFFFFFFFFu;
 
     if (lane == 0u) {
         atomicStore(&wg_mv_diff, 0u);
@@ -606,7 +650,7 @@ fn prepare_vram_tile_mvs(
     var mv_in_bounds = false;
     var mv_sx = 0u;
     var mv_sy = 0u;
-    if (prep_params.has_frame_mv != 0u) {
+    if (prep_params.has_frame_mv != 0u && !no_mv_skip) {
         let sx_i = i32(cmd.x0) - prep_params.frame_dx;
         let sy_i = i32(cmd.y0) - prep_params.frame_dy;
         if (sx_i >= 0 && sy_i >= 0 && u32(sx_i) + cmd.tw <= fb_w && u32(sy_i) + cmd.th <= fb_h) {
@@ -802,6 +846,47 @@ fn prepare_vram_tile_mvs(
     var best_dy_h: i32 = 0;
 
     if (do_local_mv && zero_sad >= 384u) {
+        // Test temporal/spatial neighbor MV seed packed in `cmd.flags` bits 16..31 (`i8` half-pel).
+        let raw_sx = (cmd.flags >> 16u) & 0xFFu;
+        let raw_sy = (cmd.flags >> 24u) & 0xFFu;
+        var seed_dx_h = select(i32(raw_sx), i32(raw_sx) - 256, raw_sx >= 128u);
+        var seed_dy_h = select(i32(raw_sy), i32(raw_sy) - 256, raw_sy >= 128u);
+        if (prep_params.scale > 1u) {
+            // Align odd half-pel seeds to integer pixels when Half/Quarter-Res truncates `pred >> 1`.
+            seed_dx_h = (seed_dx_h / 2) * 2;
+            seed_dy_h = (seed_dy_h / 2) * 2;
+        }
+        let seed_sx_h = i32(cmd.x0) * 2 - seed_dx_h;
+        let seed_sy_h = i32(cmd.y0) * 2 - seed_dy_h;
+        let seed_valid = (seed_dx_h != 0 || seed_dy_h != 0)
+            && abs(seed_dx_h) <= 48
+            && abs(seed_dy_h) <= 48
+            && seed_sx_h >= 0
+            && seed_sy_h >= 0
+            && (u32(seed_sx_h) >> 1u) + cmd.tw <= fb_w
+            && (u32(seed_sy_h) >> 1u) + cmd.th <= fb_h;
+        if (seed_valid) {
+            wg_sad_acc[lane] = sample_hpel_sad_lane(u32(seed_sx_h), u32(seed_sy_h), cmd.x0, cmd.y0, cmd.tw, cmd.th, fb_w, lane);
+        } else {
+            wg_sad_acc[lane] = 0x0FFFFFFFu;
+        }
+        workgroupBarrier();
+        for (var s = 32u; s > 0u; s = s >> 1u) {
+            if (lane < s) {
+                wg_sad_acc[lane] = wg_sad_acc[lane] + wg_sad_acc[lane + s];
+            }
+            workgroupBarrier();
+        }
+        let seed_sad = wg_sad_acc[0];
+        workgroupBarrier();
+        if (seed_valid && seed_sad < best_sad) {
+            best_sad = seed_sad;
+            best_int_dx = seed_dx_h / 2;
+            best_int_dy = seed_dy_h / 2;
+            best_dx_h = seed_dx_h;
+            best_dy_h = seed_dy_h;
+        }
+
         let steps = array<i32, 4>(8, 4, 2, 1);
         let dirs_x = array<i32, 8>(-1, 1, 0, 0, -1, 1, -1, 1);
         let dirs_y = array<i32, 8>(0, 0, -1, 1, -1, -1, 1, 1);
@@ -900,9 +985,11 @@ fn prepare_vram_tile_mvs(
         prep_mv_results[cmd_idx] = mv_res;
         if (is_gpu_lossy) {
             let scc_dct_bit = select(0u, 2u, is_scc && prep_params.scale <= 2u);
+            let force_fullres_bit = select(0u, 4u, (cmd.flags & 32u) != 0u);
             prep_descs[cmd.batch_idx] = VramTileDesc(
                 cmd.x0, cmd.y0, cmd.tw, cmd.th,
-                pred_x_h, pred_y_h, pred_from_prev | (cmd.q_word_offset << 1u), select(1u, 0u, intra_only) | scc_dct_bit,
+                pred_x_h, pred_y_h, pred_from_prev | (cmd.q_word_offset << 1u),
+                select(1u, 0u, intra_only) | scc_dct_bit | force_fullres_bit,
             );
         }
     }
@@ -1062,7 +1149,8 @@ fn encode_vram_tiles_batch(
     let fb_w = vtb_params.fb_w;
     let raw_scale = vtb_params.scale & 0xFFu;
     let is_scc_dct = (raw_scale <= 2u) && ((desc.use_inter & 2u) != 0u);
-    let scale = select(raw_scale, 1u, is_scc_dct);
+    let force_fullres = (desc.use_inter & 4u) != 0u;
+    let scale = select(raw_scale, 1u, is_scc_dct || force_fullres);
     let max_x = desc.tw - 1u;
     let max_y = desc.th - 1u;
     let base_sx = desc.pred_x >> 1u;
@@ -3283,13 +3371,11 @@ impl VramWindowState {
 
         let total_q_words: usize = cmds
             .iter()
-            .filter(|c| {
-                (c.flags & (CMD_FLAG_WANTS_LOSSY | CMD_FLAG_OPAQUE))
-                    == (CMD_FLAG_WANTS_LOSSY | CMD_FLAG_OPAQUE)
-            })
+            .filter(|c| c.batch_idx != u32::MAX)
             .map(|c| {
                 let is_scc_full = (c.flags & CMD_FLAG_SCC) != 0 && scale <= 2;
-                qblocks_words_per_tile(if is_scc_full { 1 } else { scale })
+                let force_full = (c.flags & CMD_FLAG_FORCE_FULLRES) != 0;
+                qblocks_words_per_tile(if is_scc_full || force_full { 1 } else { scale })
             })
             .sum();
         let q_bytes = (total_q_words * 4) as u64;

@@ -211,6 +211,7 @@ pub async fn connect_and_auth(
         .open_bi()
         .await
         .context("failed to open control stream")?;
+    let _ = send.set_priority(50);
 
     write_protocol_preamble(&mut send).await?;
     write_control_message(
@@ -374,6 +375,7 @@ fn spawn_pty_tunnel(
                             warn!("failed to open QUIC bidi stream for tunneled PTY");
                             return;
                         };
+                        let _ = quic_send.set_priority(40);
                         let (mut unix_read, mut unix_write) = unix_stream.into_split();
                         let up = async {
                             let _ = tokio::io::copy(&mut unix_read, &mut quic_send).await;
@@ -834,6 +836,7 @@ pub async fn run_client(
                 let task = tokio::spawn(async move {
                     match mic_conn.open_uni().await {
                         Ok(mut stream) => {
+                            let _ = stream.set_priority(100);
                             if let Err(err) =
                                 write_stream_header(&mut stream, &StreamHeader::AudioCapture).await
                             {

@@ -21,8 +21,11 @@ const FRAME_SAMPLES: usize = 960; // 20ms @ 48kHz
 const PLAYBACK_CHANNELS: u32 = 2;
 const MIC_CHANNELS: u32 = 1;
 const MAX_OPUS_PACKET_BYTES: usize = 4000;
-/// Cap client playback jitter buffer at ~200ms of 48kHz stereo S16LE (38,400 bytes).
-const MAX_PLAYBACK_RINGBUF_BYTES: usize = (SAMPLE_RATE as usize) * 2 * 2 / 5;
+/// Cap client playback jitter buffer at ~320ms of 48kHz stereo S16LE (61,440 bytes).
+const MAX_PLAYBACK_RINGBUF_BYTES: usize = FRAME_SAMPLES * (PLAYBACK_CHANNELS as usize) * 2 * 16;
+/// Target pre-buffer cushion (~120ms = 6 Opus frames = 46,080 bytes) before draining audio so
+/// video-start and heavy image-scroll bursts are absorbed without audible stutter.
+const PREBUFFER_PLAYBACK_BYTES: usize = FRAME_SAMPLES * (PLAYBACK_CHANNELS as usize) * 2 * 6;
 
 /// An Opus-encoded 48kHz mono microphone packet captured from the client's default source.
 pub struct EncodedMicPacket {
@@ -217,6 +220,7 @@ fn run_playback_loop(
         .map_err(|e| anyhow::anyhow!("PipeWire Stream::new (playback) failed: {e}"))?;
 
     let ml_quit = mainloop.clone();
+    let mut buffering = true;
     let _listener = stream
         .add_local_listener_with_user_data(ringbuf)
         .process(move |stream, rb| {
@@ -235,9 +239,33 @@ fn run_playback_loop(
             let data = &mut datas[0];
             let written_bytes = if let Some(slice) = data.data() {
                 let target_bytes = (FRAME_SAMPLES * stride).min(slice.len());
-                let mut guard = rb.lock().ok();
-                for byte in &mut slice[..target_bytes] {
-                    *byte = guard.as_mut().and_then(|q| q.pop_front()).unwrap_or(0);
+                if let Ok(mut q) = rb.lock() {
+                    if buffering {
+                        if q.len() >= PREBUFFER_PLAYBACK_BYTES {
+                            buffering = false;
+                        } else {
+                            slice[..target_bytes].fill(0);
+                        }
+                    }
+                    if !buffering {
+                        let avail = q.len().min(target_bytes);
+                        let (s1, s2) = q.as_slices();
+                        let n1 = avail.min(s1.len());
+                        slice[..n1].copy_from_slice(&s1[..n1]);
+                        if avail > n1 {
+                            let n2 = avail - n1;
+                            slice[n1..avail].copy_from_slice(&s2[..n2]);
+                        }
+                        q.drain(..avail);
+                        if avail < target_bytes {
+                            slice[avail..target_bytes].fill(0);
+                            // Re-arm the 40ms jitter cushion after an underrun instead of
+                            // repeatedly micro-stuttering every 20ms at 0 bytes headroom.
+                            buffering = true;
+                        }
+                    }
+                } else {
+                    slice[..target_bytes].fill(0);
                 }
                 target_bytes
             } else {

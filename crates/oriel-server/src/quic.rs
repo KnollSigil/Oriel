@@ -185,6 +185,10 @@ pub fn generate_ephemeral_credentials(
     }
     // Raised once the peer authenticates (see `handle_connection`).
     transport.receive_window(PRE_AUTH_RECEIVE_WINDOW.into());
+    // Keep QUIC's connection-wide send_window generous (4 MiB) so video frames (bounded
+    // by `MAX_IN_FLIGHT_FRAMES`) never block priority-100 Opus audio or priority-50 control
+    // writes from entering Quinn's strict-priority packet scheduler.
+    transport.send_window(4 * 1024 * 1024);
     transport.max_concurrent_bidi_streams(PRE_AUTH_BIDI_STREAMS.into());
     transport.max_concurrent_uni_streams(0u32.into());
     server_config.transport_config(Arc::new(transport));
@@ -1026,6 +1030,9 @@ fn start_audio_bridge(
                             );
                             return;
                         };
+                        // Give audio playback strict QUIC scheduling priority over video bursts
+                        // so large video frames never starve 20ms Opus audio packets.
+                        let _ = stream.set_priority(100);
                         let header = StreamHeader::AudioPlaybackApp {
                             stream_id: app_stream.stream_id,
                             app_name: app_stream.app_name.clone(),
@@ -2420,7 +2427,7 @@ fn stale_entries(
 
 /// Maximum number of unacknowledged video frames allowed in flight per window.
 /// Allows 60 FPS pipelining over ~10-20ms Wi-Fi RTT while keeping latency bounded.
-const MAX_IN_FLIGHT_FRAMES: usize = 3;
+const MAX_IN_FLIGHT_FRAMES: usize = 2;
 
 /// Safety timeout for waiting on a `FrameAck` so a stalled ack can never permanently deadlock a stream.
 const FRAME_ACK_TIMEOUT: Duration = Duration::from_millis(400);
@@ -2533,6 +2540,7 @@ async fn run_window_video_pipeline(
             return;
         }
     };
+    let _ = stream.set_priority(0);
     if let Err(err) = write_stream_header(
         &mut stream,
         &StreamHeader::Video {
@@ -2550,23 +2558,27 @@ async fn run_window_video_pipeline(
     let mut in_flight_pts: VecDeque<u64> = VecDeque::new();
     let mut last_pts_ns: u64 = 0;
     let mut quality: u8 = 80;
-    let mut quality_ceiling: u8 = 82;
+    let mut quality_ceiling: u8 = 86;
     let mut clean_lossy_streak: u32 = 0;
     let mut backpressure_streak: u8 = 0;
     let mut last_congestion: Option<Instant> = None;
     let mut last_dims: Option<(u32, u32, u32, u32, FrameRect, FrameRect)> = None;
     let mut last_motion_frame_at = Instant::now();
+    let mut last_sent_at: Option<Instant> = None;
+    let mut min_rtt = conn
+        .rtt()
+        .clamp(Duration::from_millis(2), Duration::from_millis(120));
+    let mut min_rtt_sample_at = Instant::now();
     let mut refining_stage: Option<oriel_proto::smart_tile::RefreshStage> = None;
     // After a failed encode, the next frame's damage no longer describes what the encoder has.
     let mut damage_valid = true;
     const STAGE1_REFRESH_DELAY: Duration = Duration::from_millis(35);
     const IDLE_REFRESH_DELAY: Duration = Duration::from_millis(120);
     const CONGESTION_COOLDOWN: Duration = Duration::from_millis(500);
-    const CEILING_PROBE_STREAK: u32 = 90;
+    const CEILING_PROBE_STREAK: u32 = 15;
     const MIN_QUALITY: u8 = 22;
-    const MAX_QUALITY: u8 = 82;
-    const LOSSY_CLIMB_BYTE_CAP: usize = 95_000;
-    const LOSSY_NUDGE_BYTE_CAP: usize = 130_000;
+    const MAX_QUALITY: u8 = 86;
+    const LOSSY_CLIMB_BYTE_CAP: usize = 240_000;
 
     loop {
         // 1. Wait until a new frame is available in the 1-slot mailbox,
@@ -2639,6 +2651,8 @@ async fn run_window_video_pipeline(
         let ack_wait_start = Instant::now();
         let max_in_flight = if resizing.load(Ordering::Relaxed) {
             1
+        } else if min_rtt > Duration::from_millis(40) {
+            3
         } else {
             MAX_IN_FLIGHT_FRAMES
         };
@@ -2835,61 +2849,73 @@ async fn run_window_video_pipeline(
             "sent video frame"
         );
         if !do_idle_refresh {
-            if ack_wait_elapsed > Duration::from_millis(14)
-                || send_elapsed > Duration::from_millis(14)
+            // Track unloaded `min_rtt` (not inflated SRTT) and actual backpressured inter-frame
+            // period (`frame_period = 1 / FPS`) so ~1 MB/s links stay at 25-30 FPS (~25-35 KB/frame)
+            // instead of locking into 7-10 FPS × 100 KB/frame when SRTT rises under load.
+            let now = Instant::now();
+            let frame_period = last_sent_at
+                .map(|prev| now.saturating_duration_since(prev))
+                .unwrap_or(Duration::ZERO);
+            last_sent_at = Some(now);
+
+            let cur_rtt = conn.rtt();
+            if cur_rtt < min_rtt || min_rtt_sample_at.elapsed() >= Duration::from_secs(30) {
+                min_rtt = cur_rtt.clamp(Duration::from_millis(2), Duration::from_millis(120));
+                min_rtt_sample_at = now;
+            }
+            let queue_delay = ack_wait_elapsed.saturating_sub(min_rtt);
+
+            if queue_delay > Duration::from_millis(15)
+                || (experienced_backpressure && frame_period > Duration::from_millis(38))
             {
                 backpressure_streak = backpressure_streak.saturating_add(1);
             } else {
                 backpressure_streak = 0;
             }
 
-            if ack_timed_out || ack_wait_elapsed > Duration::from_millis(120) {
-                quality_ceiling = quality.saturating_sub(6).max(MIN_QUALITY);
-                quality = quality.saturating_sub(20).max(MIN_QUALITY);
-                clean_lossy_streak = 0;
-                backpressure_streak = 0;
-                last_congestion = Some(Instant::now());
-            } else if ack_wait_elapsed > Duration::from_millis(80) {
-                quality_ceiling = quality.saturating_sub(4).max(MIN_QUALITY);
-                quality = quality.saturating_sub(12).max(MIN_QUALITY);
-                clean_lossy_streak = 0;
-                backpressure_streak = 0;
-                last_congestion = Some(Instant::now());
-            } else if ack_wait_elapsed > Duration::from_millis(30)
-                || send_elapsed > Duration::from_millis(20)
+            if ack_timed_out
+                || queue_delay > Duration::from_millis(65)
+                || (experienced_backpressure && frame_period > Duration::from_millis(65))
             {
-                quality_ceiling = quality.saturating_sub(2).max(MIN_QUALITY);
-                quality = quality.saturating_sub(6).max(MIN_QUALITY);
+                quality_ceiling = quality.saturating_sub(6).max(MIN_QUALITY);
+                quality = quality.saturating_sub(14).max(MIN_QUALITY);
                 clean_lossy_streak = 0;
                 backpressure_streak = 0;
-                last_congestion = Some(Instant::now());
+                last_congestion = Some(now);
+            } else if queue_delay > Duration::from_millis(30)
+                || (experienced_backpressure && frame_period > Duration::from_millis(45))
+            {
+                quality_ceiling = quality.saturating_sub(3).max(MIN_QUALITY);
+                quality = quality.saturating_sub(8).max(MIN_QUALITY);
+                clean_lossy_streak = 0;
+                backpressure_streak = 0;
+                last_congestion = Some(now);
             } else if frame.used_lossy
-                && ((frame.data.len() >= LOSSY_NUDGE_BYTE_CAP
-                    && ack_wait_elapsed > Duration::from_millis(15))
+                && ((experienced_backpressure && frame_period > Duration::from_millis(38))
                     || backpressure_streak >= 3)
             {
                 quality_ceiling = quality.saturating_sub(2).max(MIN_QUALITY);
                 quality = quality.saturating_sub(4).max(MIN_QUALITY);
                 clean_lossy_streak = 0;
                 backpressure_streak = 0;
-                last_congestion = Some(Instant::now());
+                last_congestion = Some(now);
             } else if frame.used_lossy
                 && frame.data.len() < LOSSY_CLIMB_BYTE_CAP
-                && ack_wait_elapsed < Duration::from_millis(12)
-                && send_elapsed < Duration::from_millis(8)
+                && queue_delay <= Duration::from_millis(12)
+                && (!experienced_backpressure || frame_period <= Duration::from_millis(36))
                 && last_congestion.is_none_or(|t| t.elapsed() >= CONGESTION_COOLDOWN)
             {
                 clean_lossy_streak = clean_lossy_streak.saturating_add(1);
                 if quality < quality_ceiling {
                     if clean_lossy_streak.is_multiple_of(2) {
-                        quality = (quality + 1).min(quality_ceiling);
+                        quality = (quality + 2).min(quality_ceiling);
                     }
                 } else if clean_lossy_streak >= CEILING_PROBE_STREAK {
-                    // Probe gently above the last congestion point rather than jumping straight
-                    // across the Quarter-Res / Half-Res / Full-Res resolution cliffs every 500ms.
+                    // Probe above the last congestion point so video recovers out of Half-Res
+                    // cleanly when bandwidth headroom returns.
                     clean_lossy_streak = 0;
-                    quality_ceiling = (quality_ceiling + 1).min(MAX_QUALITY);
-                    quality = (quality + 1).min(quality_ceiling);
+                    quality_ceiling = (quality_ceiling + 2).min(MAX_QUALITY);
+                    quality = (quality + 2).min(quality_ceiling);
                 }
             }
         }

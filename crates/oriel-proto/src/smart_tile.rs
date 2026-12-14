@@ -86,7 +86,7 @@ fn use_gpu() -> bool {
 /// Tile edge length in pixels (must be a multiple of 16 for 4:2:0 8x8 DCT blocks).
 pub const TILE_SIZE: u32 = 64;
 
-const PACKET_VERSION: u8 = 2;
+const PACKET_VERSION: u8 = 3;
 const FLAG_KEYFRAME: u8 = 1 << 0;
 /// Frame carries a dominant scroll motion vector `(mv_dx, mv_dy)` (`i16`, `i16`) after copy rects,
 /// allowing tiles to use `MODE_MV_SKIP` or `MODE_FLAG_MV` against the previous reference frame.
@@ -134,6 +134,9 @@ const CPU_SCAN_OPAQUE: u8 = 1 << 0;
 const CPU_SCAN_SOLID: u8 = 1 << 1;
 const CPU_SCAN_SCC: u8 = 1 << 2;
 
+/// Bit flag OR'd onto Full-Res `MODE_DCT_INTER` (zero-MV) to carry a 2-byte `u16` `dirty_16x16_mask`
+/// so video-border tiles update only active `16x16` quadrants and leave adjacent static UI untouched.
+const MODE_FLAG_SUBBLOCK_MASK: u8 = 1 << 4;
 /// Bit flag OR'd onto any `MODE_DCT_*INTER` tile mode to carry a per-tile 2D motion vector
 /// `(dx: i8, dy: i8)` for panning video and moving objects.
 const MODE_FLAG_LOCAL_MV: u8 = 1 << 5;
@@ -163,10 +166,14 @@ const MOTION_STREAK_THRESHOLD: u8 = 2;
 
 /// How long a lossy tile must stay unchanged before it is refined inside a regular frame
 /// while other regions (e.g. a playing video) keep the window from going idle.
-const SETTLED_REFINE_DELAY: Duration = Duration::from_millis(250);
+const SETTLED_REFINE_DELAY: Duration = Duration::from_millis(150);
 
-/// Maximum settled lossy tiles refined per regular frame (bounded further by raw bytes).
-const SETTLED_REFINE_MAX_TILES: usize = 6;
+/// Maximum settled lossy tiles refined losslessly per regular frame (bounded further by raw bytes).
+const SETTLED_REFINE_MAX_TILES: usize = 12;
+
+/// Maximum settled Half/Quarter-Res tiles upgraded via fast Stage-1 Full-Res DCT (at packet
+/// quality) per regular frame when a large static region settles beside a playing video.
+const SETTLED_STAGE1_MAX_TILES: usize = 24;
 
 /// Raw (pre-LZ4) byte cap for settled refinement tiles appended to a single regular frame.
 const SETTLED_REFINE_MAX_RAW_BYTES: usize = 48 * 1024;
@@ -1467,6 +1474,405 @@ fn decode_plane_ext(
     Ok(())
 }
 
+/// Computes a 16-bit mask of which `16x16` quadrants within a `(tw, th)` tile changed between
+/// `ref_bgra` and `cur_bgra`. Prefers quadrants with real motion (`max_diff >= 4`) so subtle
+/// `+/-1..3` ambient glow on the UI half of a video-border tile does not defeat 16x16 cropping.
+#[allow(clippy::too_many_arguments)]
+fn compute_dirty_16x16_mask(
+    ref_bgra: &[u8],
+    cur_bgra: &[u8],
+    fb_w: u32,
+    x0: u32,
+    ref_y0: u32,
+    cur_y0: u32,
+    tw: u32,
+    th: u32,
+) -> u16 {
+    let stride = fb_w as usize * 4;
+    let tw_u = tw as usize;
+    let th_u = th as usize;
+    let sb_cols = tw_u.div_ceil(16);
+    let sb_rows = th_u.div_ceil(16);
+    let mut exact_mask = 0u16;
+    let mut strong_mask = 0u16;
+    for sby in 0..sb_rows {
+        let py0 = sby * 16;
+        let py1 = (py0 + 16).min(th_u);
+        for sbx in 0..sb_cols {
+            let px0 = sbx * 16;
+            let px1 = (px0 + 16).min(tw_u);
+            let mut changed = false;
+            let mut strong = false;
+            for py in py0..py1 {
+                let r_row = (ref_y0 as usize + py) * stride + (x0 as usize) * 4;
+                let c_row = (cur_y0 as usize + py) * stride + (x0 as usize) * 4;
+                let row_bytes = (px1 - px0) * 4;
+                let r_sl = &ref_bgra[r_row + px0 * 4..r_row + px0 * 4 + row_bytes];
+                let c_sl = &cur_bgra[c_row + px0 * 4..c_row + px0 * 4 + row_bytes];
+                if r_sl != c_sl {
+                    changed = true;
+                    for (&a, &b) in r_sl.iter().zip(c_sl.iter()) {
+                        if a.abs_diff(b) >= 4 {
+                            strong = true;
+                            break;
+                        }
+                    }
+                    if strong {
+                        break;
+                    }
+                }
+            }
+            let bit = 1u16 << (sby * sb_cols + sbx);
+            if changed {
+                exact_mask |= bit;
+            }
+            if strong {
+                strong_mask |= bit;
+            }
+        }
+    }
+    if strong_mask != 0 {
+        strong_mask
+    } else {
+        exact_mask
+    }
+}
+
+/// Returns `true` if at least 16 pixels in the tile changed by `>= 6` in any channel
+/// (distinguishing real video motion from subtle `+/-1..3` ambient glow or dither).
+#[inline]
+fn tile_has_strong_motion(
+    prev_bgra: &[u8],
+    cur_bgra: &[u8],
+    fb_w: u32,
+    x0: u32,
+    y0: u32,
+    tw: u32,
+    th: u32,
+) -> bool {
+    let stride = fb_w as usize * 4;
+    let row_bytes = (tw as usize) * 4;
+    let mut strong_px = 0u32;
+    for py in 0..(th as usize) {
+        let off = (y0 as usize + py) * stride + (x0 as usize) * 4;
+        let a = &prev_bgra[off..off + row_bytes];
+        let b = &cur_bgra[off..off + row_bytes];
+        if a == b {
+            continue;
+        }
+        for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()) {
+            if pa != pb
+                && (pa[0].abs_diff(pb[0]) >= 6
+                    || pa[1].abs_diff(pb[1]) >= 6
+                    || pa[2].abs_diff(pb[2]) >= 6
+                    || pa[3].abs_diff(pb[3]) >= 6)
+            {
+                strong_px += 1;
+                if strong_px >= 16 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Encodes and reconstructs only the `8x8` Inter-DCT blocks belonging to active `16x16` quadrants
+/// in `dirty_mask`. Uses raster-order DC prediction across active blocks and skips loop filtering
+/// so untouched static UI quadrants stay completely isolated and bit-exact.
+#[allow(clippy::too_many_arguments)]
+fn encode_and_reconstruct_plane_masked(
+    cur_plane: &[i32],
+    ref_plane: &[i32],
+    recon_plane: &mut [i32],
+    plane_dim: usize,
+    blocks_x: usize,
+    blocks_y: usize,
+    sb_cols: usize,
+    is_chroma: bool,
+    dirty_mask: u16,
+    quant: &[i32; 64],
+    out: &mut Vec<u8>,
+) {
+    let mut prev_dc = 0i32;
+    for by in 0..blocks_y {
+        let sby = if is_chroma { by } else { by >> 1 };
+        for bx in 0..blocks_x {
+            let sbx = if is_chroma { bx } else { bx >> 1 };
+            let sb_idx = sby * sb_cols + sbx;
+            if (dirty_mask & (1u16 << sb_idx)) == 0 {
+                continue;
+            }
+            let mut block = [0i32; 64];
+            for r in 0..8 {
+                let row_off = (by * 8 + r) * plane_dim + bx * 8;
+                for c in 0..8 {
+                    let idx = row_off + c;
+                    block[r * 8 + c] = cur_plane[idx] - ref_plane[idx];
+                }
+            }
+            let dct = dct_8x8(&block);
+            let mut q_blk = [0i32; 64];
+            let mut dequant = [0i32; 64];
+            let q0 = quantize_div(dct[0], quant[0]);
+            q_blk[0] = q0;
+            dequant[0] = q0 * quant[0];
+            let mut has_ac = false;
+            for i in 1..64 {
+                let qv = quantize_div(dct[i], quant[i]);
+                q_blk[i] = qv;
+                if qv != 0 {
+                    has_ac = true;
+                    dequant[i] = qv * quant[i];
+                }
+            }
+            encode_rle_block(&q_blk, &mut prev_dc, out);
+
+            if !has_ac {
+                let col0 = dequant[0].wrapping_mul(C4).wrapping_add(1 << 10) >> 11;
+                let dc_spatial = col0.wrapping_mul(C4).wrapping_add(1 << 16) >> 17;
+                for r in 0..8 {
+                    let row_off = (by * 8 + r) * plane_dim + bx * 8;
+                    for c in 0..8 {
+                        let idx = row_off + c;
+                        recon_plane[idx] = (ref_plane[idx] + dc_spatial).clamp(0, 255);
+                    }
+                }
+            } else {
+                let idct = idct_8x8(&dequant);
+                for r in 0..8 {
+                    let row_off = (by * 8 + r) * plane_dim + bx * 8;
+                    for c in 0..8 {
+                        let idx = row_off + c;
+                        recon_plane[idx] = (ref_plane[idx] + idct[r * 8 + c]).clamp(0, 255);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Decodes only the `8x8` Inter-DCT blocks belonging to active `16x16` quadrants in `dirty_mask`.
+#[allow(clippy::too_many_arguments)]
+fn decode_plane_masked(
+    data: &[u8],
+    pos: &mut usize,
+    ref_plane: &[i32],
+    recon_plane: &mut [i32],
+    plane_dim: usize,
+    blocks_x: usize,
+    blocks_y: usize,
+    sb_cols: usize,
+    is_chroma: bool,
+    dirty_mask: u16,
+    quant: &[i32; 64],
+) -> Result<()> {
+    let mut prev_dc = 0i32;
+    for by in 0..blocks_y {
+        let sby = if is_chroma { by } else { by >> 1 };
+        for bx in 0..blocks_x {
+            let sbx = if is_chroma { bx } else { bx >> 1 };
+            let sb_idx = sby * sb_cols + sbx;
+            if (dirty_mask & (1u16 << sb_idx)) == 0 {
+                continue;
+            }
+            let dc_delta = read_coeff(data, pos)?;
+            let dc = prev_dc.saturating_add(dc_delta);
+            prev_dc = dc;
+            let deq0 = dc.saturating_mul(quant[0]).clamp(-32_768, 32_768);
+
+            if *pos >= data.len() {
+                bail!("unexpected EOF reading masked DCT RLE token");
+            }
+            let first_tok = data[*pos];
+            *pos += 1;
+            if first_tok == 0 {
+                let col0 = deq0.wrapping_mul(C4).wrapping_add(1 << 10) >> 11;
+                let dc_spatial = col0.wrapping_mul(C4).wrapping_add(1 << 16) >> 17;
+                for r in 0..8 {
+                    let row_off = (by * 8 + r) * plane_dim + bx * 8;
+                    for c in 0..8 {
+                        let idx = row_off + c;
+                        recon_plane[idx] = (ref_plane[idx] + dc_spatial).clamp(0, 255);
+                    }
+                }
+            } else {
+                let mut dequant = [0i32; 64];
+                dequant[0] = deq0;
+                let mut tok = first_tok;
+                let mut zi = 1usize;
+                loop {
+                    let run = (tok - 1) as usize;
+                    zi += run;
+                    if zi >= 64 {
+                        bail!("masked DCT RLE run overflow");
+                    }
+                    let zz = ZIGZAG[zi];
+                    let c = read_coeff(data, pos)?;
+                    dequant[zz] = c.saturating_mul(quant[zz]).clamp(-32_768, 32_768);
+                    zi += 1;
+                    if zi >= 64 {
+                        break;
+                    }
+                    if *pos >= data.len() {
+                        bail!("unexpected EOF reading masked DCT RLE token");
+                    }
+                    tok = data[*pos];
+                    *pos += 1;
+                    if tok == 0 {
+                        break;
+                    }
+                }
+                let idct = idct_8x8(&dequant);
+                for r in 0..8 {
+                    let row_off = (by * 8 + r) * plane_dim + bx * 8;
+                    for c in 0..8 {
+                        let idx = row_off + c;
+                        recon_plane[idx] = (ref_plane[idx] + idct[r * 8 + c]).clamp(0, 255);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Converts reconstructed 4:2:0 YCbCr (+ optional Alpha) planes back to BGRA, writing **only**
+/// pixels inside `16x16` quadrants whose bit is set in `dirty_mask`.
+#[allow(clippy::too_many_arguments)]
+fn ycbcr420_to_bgra_tile_masked(
+    y_plane: &[i32; 64 * 64],
+    cb_plane: &[i32; 32 * 32],
+    cr_plane: &[i32; 32 * 32],
+    a_plane: Option<&[i32; 64 * 64]>,
+    bgra: &mut [u8],
+    fb_w: u32,
+    x0: u32,
+    y0: u32,
+    tw: u32,
+    th: u32,
+    dirty_mask: u16,
+) {
+    let stride = fb_w as usize * 4;
+    let tw_u = tw as usize;
+    let th_u = th as usize;
+    let sb_cols = tw_u.div_ceil(16);
+    let sb_rows = th_u.div_ceil(16);
+    for sby in 0..sb_rows {
+        let py0 = sby * 16;
+        let py1 = (py0 + 16).min(th_u);
+        for sbx in 0..sb_cols {
+            if (dirty_mask & (1u16 << (sby * sb_cols + sbx))) == 0 {
+                continue;
+            }
+            let px0 = sbx * 16;
+            let px1 = (px0 + 16).min(tw_u);
+            for py in py0..py1 {
+                let row_base = (y0 as usize + py) * stride + (x0 as usize) * 4;
+                let cy = py >> 1;
+                for px in px0..px1 {
+                    let y_idx = py * 64 + px;
+                    let c_idx = cy * 32 + (px >> 1);
+                    let (mut r, mut g, mut b) =
+                        ycbcr_to_rgb(y_plane[y_idx], cb_plane[c_idx], cr_plane[c_idx]);
+                    let a = match a_plane {
+                        Some(ap) => {
+                            let av = ap[y_idx].clamp(0, 255) as u8;
+                            r = r.min(av);
+                            g = g.min(av);
+                            b = b.min(av);
+                            av
+                        }
+                        None => 255,
+                    };
+                    let dst = row_base + px * 4;
+                    bgra[dst] = b;
+                    bgra[dst + 1] = g;
+                    bgra[dst + 2] = r;
+                    bgra[dst + 3] = a;
+                }
+            }
+        }
+    }
+}
+
+/// Encodes a partial video-border tile using `MODE_DCT_INTER | MODE_FLAG_SUBBLOCK_MASK`,
+/// updating `ref_bgra` only inside active `16x16` quadrants so adjacent static UI stays bit-exact.
+#[allow(clippy::too_many_arguments)]
+fn write_subblock_masked_dct_inter_tile(
+    ref_bgra: &mut [u8],
+    cur_bgra: &[u8],
+    fb_w: u32,
+    x0: u32,
+    local_y0: u32,
+    tw: u32,
+    th: u32,
+    has_alpha: bool,
+    dirty_mask: u16,
+    luma_q: &[i32; 64],
+    chroma_q: &[i32; 64],
+    cur_y: &mut [i32; 64 * 64],
+    cur_cb: &mut [i32; 32 * 32],
+    cur_cr: &mut [i32; 32 * 32],
+    cur_a: &mut [i32; 64 * 64],
+    ref_y: &mut [i32; 64 * 64],
+    ref_cb: &mut [i32; 32 * 32],
+    ref_cr: &mut [i32; 32 * 32],
+    ref_a: &mut [i32; 64 * 64],
+    recon_y: &mut [i32; 64 * 64],
+    recon_cb: &mut [i32; 32 * 32],
+    recon_cr: &mut [i32; 32 * 32],
+    recon_a: &mut [i32; 64 * 64],
+    out: &mut Vec<u8>,
+) {
+    let alpha_flag = if has_alpha { MODE_FLAG_ALPHA } else { 0 };
+    out.push(MODE_DCT_INTER | MODE_FLAG_SUBBLOCK_MASK | alpha_flag);
+    out.extend_from_slice(&dirty_mask.to_le_bytes());
+
+    bgra_tile_to_ycbcr420(cur_bgra, fb_w, x0, local_y0, tw, th, cur_y, cur_cb, cur_cr);
+    bgra_tile_to_ycbcr420(ref_bgra, fb_w, x0, local_y0, tw, th, ref_y, ref_cb, ref_cr);
+    if has_alpha {
+        bgra_tile_to_alpha(cur_bgra, fb_w, x0, local_y0, tw, th, cur_a);
+        bgra_tile_to_alpha(ref_bgra, fb_w, x0, local_y0, tw, th, ref_a);
+    }
+
+    let luma_bx = (tw as usize).div_ceil(8);
+    let luma_by = (th as usize).div_ceil(8);
+    let chroma_bx = ((tw as usize).div_ceil(2)).div_ceil(8);
+    let chroma_by = ((th as usize).div_ceil(2)).div_ceil(8);
+    let sb_cols = (tw as usize).div_ceil(16);
+
+    encode_and_reconstruct_plane_masked(
+        cur_y, ref_y, recon_y, 64, luma_bx, luma_by, sb_cols, false, dirty_mask, luma_q, out,
+    );
+    encode_and_reconstruct_plane_masked(
+        cur_cb, ref_cb, recon_cb, 32, chroma_bx, chroma_by, sb_cols, true, dirty_mask, chroma_q,
+        out,
+    );
+    encode_and_reconstruct_plane_masked(
+        cur_cr, ref_cr, recon_cr, 32, chroma_bx, chroma_by, sb_cols, true, dirty_mask, chroma_q,
+        out,
+    );
+    if has_alpha {
+        encode_and_reconstruct_plane_masked(
+            cur_a, ref_a, recon_a, 64, luma_bx, luma_by, sb_cols, false, dirty_mask, luma_q, out,
+        );
+    }
+    ycbcr420_to_bgra_tile_masked(
+        recon_y,
+        recon_cb,
+        recon_cr,
+        if has_alpha { Some(recon_a) } else { None },
+        ref_bgra,
+        fb_w,
+        x0,
+        local_y0,
+        tw,
+        th,
+        dirty_mask,
+    );
+}
+
 /// HEVC-style in-loop 4-tap 8x8 boundary deblocking filter (`[p1, p0 | q0, q1]`) combined with
 /// edge-preserving Sample Adaptive Offset (SAO) anti-ringing damping.
 /// Eliminates 8x8 block grid edges inside the temporal reference loop while preserving sharp 1-px UI text.
@@ -2296,12 +2702,25 @@ struct TileTrack {
     motion_streak: u8,
     last_change: Option<Instant>,
     fidelity: TileFidelity,
+    /// Last converged local half-pel motion vector `(dx_h, dy_h)` for temporal/spatial GPU MV seeding.
+    #[cfg(feature = "gpu-encoder")]
+    last_mv_hpel: (i8, i8),
 }
 
 impl TileTrack {
     #[inline]
     const fn is_lossy(&self) -> bool {
         self.fidelity.is_lossy()
+    }
+
+    #[inline]
+    const fn is_dct(&self) -> bool {
+        matches!(
+            self.fidelity,
+            TileFidelity::FullDct { .. }
+                | TileFidelity::HalfDct { .. }
+                | TileFidelity::QuarterDct { .. }
+        )
     }
 }
 
@@ -2477,22 +2896,25 @@ impl SmartTileEncoder {
         self.pending_refresh_stage().is_some()
     }
 
-    /// Lossy tiles left unchanged for at least `SETTLED_REFINE_DELAY`, eligible for lossless
-    /// refinement inside a regular frame. Ordered with SCC UI/text tiles first and hierarchical
-    /// 4x4 Bayer spatial dispersion across the window.
+    /// Lossy tiles left unchanged for at least `SETTLED_REFINE_DELAY`, eligible for refinement
+    /// inside a regular frame while other regions (e.g. a playing video) stay active.
+    /// Returns `(stage1_fast_dct, stage2_lossless)` ordered SCC-first in hierarchical Bayer order:
+    /// small settled sets (`<= limit`) go straight to lossless; large settled sets run fast
+    /// Full-Res DCT de-blurring (at packet quality) on up to `SETTLED_STAGE1_MAX_TILES` tiles
+    /// alongside lossless lock-in.
     fn settled_refine_candidates(
         tiles: &[TileTrack],
         cols: usize,
         rows: usize,
         quality: u8,
         now: Instant,
-    ) -> Vec<(usize, usize, usize)> {
-        let limit = if quality <= 40 {
-            1
+    ) -> (Vec<(usize, usize, usize)>, Vec<(usize, usize, usize)>) {
+        let lossless_limit = if quality <= 40 {
+            8
         } else {
             SETTLED_REFINE_MAX_TILES
         };
-        let mut cands: Vec<(bool, u32, usize, usize, usize)> = Vec::new();
+        let mut all_settled: Vec<(bool, u32, bool, usize, usize, usize)> = Vec::new();
         for ty in 0..rows {
             for tx in 0..cols {
                 let tidx = ty * cols + tx;
@@ -2504,9 +2926,10 @@ impl SmartTileEncoder {
                     .last_change
                     .is_none_or(|lc| now.duration_since(lc) >= SETTLED_REFINE_DELAY);
                 if settled {
-                    cands.push((
+                    all_settled.push((
                         !t.fidelity.is_scc_hint(),
                         bayer_rank_2d(tx, ty),
+                        t.fidelity.needs_stage1_dct(),
                         tx,
                         ty,
                         tidx,
@@ -2514,12 +2937,31 @@ impl SmartTileEncoder {
                 }
             }
         }
-        cands.sort_unstable_by_key(|&(non_scc, rank, _, _, _)| (non_scc, rank));
-        cands
-            .into_iter()
-            .take(limit)
-            .map(|(_, _, tx, ty, tidx)| (tx, ty, tidx))
-            .collect()
+        all_settled.sort_unstable_by_key(|&(non_scc, rank, ..)| (non_scc, rank));
+        if all_settled.len() <= lossless_limit {
+            let lossless = all_settled
+                .into_iter()
+                .map(|(_, _, _, tx, ty, tidx)| (tx, ty, tidx))
+                .collect();
+            return (Vec::new(), lossless);
+        }
+        let mut stage1 = Vec::new();
+        let mut lossless = Vec::new();
+        for (_, _, _, tx, ty, tidx) in all_settled {
+            let needs_inframe_s1 = matches!(
+                tiles[tidx].fidelity,
+                TileFidelity::HalfDct { .. } | TileFidelity::QuarterDct { .. }
+            );
+            if needs_inframe_s1 && stage1.len() < SETTLED_STAGE1_MAX_TILES {
+                stage1.push((tx, ty, tidx));
+            } else if lossless.len() < lossless_limit {
+                lossless.push((tx, ty, tidx));
+            }
+            if stage1.len() >= SETTLED_STAGE1_MAX_TILES && lossless.len() >= lossless_limit {
+                break;
+            }
+        }
+        (stage1, lossless)
     }
 
     /// Rewrite the `u32` tile count in `scratch_packet` (located after any frame MV).
@@ -2643,6 +3085,7 @@ impl SmartTileEncoder {
             .map(|rects| damaged_tile_mask(rects, width, height, cols, rows));
         let force_all_dirty = is_keyframe && !preserve_overlap;
         let mut dirty_tiles = Vec::new();
+        let mut tile_strong = vec![false; total_tiles];
         for ty in 0..rows {
             let y0 = (ty as u32) * TILE_SIZE;
             let th = (height - y0).min(TILE_SIZE);
@@ -2663,9 +3106,22 @@ impl SmartTileEncoder {
                 let dirty = force_all_dirty
                     || (maybe_changed && !tile_equals(cmp_base, bgra, width, x0, y0, tw, th));
                 if dirty {
+                    let strong = is_keyframe
+                        || !source_valid
+                        || tile_has_strong_motion(&self.source_bgra, bgra, width, x0, y0, tw, th);
+                    tile_strong[tidx] = strong;
                     let tr = &mut self.tiles[tidx];
                     if is_keyframe {
                         tr.motion_streak = 0;
+                    } else if !strong
+                        && !tr.is_dct()
+                        && tr.motion_streak < MOTION_STREAK_THRESHOLD
+                    {
+                        // Subtle +/-1..5 change on a static/UI tile (e.g. YouTube ambient glow):
+                        // do not escalate into continuous video motion streak. Active video tiles
+                        // keep their streak across dark/slow scenes so they never explode into
+                        // expensive lossless tiles mid-video.
+                        tr.motion_streak = 1;
                     } else if let Some(prev_t) = tr.last_change {
                         if now.duration_since(prev_t) <= MOTION_WINDOW {
                             tr.motion_streak = tr.motion_streak.saturating_add(1);
@@ -2723,8 +3179,37 @@ impl SmartTileEncoder {
                 self.no_scroll_streak + 1
             };
         }
+        // While real video (>= 4 active video tiles) is playing without a global scroll,
+        // skip subtle +/-1..5 ambient-glow ticks on non-video lossless tiles instead of
+        // encoding 100+ lossless tiles (150-400 KB/frame) on every 30 FPS video frame.
+        let active_video_count = if !is_keyframe {
+            dirty_tiles
+                .iter()
+                .filter(|&&(_, _, _, _, _, _, tidx)| {
+                    self.tiles[tidx].motion_streak >= MOTION_STREAK_THRESHOLD
+                })
+                .count()
+        } else {
+            0
+        };
+        if active_video_count >= 4 && frame_mv.is_none() {
+            dirty_tiles.retain(|&(_, _, _, _, _, _, tidx)| {
+                tile_strong[tidx]
+                    || self.tiles[tidx].is_dct()
+                    || self.tiles[tidx].motion_streak >= MOTION_STREAK_THRESHOLD
+            });
+        }
         // Large motion/scroll/video updates immediately enter fast progressive lossy mode.
-        let massive_motion = !is_keyframe && dirty_tiles.len() >= (total_tiles / 6).max(12);
+        let massive_motion = !is_keyframe && dirty_tiles.len() >= (total_tiles / 12).clamp(12, 48);
+        // Cap single-frame burst DCT quality at Q64 when >= 120 tiles change at once
+        // (e.g. scrolling a fully lossless photo page or starting a large video after idle)
+        // so Frame 1 is ~2.5x smaller and never starves priority-100 audio; idle refinement
+        // restores bit-exact lossless 35-120ms later once motion stops.
+        let quality = if massive_motion && dirty_tiles.len() >= 120 {
+            quality.min(64)
+        } else {
+            quality
+        };
         let enable_local_mv = !is_keyframe && frame_mv.is_none() && massive_motion;
         let is_hidpi = width >= 1600 || height >= 1000;
         let full_screen_video =
@@ -2773,6 +3258,14 @@ impl SmartTileEncoder {
         let chroma_q = build_quant_table(&BASE_CHROMA_QUANT, quality);
 
         let dirty_tile_count = dirty_tiles.len();
+        let has_active_video_tiles = !is_keyframe
+            && dirty_tiles
+                .iter()
+                .any(|&(_, _, _, _, _, _, tidx)| self.tiles[tidx].motion_streak >= MOTION_STREAK_THRESHOLD);
+        let allow_single_frame_scaled = full_screen_video && !has_active_video_tiles;
+        // Once a video region is actively streaming (`has_active_video_tiles`), do NOT let
+        // `massive_motion` pull single-frame static UI updates outside the video into lossy DCT.
+        let allow_single_frame_lossy = massive_motion && !has_active_video_tiles;
         self.scratch_packet.clear();
         self.scratch_packet.push(PACKET_VERSION);
         let mut flags = 0u8;
@@ -2804,9 +3297,12 @@ impl SmartTileEncoder {
         };
 
         let resize_active = self.resizing;
-        // Attempt unified hardware GPU compute shader batching when encoding a large batch of full-res tiles.
-        #[cfg_attr(not(feature = "gpu-encoder"), allow(unused_mut))]
-        let mut source_copied_during_gpu = false;
+        let source_copied_during_gpu = false;
+        let prev_src_full: Option<&[u8]> = if source_valid {
+            Some(self.source_bgra.as_slice())
+        } else {
+            None
+        };
         #[cfg(not(feature = "gpu-encoder"))]
         let gpu_encoded: Option<(bool, bool, RowColorCache)> = None;
         #[cfg(feature = "gpu-encoder")]
@@ -2816,7 +3312,6 @@ impl SmartTileEncoder {
             && !prefer_quarter_res
             && dirty_tile_count >= gpu::GPU_MIN_BATCH_TILES
         {
-            let source_bgra_ref = &mut self.source_bgra;
             let prev_ref_buf = &mut self.prev_ref_bgra;
             gpu::global_gpu_engine().and_then(|engine| {
                 encode_tiles_with_gpu(
@@ -2824,6 +3319,7 @@ impl SmartTileEncoder {
                     &mut self.ref_bgra,
                     prev_ref_buf,
                     frame_mv.is_some() || enable_local_mv,
+                    prev_src_full,
                     bgra,
                     &mut self.tiles,
                     width,
@@ -2831,23 +3327,19 @@ impl SmartTileEncoder {
                     &dirty_tiles,
                     quality,
                     resize_active,
-                    massive_motion,
+                    allow_single_frame_lossy,
                     frame_mv,
                     &luma_q,
                     &chroma_q,
                     &mut self.scratch_packet,
-                    || {
-                        source_bgra_ref.resize(expected_len, 0);
-                        source_bgra_ref.copy_from_slice(bgra);
-                        source_copied_during_gpu = true;
-                    },
+                    || {},
                 )
             })
         } else {
             None
         };
 
-        let (used_lossy, used_local_mv, mut tail_row_cache) = if let Some(res) = gpu_encoded {
+        let (mut used_lossy, used_local_mv, mut tail_row_cache) = if let Some(res) = gpu_encoded {
             res
         } else {
             let prev_ref_slice: Option<&[u8]> = if frame_mv.is_some() || enable_local_mv {
@@ -2892,9 +3384,12 @@ impl SmartTileEncoder {
 
                     let cur_start_byte = (y_offset as usize) * stride;
                     let cur_chunk = &bgra[cur_start_byte..cur_start_byte + byte_len];
+                    let prev_src_chunk =
+                        prev_src_full.map(|s| &s[cur_start_byte..cur_start_byte + byte_len]);
                     band_slices.push((
                         ref_chunk,
                         cur_chunk,
+                        prev_src_chunk,
                         tile_chunk,
                         y_offset,
                         start_row * cols,
@@ -2908,8 +3403,15 @@ impl SmartTileEncoder {
                     Vec::with_capacity(num_workers);
                 std::thread::scope(|s| {
                     let mut handles = Vec::with_capacity(num_workers);
-                    for (ref_chunk, cur_chunk, tile_chunk, y_offset, tidx_offset, items) in
-                        band_slices
+                    for (
+                        ref_chunk,
+                        cur_chunk,
+                        prev_src_chunk,
+                        tile_chunk,
+                        y_offset,
+                        tidx_offset,
+                        items,
+                    ) in band_slices
                     {
                         handles.push(s.spawn(move || {
                             apply_test_overrides(test_overrides);
@@ -2921,6 +3423,7 @@ impl SmartTileEncoder {
                             encode_tile_batch(
                                 ref_chunk,
                                 prev_ref_slice,
+                                prev_src_chunk,
                                 cur_chunk,
                                 tile_chunk,
                                 width,
@@ -2932,9 +3435,10 @@ impl SmartTileEncoder {
                                 lossy_keyframe,
                                 resize_active,
                                 quality,
-                                massive_motion,
+                                allow_single_frame_lossy,
                                 prefer_half_res,
                                 prefer_quarter_res,
+                                allow_single_frame_scaled,
                                 frame_mv,
                                 &luma_q,
                                 &chroma_q,
@@ -2972,6 +3476,7 @@ impl SmartTileEncoder {
                 encode_tile_batch(
                     &mut self.ref_bgra,
                     prev_ref_slice,
+                    prev_src_full,
                     bgra,
                     &mut self.tiles,
                     width,
@@ -2983,9 +3488,10 @@ impl SmartTileEncoder {
                     lossy_keyframe,
                     resize_active,
                     quality,
-                    massive_motion,
+                    allow_single_frame_lossy,
                     prefer_half_res,
                     prefer_quarter_res,
+                    allow_single_frame_scaled,
                     frame_mv,
                     &luma_q,
                     &chroma_q,
@@ -3003,43 +3509,83 @@ impl SmartTileEncoder {
             self.scratch_packet[1] |= FLAG_PREV_REF;
         }
 
-        // Piggyback lossless refinement of settled lossy tiles (e.g. UI next to a playing video)
-        // so they sharpen while other regions keep streaming instead of waiting for full idle.
+        // Piggyback 2-stage refinement of settled lossy tiles (e.g. UI/images loaded beside a
+        // playing video) so they sharpen rapidly while the video keeps streaming.
         if !is_keyframe {
-            let refine = Self::settled_refine_candidates(&self.tiles, cols, rows, quality, now);
-            if !refine.is_empty() {
-                let mut residual_samples =
-                    Vec::with_capacity((TILE_SIZE as usize) * (TILE_SIZE as usize) * 4);
+            let (s1_refine, s2_refine) =
+                Self::settled_refine_candidates(&self.tiles, cols, rows, quality, now);
+            if !s1_refine.is_empty() || !s2_refine.is_empty() {
                 let raw_start = self.scratch_packet.len();
                 let mut refined = 0usize;
-                for &(tx, ty, tidx) in &refine {
-                    if self.scratch_packet.len() - raw_start >= SETTLED_REFINE_MAX_RAW_BYTES {
-                        break;
+                if !s1_refine.is_empty() {
+                    for &(tx, ty, tidx) in &s1_refine {
+                        if self.scratch_packet.len() - raw_start >= SETTLED_REFINE_MAX_RAW_BYTES {
+                            break;
+                        }
+                        tail_row_cache.advance_tile(tx as u32, ty as u32);
+                        let x0 = (tx as u32) * TILE_SIZE;
+                        let y0 = (ty as u32) * TILE_SIZE;
+                        let tw = (width - x0).min(TILE_SIZE);
+                        let th = (height - y0).min(TILE_SIZE);
+                        let is_scc = self.tiles[tidx].fidelity.is_scc_hint();
+                        self.scratch_packet
+                            .extend_from_slice(&(tx as u16).to_le_bytes());
+                        self.scratch_packet
+                            .extend_from_slice(&(ty as u16).to_le_bytes());
+                        write_fullres_dct_refinement_tile(
+                            &mut self.ref_bgra,
+                            bgra,
+                            width,
+                            x0,
+                            y0,
+                            tw,
+                            th,
+                            is_scc,
+                            &luma_q,
+                            &chroma_q,
+                            &mut self.scratch_packet,
+                        );
+                        self.tiles[tidx].fidelity = TileFidelity::FullDct {
+                            q: quality,
+                            scc: is_scc,
+                        };
+                        self.tiles[tidx].motion_streak = 0;
+                        used_lossy = true;
+                        refined += 1;
                     }
-                    tail_row_cache.advance_tile(tx as u32, ty as u32);
-                    let x0 = (tx as u32) * TILE_SIZE;
-                    let y0 = (ty as u32) * TILE_SIZE;
-                    let tw = (width - x0).min(TILE_SIZE);
-                    let th = (height - y0).min(TILE_SIZE);
-                    self.scratch_packet
-                        .extend_from_slice(&(tx as u16).to_le_bytes());
-                    self.scratch_packet
-                        .extend_from_slice(&(ty as u16).to_le_bytes());
-                    write_lossless_refinement_tile(
-                        &mut self.ref_bgra,
-                        bgra,
-                        width,
-                        x0,
-                        y0,
-                        tw,
-                        th,
-                        &mut tail_row_cache,
-                        &mut residual_samples,
-                        &mut self.scratch_packet,
-                    );
-                    self.tiles[tidx].fidelity = TileFidelity::Lossless;
-                    self.tiles[tidx].motion_streak = 0;
-                    refined += 1;
+                }
+                if !s2_refine.is_empty() {
+                    let mut residual_samples =
+                        Vec::with_capacity((TILE_SIZE as usize) * (TILE_SIZE as usize) * 4);
+                    for &(tx, ty, tidx) in &s2_refine {
+                        if self.scratch_packet.len() - raw_start >= SETTLED_REFINE_MAX_RAW_BYTES {
+                            break;
+                        }
+                        tail_row_cache.advance_tile(tx as u32, ty as u32);
+                        let x0 = (tx as u32) * TILE_SIZE;
+                        let y0 = (ty as u32) * TILE_SIZE;
+                        let tw = (width - x0).min(TILE_SIZE);
+                        let th = (height - y0).min(TILE_SIZE);
+                        self.scratch_packet
+                            .extend_from_slice(&(tx as u16).to_le_bytes());
+                        self.scratch_packet
+                            .extend_from_slice(&(ty as u16).to_le_bytes());
+                        write_lossless_refinement_tile(
+                            &mut self.ref_bgra,
+                            bgra,
+                            width,
+                            x0,
+                            y0,
+                            tw,
+                            th,
+                            &mut tail_row_cache,
+                            &mut residual_samples,
+                            &mut self.scratch_packet,
+                        );
+                        self.tiles[tidx].fidelity = TileFidelity::Lossless;
+                        self.tiles[tidx].motion_streak = 0;
+                        refined += 1;
+                    }
                 }
                 self.patch_tile_count(dirty_tile_count + refined);
             }
@@ -3206,9 +3752,21 @@ impl SmartTileEncoder {
                 };
                 let dirty = force_all_dirty || (flags & dirty_flag) != 0;
                 if dirty {
+                    let strong = is_keyframe
+                        || !cur_holds_prev_source
+                        || (flags & vram::SCAN_FLAG_STRONG_MOTION) != 0;
                     let tr = &mut self.tiles[tidx];
                     if is_keyframe {
                         tr.motion_streak = 0;
+                    } else if !strong
+                        && !tr.is_dct()
+                        && tr.motion_streak < MOTION_STREAK_THRESHOLD
+                    {
+                        // Subtle +/-1..5 change on a static/UI tile (e.g. YouTube ambient glow):
+                        // do not escalate into continuous video motion streak. Active video tiles
+                        // keep their streak across dark/slow scenes so they never explode into
+                        // expensive CPU lossless readback/encoding mid-video.
+                        tr.motion_streak = 1;
                     } else if let Some(prev_t) = tr.last_change {
                         if now.duration_since(prev_t) <= MOTION_WINDOW {
                             tr.motion_streak = tr.motion_streak.saturating_add(1);
@@ -3246,8 +3804,39 @@ impl SmartTileEncoder {
                 self.no_scroll_streak + 1
             };
         }
+        // While real video (>= 4 active video tiles) is playing without a global scroll,
+        // skip subtle +/-1..5 ambient-glow ticks on non-video lossless tiles instead of
+        // extracting and encoding 100+ lossless tiles (150-400 KB/frame) on every video frame.
+        let active_video_count = if !is_keyframe {
+            dirty_tiles
+                .iter()
+                .filter(|&&(_, _, _, _, _, _, tidx, _, _)| {
+                    self.tiles[tidx].motion_streak >= MOTION_STREAK_THRESHOLD
+                })
+                .count()
+        } else {
+            0
+        };
+        if active_video_count >= 4 && frame_mv.is_none() {
+            dirty_tiles.retain(|&(_, _, _, _, _, _, tidx, flags, _)| {
+                let is_strong = (flags & vram::SCAN_FLAG_STRONG_MOTION) != 0;
+                let is_solid = (flags & vram::SCAN_FLAG_SOLID) != 0;
+                let in_video = self.tiles[tidx].is_dct()
+                    || self.tiles[tidx].motion_streak >= MOTION_STREAK_THRESHOLD;
+                is_strong || is_solid || in_video
+            });
+        }
 
-        let massive_motion = !is_keyframe && dirty_tiles.len() >= (total_tiles / 6).max(12);
+        let massive_motion = !is_keyframe && dirty_tiles.len() >= (total_tiles / 12).clamp(12, 48);
+        // Cap single-frame burst DCT quality at Q64 when >= 120 tiles change at once
+        // (e.g. scrolling a fully lossless photo page or starting a large video after idle)
+        // so Frame 1 is ~2.5x smaller and never starves priority-100 audio; idle refinement
+        // restores bit-exact lossless 35-120ms later once motion stops.
+        let quality = if massive_motion && dirty_tiles.len() >= 120 {
+            quality.min(64)
+        } else {
+            quality
+        };
         let enable_local_mv = !is_keyframe && frame_mv.is_none() && massive_motion;
         let is_hidpi = width >= 1600 || height >= 1000;
         let full_screen_video =
@@ -3297,13 +3886,32 @@ impl SmartTileEncoder {
         let luma_q = build_quant_table(&BASE_LUMA_QUANT, quality);
         let chroma_q = build_quant_table(&BASE_CHROMA_QUANT, quality);
 
-        // Append settled lossy tiles as lossless refinements (forced non-lossy below), so they
-        // sharpen while other regions keep the window busy.
+        // Append settled lossy tiles (Stage-1 fast Q80 Full-Res de-blur + Stage-2 lossless lock-in)
+        // so static UI/images loaded beside a playing video sharpen rapidly without pausing video.
         let num_changed = dirty_tiles.len();
+        let has_active_video_tiles = !is_keyframe
+            && dirty_tiles
+                .iter()
+                .any(|&(_, _, _, _, _, _, tidx, _, _)| {
+                    self.tiles[tidx].motion_streak >= MOTION_STREAK_THRESHOLD
+                });
+        let allow_single_frame_scaled = full_screen_video && !has_active_video_tiles;
+        let allow_single_frame_lossy = massive_motion && !has_active_video_tiles;
+        let mut num_settled_s1 = 0usize;
         if !is_keyframe {
-            for (tx, ty, tidx) in
-                Self::settled_refine_candidates(&self.tiles, cols, rows, quality, now)
-            {
+            let (s1_refine, s2_refine) =
+                Self::settled_refine_candidates(&self.tiles, cols, rows, quality, now);
+            for (tx, ty, tidx) in s1_refine {
+                let x0 = (tx as u32) * TILE_SIZE;
+                let y0 = (ty as u32) * TILE_SIZE;
+                let tw = (width - x0).min(TILE_SIZE);
+                let th = (height - y0).min(TILE_SIZE);
+                let flags = scan_words_slice[tidx * 2];
+                let solid_px = scan_words_slice[tidx * 2 + 1];
+                dirty_tiles.push((tx, ty, x0, y0, tw, th, tidx, flags, solid_px));
+                num_settled_s1 += 1;
+            }
+            for (tx, ty, tidx) in s2_refine {
                 let x0 = (tx as u32) * TILE_SIZE;
                 let y0 = (ty as u32) * TILE_SIZE;
                 let tw = (width - x0).min(TILE_SIZE);
@@ -3313,6 +3921,7 @@ impl SmartTileEncoder {
                 dirty_tiles.push((tx, ty, x0, y0, tw, th, tidx, flags, solid_px));
             }
         }
+        let settled_s1_end = num_changed + num_settled_s1;
 
         let dirty_tile_count = dirty_tiles.len();
         self.scratch_packet.clear();
@@ -3351,7 +3960,7 @@ impl SmartTileEncoder {
                 .all(|&(_, _, _, _, _, _, tidx, sflags, _)| {
                     let wants_lossy = self.tiles[tidx].motion_streak >= MOTION_STREAK_THRESHOLD;
                     let is_solid = (sflags & vram::SCAN_FLAG_SOLID) != 0;
-                    let slot_plus1 = (sflags >> 8) as usize;
+                    let slot_plus1 = ((sflags >> 8) & 0xFF) as usize;
                     !wants_lossy
                         && (is_solid
                             || (slot_plus1 > 0 && slot_plus1 * 32768 <= fast_extract_slice.len()))
@@ -3379,7 +3988,7 @@ impl SmartTileEncoder {
                     self.tiles[tidx].fidelity = TileFidelity::Lossless;
                     commit_rects.push(vram::TileRect { x0, y0, tw, th });
                 } else {
-                    let slot = ((sflags >> 8) as usize) - 1;
+                    let slot = (((sflags >> 8) & 0xFF) as usize) - 1;
                     let ex_base = slot * 32768;
                     let cur_tile = &fast_extract_slice[ex_base..ex_base + 16384];
                     let ref_tile = &fast_extract_slice[ex_base + 16384..ex_base + 32768];
@@ -3432,21 +4041,46 @@ impl SmartTileEncoder {
         {
             let is_opaque = (sflags & vram::SCAN_FLAG_OPAQUE) != 0;
             let is_solid = (sflags & vram::SCAN_FLAG_SOLID) != 0;
-            let is_scc = (sflags & vram::SCAN_FLAG_SCC) != 0;
-            // On VRAM GPU, avoid reading back large batches of scrolling tiles to a single CPU
-            // thread (`extract_buf` = 32 KiB/tile PCIe stall). When `frame_mv.is_some()` and
-            // `dirty_tiles.len() > 24`, keep tiles on the parallel GPU pipeline so `prep_vram_tiles`
-            // skips already-on-screen text via 0-byte `MODE_MV_SKIP` in VRAM and encodes newly
-            // exposed edge tiles in parallel as Full-Res `MODE_DCT_SCC_INTER` with CfL.
+            let is_scc_raw = (sflags & vram::SCAN_FLAG_SCC) != 0;
+            // Sustained video motion (streak >= 4) inside a Half-Res video should not flip to
+            // Full-Res SCC, which creates a visible 64x64 Half-Res/Full-Res checkerboard.
+            // Require >= 2 cardinal neighbors also at streak >= 4 so stray animated UI tiles
+            // completely outside the video (e.g. hover/ambient glow/cursor) keep Full-Res SCC!
+            let inside_video_interior = prefer_half_res
+                && self.tiles[tidx].motion_streak >= 4
+                && {
+                    let mut n = 0u8;
+                    if _tx > 0 && self.tiles[tidx - 1].motion_streak >= 4 {
+                        n += 1;
+                    }
+                    if _tx + 1 < cols && self.tiles[tidx + 1].motion_streak >= 4 {
+                        n += 1;
+                    }
+                    if _ty > 0 && self.tiles[tidx - cols].motion_streak >= 4 {
+                        n += 1;
+                    }
+                    if _ty + 1 < rows && self.tiles[tidx + cols].motion_streak >= 4 {
+                        n += 1;
+                    }
+                    n >= 2
+                };
+            let is_scc = is_scc_raw && !inside_video_interior;
+            // On VRAM GPU, avoid reading back massive full-window batches (e.g. Chromium tab
+            // switches, photo-page scrolls, or large video starts > 64 tiles) to a single CPU
+            // thread (1-2 MB lossless bursts that stall tab switches and starve audio). Small and
+            // medium flat-UI updates (`<= 64` tiles) keep instant lossless Palette / TextRamp.
             let scc_exempt_lossy = is_scc
                 && !lossy_keyframe
                 && !self.resizing
                 && quality > 28
                 && if frame_mv.is_some() {
-                    dirty_tiles.len() <= 24
+                    num_changed <= 24
                 } else {
-                    self.tiles[tidx].motion_streak < MOTION_STREAK_THRESHOLD
+                    num_changed <= 64 && self.tiles[tidx].motion_streak < MOTION_STREAK_THRESHOLD
                 };
+            let is_strong = is_keyframe
+                || !cur_holds_prev_source
+                || (sflags & vram::SCAN_FLAG_STRONG_MOTION) != 0;
             let wants_lossy = !is_solid
                 && !scc_exempt_lossy
                 && if is_keyframe {
@@ -3454,8 +4088,32 @@ impl SmartTileEncoder {
                 } else {
                     i < num_changed
                         && (self.tiles[tidx].motion_streak >= MOTION_STREAK_THRESHOLD
-                            || massive_motion)
+                            || (allow_single_frame_lossy && is_strong))
                 };
+
+            let in_video_cluster = self.tiles[tidx].motion_streak >= MOTION_STREAK_THRESHOLD && {
+                let mut n = 0u8;
+                if _tx > 0 && self.tiles[tidx - 1].motion_streak >= MOTION_STREAK_THRESHOLD {
+                    n += 1;
+                }
+                if _tx + 1 < cols && self.tiles[tidx + 1].motion_streak >= MOTION_STREAK_THRESHOLD {
+                    n += 1;
+                }
+                if _ty > 0 && self.tiles[tidx - cols].motion_streak >= MOTION_STREAK_THRESHOLD {
+                    n += 1;
+                }
+                if _ty + 1 < rows
+                    && self.tiles[tidx + cols].motion_streak >= MOTION_STREAK_THRESHOLD
+                {
+                    n += 1;
+                }
+                n >= 2
+            };
+            let tile_scaled_ok = lossy_keyframe
+                || self.resizing
+                || allow_single_frame_scaled
+                || in_video_cluster;
+            let force_fullres = wants_lossy && scale > 1 && !tile_scaled_ok;
 
             let mut cflags = 0u32;
             if wants_lossy {
@@ -3473,17 +4131,52 @@ impl SmartTileEncoder {
             if is_scc {
                 cflags |= vram::CMD_FLAG_SCC;
             }
+            if force_fullres {
+                cflags |= vram::CMD_FLAG_FORCE_FULLRES;
+            }
+            if wants_lossy && !is_keyframe && frame_mv.is_none() {
+                let (mut sdx, mut sdy) = self.tiles[tidx].last_mv_hpel;
+                if sdx == 0 && sdy == 0 && _tx > 0 {
+                    (sdx, sdy) = self.tiles[tidx - 1].last_mv_hpel;
+                }
+                if sdx == 0 && sdy == 0 && _ty > 0 {
+                    (sdx, sdy) = self.tiles[tidx - cols].last_mv_hpel;
+                }
+                cflags |= ((sdx as u8 as u32) << 16) | ((sdy as u8 as u32) << 24);
+            }
 
-            let (batch_idx, extract_idx, q_word_offset) = if wants_lossy && is_opaque {
-                let eff_scale = if is_scc && scale <= 2 { 1 } else { scale };
-                let q_off = next_q_word_offset;
-                next_q_word_offset += vram::qblocks_words_per_tile(eff_scale) as u32;
-                let b = num_lossy_opaque as u32;
-                num_lossy_opaque += 1;
-                (b, u32::MAX, q_off)
-            } else if !wants_lossy && is_solid {
-                (u32::MAX, u32::MAX, 0)
+            let sb_dirty_mask = (sflags >> 16) as u16;
+            let sb_cols = (tw as usize).div_ceil(16);
+            let sb_rows = (th as usize).div_ceil(16);
+            let num_sbs = sb_cols * sb_rows;
+            let all_sbs_mask = if num_sbs == 16 {
+                u16::MAX
             } else {
+                (1u16 << num_sbs) - 1
+            };
+            let is_partial_border = !is_keyframe
+                && wants_lossy
+                && sb_dirty_mask != 0
+                && sb_dirty_mask != all_sbs_mask;
+            if i >= num_changed {
+                cflags |= vram::CMD_FLAG_NO_MV_SKIP;
+            }
+
+            let (batch_idx, extract_idx, q_word_offset) =
+                if wants_lossy && is_opaque && !is_partial_border {
+                    let eff_scale = if (is_scc && scale <= 2) || force_fullres {
+                        1
+                    } else {
+                        scale
+                    };
+                    let q_off = next_q_word_offset;
+                    next_q_word_offset += vram::qblocks_words_per_tile(eff_scale) as u32;
+                    let b = num_lossy_opaque as u32;
+                    num_lossy_opaque += 1;
+                    (b, u32::MAX, q_off)
+                } else if !wants_lossy && is_solid {
+                    (u32::MAX, u32::MAX, 0)
+                } else {
                 let e = num_extract as u32;
                 num_extract += 1;
                 (u32::MAX, e, 0)
@@ -3523,7 +4216,7 @@ impl SmartTileEncoder {
                 let mut row_cache = RowColorCache::new();
                 let resize_active = self.resizing;
 
-                for (cmd_idx, &(tx, ty, x0, y0, tw, th, tidx, _sflags, solid_px)) in
+                for (cmd_idx, &(tx, ty, x0, y0, tw, th, tidx, sflags, solid_px)) in
                     dirty_tiles.iter().enumerate()
                 {
                     let cmd = cmds[cmd_idx];
@@ -3539,6 +4232,7 @@ impl SmartTileEncoder {
                         } else {
                             tiles_slice[tidx].fidelity = TileFidelity::Lossless;
                         }
+                        tiles_slice[tidx].last_mv_hpel = (0, 0);
                         continue;
                     }
 
@@ -3546,8 +4240,9 @@ impl SmartTileEncoder {
                     let is_opaque = (cmd.flags & vram::CMD_FLAG_OPAQUE) != 0;
                     let is_solid = (cmd.flags & vram::CMD_FLAG_SOLID) != 0;
                     let is_scc_hint = (cmd.flags & vram::CMD_FLAG_SCC) != 0;
+                    let force_fullres = (cmd.flags & vram::CMD_FLAG_FORCE_FULLRES) != 0;
 
-                    if wants_lossy && is_opaque {
+                    if cmd.batch_idx != u32::MAX {
                         row_cache.advance_tile(tx as u32, ty as u32);
                         any_lossy = true;
                         out_buf.extend_from_slice(&(tx as u16).to_le_bytes());
@@ -3562,7 +4257,7 @@ impl SmartTileEncoder {
                         let q_blocks_base = q_tile_base + 1;
 
                         let mv_flag = (mv_word & 0xFF) as u8;
-                        let eff_scale = if is_scc_dct { 1 } else { scale };
+                        let eff_scale = if is_scc_dct || force_fullres { 1 } else { scale };
                         tiles_slice[tidx].fidelity = match eff_scale {
                             4 => TileFidelity::QuarterDct { scc: is_scc_hint },
                             2 => TileFidelity::HalfDct { scc: is_scc_hint },
@@ -3609,9 +4304,13 @@ impl SmartTileEncoder {
                                 let ldy = ((mv_word >> 16) & 0xFF) as u8;
                                 out_buf.push(ldx);
                                 out_buf.push(ldy);
+                                tiles_slice[tidx].last_mv_hpel = (ldx as i8, ldy as i8);
                                 any_local_mv = true;
+                            } else {
+                                tiles_slice[tidx].last_mv_hpel = (0, 0);
                             }
                         } else {
+                            tiles_slice[tidx].last_mv_hpel = (0, 0);
                             out_buf.push(mode_intra);
                         }
                         if is_scc_dct {
@@ -3646,6 +4345,7 @@ impl SmartTileEncoder {
                         out_buf.extend_from_slice(&(ty as u16).to_le_bytes());
                         write_solid_tile(solid_px, is_opaque, &mut row_cache, out_buf);
                         tiles_slice[tidx].fidelity = TileFidelity::Lossless;
+                        tiles_slice[tidx].last_mv_hpel = (0, 0);
                     } else if !wants_lossy {
                         row_cache.advance_tile(tx as u32, ty as u32);
                         out_buf.extend_from_slice(&(tx as u16).to_le_bytes());
@@ -3653,8 +4353,36 @@ impl SmartTileEncoder {
                         let ex_base = (cmd.extract_idx as usize) * 32768;
                         let cur_tile = &extract_bytes[ex_base..ex_base + 16384];
                         let ref_tile = &extract_bytes[ex_base + 16384..ex_base + 32768];
-                        if cmd_idx >= num_changed {
-                            // Settled lossy tile: residual against the lossy preview on the client.
+                        if cmd_idx >= num_changed && cmd_idx < settled_s1_end {
+                            // Stage-1 settled refinement: upgrade Half/Quarter-Res -> Full-Res
+                            // at packet `quality` so decoder dequant tables match bit-identically.
+                            let mut ref_local = [0u8; 16384];
+                            ref_local.copy_from_slice(ref_tile);
+                            let scc_hint = tiles_slice[tidx].fidelity.is_scc_hint() || is_scc_hint;
+                            write_fullres_dct_refinement_tile(
+                                &mut ref_local,
+                                cur_tile,
+                                64,
+                                0,
+                                0,
+                                tw,
+                                th,
+                                scc_hint,
+                                &luma_q,
+                                &chroma_q,
+                                out_buf,
+                            );
+                            tiles_slice[tidx].fidelity = TileFidelity::FullDct {
+                                q: quality,
+                                scc: scc_hint,
+                            };
+                            tiles_slice[tidx].motion_streak = 0;
+                            tiles_slice[tidx].last_mv_hpel = (0, 0);
+                            any_lossy = true;
+                            alpha_scatter_rects.push(vram::TileRect { x0, y0, tw, th });
+                            alpha_scatter_pixels.extend_from_slice(&ref_local);
+                        } else if cmd_idx >= settled_s1_end {
+                            // Stage-2 settled refinement: lossless residual against client preview.
                             refine_ref_local.clear();
                             refine_ref_local.extend_from_slice(ref_tile);
                             write_lossless_refinement_tile(
@@ -3670,6 +4398,28 @@ impl SmartTileEncoder {
                                 out_buf,
                             );
                             tiles_slice[tidx].motion_streak = 0;
+                            tiles_slice[tidx].last_mv_hpel = (0, 0);
+                            tiles_slice[tidx].fidelity = TileFidelity::Lossless;
+                        } else if !is_keyframe
+                            && (sflags & vram::SCAN_FLAG_STRONG_MOTION) == 0
+                        {
+                            // Subtle +/-1..3 update (e.g. YouTube ambient glow): signed modular
+                            // Golomb-Rice residual compresses 5-10x smaller than bitwise XOR.
+                            refine_ref_local.clear();
+                            refine_ref_local.extend_from_slice(ref_tile);
+                            write_lossless_refinement_tile(
+                                &mut refine_ref_local,
+                                cur_tile,
+                                64,
+                                0,
+                                0,
+                                tw,
+                                th,
+                                &mut row_cache,
+                                &mut refine_samples,
+                                out_buf,
+                            );
+                            tiles_slice[tidx].last_mv_hpel = (0, 0);
                             tiles_slice[tidx].fidelity = TileFidelity::Lossless;
                         } else {
                             let (cflags, _) = classify_cpu_tile(cur_tile, 64, 0, 0, tw, th);
@@ -3698,42 +4448,117 @@ impl SmartTileEncoder {
                             }
                         }
                     } else {
-                        // Semi-transparent lossy alpha tile: encode on 64x64 local buffer with zero-MV
+                        // Video-border partial tile (16x16 sub-block mask) or semi-transparent
+                        // lossy alpha tile: encode on 64x64 local buffer and scatter back to VRAM.
                         let ex_base = (cmd.extract_idx as usize) * 32768;
                         let cur_tile = &extract_bytes[ex_base..ex_base + 16384];
                         let mut ref_local = [0u8; 16384];
                         ref_local.copy_from_slice(&extract_bytes[ex_base + 16384..ex_base + 32768]);
-                        let mut dummy_track = [tiles_slice[tidx]];
-                        let mut local_lossy = false;
-                        let mut local_mv_unused = false;
-                        encode_tile_batch(
-                            &mut ref_local,
-                            None,
-                            cur_tile,
-                            &mut dummy_track,
-                            64,
-                            64,
-                            0,
-                            0,
-                            &[(tx, ty, 0, 0, tw, th, 0)],
-                            is_keyframe,
-                            lossy_keyframe,
-                            resize_active,
-                            quality,
-                            massive_motion,
-                            prefer_half_res,
-                            prefer_quarter_res,
-                            None,
-                            &luma_q,
-                            &chroma_q,
-                            &mut row_cache,
-                            None,
-                            out_buf,
-                            &mut local_lossy,
-                            &mut local_mv_unused,
-                        );
-                        any_lossy |= local_lossy;
-                        tiles_slice[tidx].fidelity = dummy_track[0].fidelity;
+                        let sb_dirty_mask = (sflags >> 16) as u16;
+                        let sb_cols = (tw as usize).div_ceil(16);
+                        let sb_rows = (th as usize).div_ceil(16);
+                        let num_sbs = sb_cols * sb_rows;
+                        let all_sbs_mask = if num_sbs == 16 {
+                            u16::MAX
+                        } else {
+                            (1u16 << num_sbs) - 1
+                        };
+                        if !is_keyframe && sb_dirty_mask != 0 && sb_dirty_mask != all_sbs_mask {
+                            // If this border tile scrolled in as Half/Quarter-Res, upgrade all
+                            // quadrants to Full-Res once so the static UI half de-blurs, then
+                            // crop strictly to `sb_dirty_mask` on every subsequent video frame.
+                            let prev_was_scaled = matches!(
+                                tiles_slice[tidx].fidelity,
+                                TileFidelity::HalfDct { .. } | TileFidelity::QuarterDct { .. }
+                            );
+                            let eff_mask = if prev_was_scaled {
+                                all_sbs_mask
+                            } else {
+                                sb_dirty_mask
+                            };
+                            row_cache.advance_tile(tx as u32, ty as u32);
+                            out_buf.extend_from_slice(&(tx as u16).to_le_bytes());
+                            out_buf.extend_from_slice(&(ty as u16).to_le_bytes());
+                            let mut cur_y = [0i32; 64 * 64];
+                            let mut cur_cb = [0i32; 32 * 32];
+                            let mut cur_cr = [0i32; 32 * 32];
+                            let mut cur_a = [0i32; 64 * 64];
+                            let mut ref_y = [0i32; 64 * 64];
+                            let mut ref_cb = [0i32; 32 * 32];
+                            let mut ref_cr = [0i32; 32 * 32];
+                            let mut ref_a = [0i32; 64 * 64];
+                            let mut recon_y = [0i32; 64 * 64];
+                            let mut recon_cb = [0i32; 32 * 32];
+                            let mut recon_cr = [0i32; 32 * 32];
+                            let mut recon_a = [0i32; 64 * 64];
+                            write_subblock_masked_dct_inter_tile(
+                                &mut ref_local,
+                                cur_tile,
+                                64,
+                                0,
+                                0,
+                                tw,
+                                th,
+                                !is_opaque,
+                                eff_mask,
+                                &luma_q,
+                                &chroma_q,
+                                &mut cur_y,
+                                &mut cur_cb,
+                                &mut cur_cr,
+                                &mut cur_a,
+                                &mut ref_y,
+                                &mut ref_cb,
+                                &mut ref_cr,
+                                &mut ref_a,
+                                &mut recon_y,
+                                &mut recon_cb,
+                                &mut recon_cr,
+                                &mut recon_a,
+                                out_buf,
+                            );
+                            any_lossy = true;
+                            tiles_slice[tidx].fidelity = TileFidelity::FullDct {
+                                q: quality,
+                                scc: is_scc_hint,
+                            };
+                            tiles_slice[tidx].last_mv_hpel = (0, 0);
+                        } else {
+                            let mut dummy_track = [tiles_slice[tidx]];
+                            let mut local_lossy = false;
+                            let mut local_mv_unused = false;
+                            encode_tile_batch(
+                                &mut ref_local,
+                                None,
+                                None,
+                                cur_tile,
+                                &mut dummy_track,
+                                64,
+                                64,
+                                0,
+                                0,
+                                &[(tx, ty, 0, 0, tw, th, 0)],
+                                is_keyframe,
+                                lossy_keyframe,
+                                resize_active,
+                                quality,
+                                allow_single_frame_lossy,
+                                prefer_half_res,
+                                prefer_quarter_res,
+                                allow_single_frame_scaled,
+                                None,
+                                &luma_q,
+                                &chroma_q,
+                                &mut row_cache,
+                                None,
+                                out_buf,
+                                &mut local_lossy,
+                                &mut local_mv_unused,
+                            );
+                            any_lossy |= local_lossy;
+                            tiles_slice[tidx].fidelity = dummy_track[0].fidelity;
+                            tiles_slice[tidx].last_mv_hpel = (0, 0);
+                        }
                         alpha_scatter_rects.push(vram::TileRect { x0, y0, tw, th });
                         alpha_scatter_pixels.extend_from_slice(&ref_local);
                     }
@@ -4521,6 +5346,7 @@ fn encode_tiles_with_gpu(
     ref_bgra: &mut [u8],
     prev_ref_buf: &mut Vec<u8>,
     has_prev_ref: bool,
+    prev_src_full: Option<&[u8]>,
     cur_bgra: &[u8],
     tiles: &mut [TileTrack],
     fb_w: u32,
@@ -4620,11 +5446,35 @@ fn encode_tiles_with_gpu(
         let scc_exempt_lossy = is_scc
             && !resizing
             && quality > 28
+            && (items.len() <= 64 || frame_mv.is_some())
             && (tiles[tidx].motion_streak < MOTION_STREAK_THRESHOLD || frame_mv.is_some());
+        let is_strong_tile = prev_src_full.is_none_or(|ps| {
+            tile_has_strong_motion(ps, cur_bgra, fb_w, x0, y0, tw, th)
+        });
         let wants_lossy = !is_solid
             && !scc_exempt_lossy
-            && (tiles[tidx].motion_streak >= MOTION_STREAK_THRESHOLD || massive_motion);
-        if !wants_lossy || !is_opaque {
+            && (tiles[tidx].motion_streak >= MOTION_STREAK_THRESHOLD
+                || (massive_motion && is_strong_tile));
+        let is_partial_border = if wants_lossy && is_opaque {
+            let sb_cols = (tw as usize).div_ceil(16);
+            let sb_rows = (th as usize).div_ceil(16);
+            let num_sbs = sb_cols * sb_rows;
+            let all_sbs_mask = if num_sbs == 16 {
+                u16::MAX
+            } else {
+                (1u16 << num_sbs) - 1
+            };
+            let cmp_base: &[u8] = if tiles[tidx].is_lossy() {
+                prev_src_full.unwrap_or(&*ref_bgra)
+            } else {
+                &*ref_bgra
+            };
+            let dm = compute_dirty_16x16_mask(cmp_base, cur_bgra, fb_w, x0, y0, y0, tw, th);
+            dm != 0 && dm != all_sbs_mask
+        } else {
+            false
+        };
+        if !wants_lossy || !is_opaque || is_partial_border {
             if has_prev_ref {
                 needs_prev_copy_on_cpu = true;
             }
@@ -4683,7 +5533,7 @@ fn encode_tiles_with_gpu(
                         cur_b = b;
                         last_mv = (0, 0);
                     }
-                    if let (true, Some((dx, dy))) = (has_prev_ref, frame_mv) {
+                    let mv_src_in_bounds = if let (true, Some((dx, dy))) = (has_prev_ref, frame_mv) {
                         let sx = desc.x0 as i32 - dx as i32;
                         let sy = desc.y0 as i32 - dy as i32;
                         if sx >= 0
@@ -4691,19 +5541,25 @@ fn encode_tiles_with_gpu(
                             && (sx as u32) + desc.tw <= fb_w
                             && (sy as u32) + desc.th <= fb_h
                         {
-                            let mv_sad = tile_bgra_sad(
-                                ref_slice, cur_bgra, fb_w, sx as u32, sy as u32, desc.x0, desc.y0,
-                                desc.tw, desc.th,
-                            );
-                            let zero_sad = tile_bgra_sad(
-                                ref_slice, cur_bgra, fb_w, desc.x0, desc.y0, desc.x0, desc.y0,
-                                desc.tw, desc.th,
-                            );
-                            if mv_sad < zero_sad {
-                                desc.pred_x = (sx as u32) * 2;
-                                desc.pred_y = (sy as u32) * 2;
-                                desc.has_alpha = MODE_FLAG_MV as u32;
-                            }
+                            Some((sx as u32, sy as u32))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((sx, sy)) = mv_src_in_bounds {
+                        let mv_sad = tile_bgra_sad(
+                            ref_slice, cur_bgra, fb_w, sx, sy, desc.x0, desc.y0, desc.tw, desc.th,
+                        );
+                        let zero_sad = tile_bgra_sad(
+                            ref_slice, cur_bgra, fb_w, desc.x0, desc.y0, desc.x0, desc.y0, desc.tw,
+                            desc.th,
+                        );
+                        if mv_sad < zero_sad {
+                            desc.pred_x = sx * 2;
+                            desc.pred_y = sy * 2;
+                            desc.has_alpha = MODE_FLAG_MV as u32;
                         }
                     } else if has_prev_ref {
                         if let Some((ldx, ldy, sx, sy)) = search_local_mv_2d(
@@ -4944,9 +5800,14 @@ fn encode_tiles_with_gpu(
                     };
                 }
                 TilePlan::CpuFallback { item } => {
+                    let prev_src_chunk = prev_src_full.map(|s| {
+                        let start = (y_offset as usize) * stride;
+                        &s[start..start + cur_chunk.len()]
+                    });
                     encode_tile_batch(
                         ref_chunk,
                         prev_ref_full,
+                        prev_src_chunk,
                         cur_chunk,
                         tile_chunk,
                         fb_w,
@@ -4959,6 +5820,7 @@ fn encode_tiles_with_gpu(
                         resizing,
                         quality,
                         massive_motion,
+                        false,
                         false,
                         false,
                         frame_mv,
@@ -5111,6 +5973,7 @@ fn encode_tiles_with_gpu(
 fn encode_tile_batch(
     ref_bgra: &mut [u8],
     prev_ref_full: Option<&[u8]>,
+    prev_src_chunk: Option<&[u8]>,
     cur_bgra: &[u8],
     tiles: &mut [TileTrack],
     fb_w: u32,
@@ -5125,6 +5988,7 @@ fn encode_tile_batch(
     massive_motion: bool,
     prefer_half_res: bool,
     prefer_quarter_res: bool,
+    allow_single_frame_scaled: bool,
     frame_mv: Option<(i16, i16)>,
     luma_q: &[i32; 64],
     chroma_q: &[i32; 64],
@@ -5219,7 +6083,27 @@ fn encode_tile_batch(
 
         let (scan_flags, solid_px) = classify_cpu_tile(cur_bgra, fb_w, x0, local_y0, tw, th);
         let is_solid = (scan_flags & CPU_SCAN_SOLID) != 0;
-        let is_scc = (scan_flags & CPU_SCAN_SCC) != 0;
+        let is_scc_raw = (scan_flags & CPU_SCAN_SCC) != 0;
+        let inside_video_interior = prefer_half_res
+            && tiles[local_tidx].motion_streak >= 4
+            && {
+                let cols = fb_w.div_ceil(TILE_SIZE) as usize;
+                let mut n = 0u8;
+                if tx > 0 && local_tidx > 0 && tiles[local_tidx - 1].motion_streak >= 4 {
+                    n += 1;
+                }
+                if tx + 1 < cols && local_tidx + 1 < tiles.len() && tiles[local_tidx + 1].motion_streak >= 4 {
+                    n += 1;
+                }
+                if local_tidx >= cols && tiles[local_tidx - cols].motion_streak >= 4 {
+                    n += 1;
+                }
+                if local_tidx + cols < tiles.len() && tiles[local_tidx + cols].motion_streak >= 4 {
+                    n += 1;
+                }
+                n >= 2
+            };
+        let is_scc = is_scc_raw && !inside_video_interior;
         let is_opaque = (scan_flags & CPU_SCAN_OPAQUE) != 0;
 
         if is_solid {
@@ -5233,15 +6117,83 @@ fn encode_tile_batch(
             && !lossy_keyframe
             && !resizing
             && quality > 28
+            && (items.len() <= 64 || frame_mv.is_some())
             && (tiles[local_tidx].motion_streak < MOTION_STREAK_THRESHOLD || frame_mv.is_some());
+        let is_strong_tile = is_keyframe
+            || tiles[local_tidx].is_dct()
+            || tile_has_strong_motion(ref_bgra, cur_bgra, fb_w, x0, local_y0, tw, th);
         let wants_lossy = !scc_exempt_lossy
             && if is_keyframe {
                 lossy_keyframe
             } else {
-                tiles[local_tidx].motion_streak >= MOTION_STREAK_THRESHOLD || massive_motion
+                tiles[local_tidx].motion_streak >= MOTION_STREAK_THRESHOLD
+                    || (massive_motion && is_strong_tile)
             };
         let has_alpha = wants_lossy && !is_opaque;
         let alpha_flag = if has_alpha { MODE_FLAG_ALPHA } else { 0 };
+
+        // Video-border partial tiles: if only a proper subset of 16x16 quadrants changed,
+        // update only those active quadrants at Full-Res so adjacent static UI stays 100% lossless.
+        if !is_keyframe && wants_lossy {
+            let sb_cols = (tw as usize).div_ceil(16);
+            let sb_rows = (th as usize).div_ceil(16);
+            let num_sbs = sb_cols * sb_rows;
+            let all_sbs_mask = if num_sbs == 16 {
+                u16::MAX
+            } else {
+                (1u16 << num_sbs) - 1
+            };
+            let cmp_base: &[u8] = if tiles[local_tidx].is_lossy() {
+                prev_src_chunk.unwrap_or(&*ref_bgra)
+            } else {
+                &*ref_bgra
+            };
+            let dirty_mask =
+                compute_dirty_16x16_mask(cmp_base, cur_bgra, fb_w, x0, local_y0, local_y0, tw, th);
+            if dirty_mask != 0 && dirty_mask != all_sbs_mask {
+                let prev_was_scaled = matches!(
+                    tiles[local_tidx].fidelity,
+                    TileFidelity::HalfDct { .. } | TileFidelity::QuarterDct { .. }
+                );
+                let eff_mask = if prev_was_scaled {
+                    all_sbs_mask
+                } else {
+                    dirty_mask
+                };
+                *used_lossy = true;
+                write_subblock_masked_dct_inter_tile(
+                    ref_bgra,
+                    cur_bgra,
+                    fb_w,
+                    x0,
+                    local_y0,
+                    tw,
+                    th,
+                    has_alpha,
+                    eff_mask,
+                    luma_q,
+                    chroma_q,
+                    &mut cur_y,
+                    &mut cur_cb,
+                    &mut cur_cr,
+                    &mut cur_a,
+                    &mut ref_y,
+                    &mut ref_cb,
+                    &mut ref_cr,
+                    &mut ref_a,
+                    &mut recon_y,
+                    &mut recon_cb,
+                    &mut recon_cr,
+                    &mut recon_a,
+                    out,
+                );
+                tiles[local_tidx].fidelity = TileFidelity::FullDct {
+                    q: quality,
+                    scc: is_scc,
+                };
+                continue;
+            }
+        }
 
         // Pick the best temporal predictor:
         // 1. Frame scroll MV `(sx, sy)` if a scroll was detected, else
@@ -5296,7 +6248,39 @@ fn encode_tile_batch(
         let pred_x = pred_x_hpel >> 1;
         let pred_y = pred_y_hpel >> 1;
 
-        if wants_lossy && prefer_quarter_res {
+        let in_video_cluster = tiles[local_tidx].motion_streak >= MOTION_STREAK_THRESHOLD && {
+            let cols = fb_w.div_ceil(TILE_SIZE) as usize;
+            let mut n = 0u8;
+            if tx > 0
+                && local_tidx > 0
+                && tiles[local_tidx - 1].motion_streak >= MOTION_STREAK_THRESHOLD
+            {
+                n += 1;
+            }
+            if tx + 1 < cols
+                && local_tidx + 1 < tiles.len()
+                && tiles[local_tidx + 1].motion_streak >= MOTION_STREAK_THRESHOLD
+            {
+                n += 1;
+            }
+            if local_tidx >= cols
+                && tiles[local_tidx - cols].motion_streak >= MOTION_STREAK_THRESHOLD
+            {
+                n += 1;
+            }
+            if local_tidx + cols < tiles.len()
+                && tiles[local_tidx + cols].motion_streak >= MOTION_STREAK_THRESHOLD
+            {
+                n += 1;
+            }
+            n >= 2
+        };
+        let tile_scaled_ok = lossy_keyframe
+            || resizing
+            || allow_single_frame_scaled
+            || in_video_cluster;
+
+        if wants_lossy && prefer_quarter_res && tile_scaled_ok {
             *used_lossy = true;
             bgra_tile_to_ycbcr420_quarter(
                 cur_bgra,
@@ -5445,7 +6429,7 @@ fn encode_tile_batch(
                 th,
             );
             tiles[local_tidx].fidelity = TileFidelity::QuarterDct { scc: is_scc };
-        } else if wants_lossy && prefer_half_res && !is_scc {
+        } else if wants_lossy && prefer_half_res && !is_scc && tile_scaled_ok {
             *used_lossy = true;
             bgra_tile_to_ycbcr420_half(
                 cur_bgra,
@@ -8677,6 +9661,15 @@ pub struct SmartTileDecoder {
     width: u32,
     height: u32,
     bgra: Arc<Vec<u8>>,
+    /// Display-only post-filtered framebuffer (allocated lazily only when adjacent lossy video
+    /// tiles are present; `bgra` itself remains 100% bit-exact for temporal Inter/residual decode).
+    display_bgra: Arc<Vec<u8>>,
+    /// Per-tile non-SCC video lossy scale (`0` = lossless/SCC/TextRamp, `1` = Full-Res DCT,
+    /// `2` = Half-Res DCT, `4` = Quarter-Res DCT) used to gate cross-tile `64x64` deblocking.
+    tile_video_scale: Vec<u8>,
+    /// Quality level of the most recent non-SCC video DCT tile, preserved across lossless refresh
+    /// packets so cross-tile deblocking strength does not abruptly pop during refinement.
+    last_video_quality: u8,
     /// Reusable snapshot of `bgra` before the current frame, populated when `FLAG_FRAME_MV | FLAG_PREV_REF` is set.
     prev_bgra: Vec<u8>,
     /// Lazily allocated DCT plane scratch buffers so lossless frames avoid zeroing ~104 KiB on the stack.
@@ -8688,10 +9681,10 @@ impl SmartTileDecoder {
         Self::default()
     }
 
-    /// Decode a `SmartTile` packet into the persistent BGRA framebuffer and return a clone.
+    /// Decode a `SmartTile` packet into the persistent reference BGRA framebuffer and return a clone.
     pub fn decode(&mut self, width: u32, height: u32, payload: &[u8]) -> Result<Vec<u8>> {
-        let (buf, _) = self.decode_with_damage(width, height, payload)?;
-        Ok((*buf).clone())
+        let _ = self.decode_with_damage(width, height, payload)?;
+        Ok((*self.bgra).clone())
     }
 
     /// Decode a `SmartTile` packet into the persistent BGRA framebuffer, returning a shared
@@ -8744,6 +9737,9 @@ impl SmartTileDecoder {
                 && bgra_mut.len() == (old_w as usize) * (old_h as usize) * 4;
             decoded_tile_mask.resize(max_tiles, false);
             if preserve_overlap {
+                let old_cols = old_w.div_ceil(TILE_SIZE) as usize;
+                let old_rows = old_h.div_ceil(TILE_SIZE) as usize;
+                let mut new_scales = vec![0u8; max_tiles];
                 *bgra_mut = resize_bgra_preserve_overlap(bgra_mut, old_w, old_h, width, height);
                 for ty in 0..rows {
                     let y0 = (ty as u32) * TILE_SIZE;
@@ -8756,11 +9752,21 @@ impl SmartTileDecoder {
                         let tw = (width - x0).min(TILE_SIZE);
                         if x0 + tw <= old_w {
                             decoded_tile_mask[ty * cols + tx] = true;
+                            if ty < old_rows
+                                && tx < old_cols
+                                && self.tile_video_scale.len() == old_cols * old_rows
+                            {
+                                new_scales[ty * cols + tx] =
+                                    self.tile_video_scale[ty * old_cols + tx];
+                            }
                         }
                     }
                 }
+                self.tile_video_scale = new_scales;
             } else {
                 bgra_mut.resize(expected_len, 0);
+                self.tile_video_scale.clear();
+                self.tile_video_scale.resize(max_tiles, 0);
             }
             self.width = width;
             self.height = height;
@@ -8786,6 +9792,19 @@ impl SmartTileDecoder {
             };
             pos += 12;
             apply_copy_rect(bgra_mut, width, height, op);
+            if op.w > 0 && op.h > 0 && self.tile_video_scale.len() == cols * rows {
+                let tx0 = (op.dst_x as usize) / (TILE_SIZE as usize);
+                let ty0 = (op.dst_y as usize) / (TILE_SIZE as usize);
+                let tx1 = ((op.dst_x as usize + op.w as usize).saturating_sub(1) / (TILE_SIZE as usize))
+                    .min(cols - 1);
+                let ty1 = ((op.dst_y as usize + op.h as usize).saturating_sub(1) / (TILE_SIZE as usize))
+                    .min(rows - 1);
+                for ty in ty0..=ty1 {
+                    for tx in tx0..=tx1 {
+                        self.tile_video_scale[ty * cols + tx] = 0;
+                    }
+                }
+            }
             if !full_damage {
                 damage.push((op.dst_x as i32, op.dst_y as i32, op.w as i32, op.h as i32));
             }
@@ -8843,17 +9862,19 @@ impl SmartTileDecoder {
             let tw = (width - x0).min(TILE_SIZE);
             let th = (height - y0).min(TILE_SIZE);
             let row_bytes = tw as usize * 4;
-            if !full_damage {
-                damage.push((x0 as i32, y0 as i32, tw as i32, th as i32));
-            }
 
             let has_alpha = (mode & MODE_FLAG_ALPHA) != 0;
             let use_mv = (mode & MODE_FLAG_MV) != 0;
             let use_local_mv = (mode & MODE_FLAG_LOCAL_MV) != 0;
+            let has_subblock_mask = (mode & MODE_FLAG_SUBBLOCK_MASK) != 0;
             if use_mv && use_local_mv {
                 bail!("invalid SmartTile mode with both MV and LOCAL_MV flags: {mode}");
             }
-            let base_mode = mode & !(MODE_FLAG_ALPHA | MODE_FLAG_MV | MODE_FLAG_LOCAL_MV);
+            let base_mode = mode
+                & !(MODE_FLAG_ALPHA | MODE_FLAG_MV | MODE_FLAG_LOCAL_MV | MODE_FLAG_SUBBLOCK_MASK);
+            if has_subblock_mask && (base_mode != MODE_DCT_INTER || use_mv || use_local_mv) {
+                bail!("invalid MODE_FLAG_SUBBLOCK_MASK on SmartTile mode: {mode:#x}");
+            }
             let mv_src = |x0: u32, y0: u32, tw: u32, th: u32| -> Result<(u32, u32)> {
                 let (dx, dy) = frame_mv.context("tile uses MV without FLAG_FRAME_MV")?;
                 let sx = x0 as i32 - dx as i32;
@@ -9216,6 +10237,111 @@ impl SmartTileDecoder {
                         y0,
                         tw,
                         th,
+                    );
+                }
+                MODE_DCT_INTER if has_subblock_mask => {
+                    if pos + 2 > raw.len() {
+                        bail!("unexpected EOF reading MODE_FLAG_SUBBLOCK_MASK dirty_mask");
+                    }
+                    let dirty_mask = u16::from_le_bytes([raw[pos], raw[pos + 1]]);
+                    pos += 2;
+                    let sb_cols = (tw as usize).div_ceil(16);
+                    let sb_rows = (th as usize).div_ceil(16);
+                    let num_sbs = sb_cols * sb_rows;
+                    if dirty_mask == 0 {
+                        bail!("MODE_FLAG_SUBBLOCK_MASK with zero dirty_mask");
+                    }
+                    if num_sbs < 16 && (dirty_mask >> num_sbs) != 0 {
+                        bail!(
+                            "MODE_FLAG_SUBBLOCK_MASK dirty_mask sets bits beyond {num_sbs} sub-blocks"
+                        );
+                    }
+                    let sc =
+                        dct_scratch.get_or_insert_with(|| Box::new(DctDecodeScratch::default()));
+                    let luma_bx = (tw as usize).div_ceil(8);
+                    let luma_by = (th as usize).div_ceil(8);
+                    let chroma_bx = ((tw as usize).div_ceil(2)).div_ceil(8);
+                    let chroma_by = ((th as usize).div_ceil(2)).div_ceil(8);
+                    bgra_tile_to_ycbcr420(
+                        bgra_mut,
+                        width,
+                        x0,
+                        y0,
+                        tw,
+                        th,
+                        &mut sc.ref_y,
+                        &mut sc.ref_cb,
+                        &mut sc.ref_cr,
+                    );
+                    if has_alpha {
+                        bgra_tile_to_alpha(bgra_mut, width, x0, y0, tw, th, &mut sc.ref_a);
+                    }
+                    decode_plane_masked(
+                        &raw,
+                        &mut pos,
+                        &sc.ref_y,
+                        &mut sc.recon_y,
+                        64,
+                        luma_bx,
+                        luma_by,
+                        sb_cols,
+                        false,
+                        dirty_mask,
+                        &luma_q,
+                    )?;
+                    decode_plane_masked(
+                        &raw,
+                        &mut pos,
+                        &sc.ref_cb,
+                        &mut sc.recon_cb,
+                        32,
+                        chroma_bx,
+                        chroma_by,
+                        sb_cols,
+                        true,
+                        dirty_mask,
+                        &chroma_q,
+                    )?;
+                    decode_plane_masked(
+                        &raw,
+                        &mut pos,
+                        &sc.ref_cr,
+                        &mut sc.recon_cr,
+                        32,
+                        chroma_bx,
+                        chroma_by,
+                        sb_cols,
+                        true,
+                        dirty_mask,
+                        &chroma_q,
+                    )?;
+                    if has_alpha {
+                        decode_plane_masked(
+                            &raw,
+                            &mut pos,
+                            &sc.ref_a,
+                            &mut sc.recon_a,
+                            64,
+                            luma_bx,
+                            luma_by,
+                            sb_cols,
+                            false,
+                            dirty_mask,
+                            &luma_q,
+                        )?;
+                    }
+                    ycbcr420_to_bgra_tile_masked(
+                        &sc.recon_y,
+                        &sc.recon_cb,
+                        &sc.recon_cr,
+                        if has_alpha { Some(&sc.recon_a) } else { None },
+                        bgra_mut,
+                        width,
+                        x0,
+                        y0,
+                        tw,
+                        th,
+                        dirty_mask,
                     );
                 }
                 MODE_DCT_INTER => {
@@ -9623,12 +10749,255 @@ impl SmartTileDecoder {
                 }
                 _ => bail!("unknown SmartTile mode: {mode}"),
             }
+            let tidx = (ty as usize) * cols + (tx as usize);
+            let new_video_scale = if has_subblock_mask {
+                0
+            } else {
+                match base_mode {
+                    MODE_DCT_INTRA | MODE_DCT_INTER => 1,
+                    MODE_DCT_HALF_INTRA | MODE_DCT_HALF_INTER => 2,
+                    MODE_DCT_QUARTER_INTRA | MODE_DCT_QUARTER_INTER => 4,
+                    _ => 0,
+                }
+            };
+            let prev_video_scale = if tidx < self.tile_video_scale.len() {
+                let prev = self.tile_video_scale[tidx];
+                self.tile_video_scale[tidx] = new_video_scale;
+                prev
+            } else {
+                0
+            };
+            if new_video_scale > 0 {
+                self.last_video_quality = quality;
+            }
+            if !full_damage {
+                if prev_video_scale > 0 || new_video_scale > 0 {
+                    // Expand damage by 3px on each side so compositor repaints cross-tile 64x64
+                    // deblocking transitions on both sides of the seam.
+                    let dx0 = x0.saturating_sub(3);
+                    let dy0 = y0.saturating_sub(3);
+                    let dx1 = (x0 + tw + 3).min(width);
+                    let dy1 = (y0 + th + 3).min(height);
+                    damage.push((
+                        dx0 as i32,
+                        dy0 as i32,
+                        (dx1 - dx0) as i32,
+                        (dy1 - dy0) as i32,
+                    ));
+                } else {
+                    damage.push((x0 as i32, y0 as i32, tw as i32, th as i32));
+                }
+            }
             if !decoded_tile_mask.is_empty() {
-                decoded_tile_mask[(ty as usize) * cols + (tx as usize)] = true;
+                decoded_tile_mask[tidx] = true;
             }
         }
 
-        Ok((Arc::clone(&self.bgra), damage))
+        // Display-only cross-tile 64x64 deblocking between adjacent non-SCC lossy video tiles.
+        // Leaves `self.bgra` (the temporal reference buffer) and all lossless/SCC UI untouched.
+        if has_adjacent_video_seams(&self.tile_video_scale, cols, rows) {
+            let disp = if let Some(existing) = Arc::get_mut(&mut self.display_bgra) {
+                existing.resize(expected_len, 0);
+                existing.copy_from_slice(&self.bgra);
+                existing
+            } else {
+                self.display_bgra = Arc::new((*self.bgra).clone());
+                Arc::get_mut(&mut self.display_bgra).expect("fresh Arc is unique")
+            };
+            let deblock_q = if self.last_video_quality > 0 {
+                self.last_video_quality
+            } else {
+                quality
+            };
+            deblock_cross_tile_video_seams(
+                disp,
+                width as usize,
+                height as usize,
+                cols,
+                rows,
+                &self.tile_video_scale,
+                deblock_q,
+            );
+            Ok((Arc::clone(&self.display_bgra), damage))
+        } else {
+            Ok((Arc::clone(&self.bgra), damage))
+        }
+    }
+}
+
+/// Returns `true` if any two horizontally or vertically adjacent tiles are both non-SCC video DCT.
+fn has_adjacent_video_seams(tile_video_scale: &[u8], cols: usize, rows: usize) -> bool {
+    if tile_video_scale.len() != cols * rows {
+        return false;
+    }
+    for ty in 0..rows {
+        let row = ty * cols;
+        for tx in 0..cols {
+            let s = tile_video_scale[row + tx];
+            if s == 0 {
+                continue;
+            }
+            if (tx + 1 < cols && tile_video_scale[row + tx + 1] > 0)
+                || (ty + 1 < rows && tile_video_scale[row + cols + tx] > 0)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn deblock_seam_6tap(
+    bgra: &mut [u8],
+    p2_o: usize,
+    p1_o: usize,
+    p0_o: usize,
+    q0_o: usize,
+    q1_o: usize,
+    q2_o: usize,
+    thresh: i32,
+    max_d: i32,
+    wide: bool,
+) {
+    // Preserve premultiplied-alpha invariant (`RGB <= A`): skip spans containing translucent pixels.
+    if (bgra[p1_o + 3] & bgra[p0_o + 3] & bgra[q0_o + 3] & bgra[q1_o + 3]) != 255 {
+        return;
+    }
+    let wide = wide && (bgra[p2_o + 3] & bgra[q2_o + 3]) == 255;
+    let flat_thresh = ((thresh * 3) >> 2).max(16);
+    for c in 0..3 {
+        let p1 = bgra[p1_o + c] as i32;
+        let p0 = bgra[p0_o + c] as i32;
+        let q0 = bgra[q0_o + c] as i32;
+        let q1 = bgra[q1_o + c] as i32;
+        let d_seam = (q0 - p0).abs();
+        if d_seam == 0 || d_seam >= thresh || (p1 - p0).abs() >= thresh || (q1 - q0).abs() >= thresh
+        {
+            continue;
+        }
+        if wide {
+            let p2 = bgra[p2_o + c] as i32;
+            let q2 = bgra[q2_o + c] as i32;
+            if (p1 - p0).abs() <= flat_thresh
+                && (p2 - p0).abs() <= flat_thresh
+                && (q1 - q0).abs() <= flat_thresh
+                && (q2 - q0).abs() <= flat_thresh
+            {
+                // AV1-style wide 6-tap flat-region filter: eliminates Half/Quarter-Res clamped
+                // border cliffs while remaining invariant on true linear gradients.
+                let np0 = (2 * p1 + 3 * p0 + 3 * q0 + 4) >> 3;
+                let nq0 = (3 * p0 + 3 * q0 + 2 * q1 + 4) >> 3;
+                let np1 = (3 * p2 + 3 * p1 + p0 + q0 + 4) >> 3;
+                let nq1 = (p0 + q0 + 3 * q1 + 3 * q2 + 4) >> 3;
+                let np2 = (6 * p2 + p1 + q0 + 4) >> 3;
+                let nq2 = (p0 + q1 + 6 * q2 + 4) >> 3;
+                bgra[p0_o + c] = np0.clamp(0, 255) as u8;
+                bgra[q0_o + c] = nq0.clamp(0, 255) as u8;
+                bgra[p1_o + c] = np1.clamp(0, 255) as u8;
+                bgra[q1_o + c] = nq1.clamp(0, 255) as u8;
+                bgra[p2_o + c] = np2.clamp(0, 255) as u8;
+                bgra[q2_o + c] = nq2.clamp(0, 255) as u8;
+                continue;
+            }
+        }
+        let delta = (((q0 - p0) * 3 + (p1 - q1) + 4) >> 3).clamp(-max_d, max_d);
+        if delta == 0 {
+            continue;
+        }
+        bgra[p0_o + c] = (p0 + delta).clamp(0, 255) as u8;
+        bgra[q0_o + c] = (q0 - delta).clamp(0, 255) as u8;
+        bgra[p1_o + c] = (p1 + (delta >> 1)).clamp(0, 255) as u8;
+        bgra[q1_o + c] = (q1 - (delta >> 1)).clamp(0, 255) as u8;
+    }
+}
+
+/// Adaptive 6-tap cross-tile deblocking filter across shared `64x64` vertical and horizontal seams
+/// between adjacent non-SCC video tiles (`tile_video_scale > 0`). Smooths DC quantization steps
+/// and clamped Half/Quarter-Res border seams without touching lossless or SCC UI tiles.
+fn deblock_cross_tile_video_seams(
+    bgra: &mut [u8],
+    w: usize,
+    h: usize,
+    cols: usize,
+    rows: usize,
+    tile_video_scale: &[u8],
+    quality: u8,
+) {
+    let stride = w * 4;
+    let q_term = (95i32 - quality as i32).max(0) / 2;
+
+    // 1. Vertical 64x64 seams (`x = tx * 64`)
+    for ty in 0..rows {
+        let y0 = ty * TILE_SIZE as usize;
+        let y1 = (y0 + TILE_SIZE as usize).min(h);
+        for tx in 1..cols {
+            let s_l = tile_video_scale[ty * cols + (tx - 1)];
+            let s_r = tile_video_scale[ty * cols + tx];
+            if s_l == 0 || s_r == 0 {
+                continue;
+            }
+            let x = tx * TILE_SIZE as usize;
+            if x < 3 || x + 3 > w {
+                continue;
+            }
+            let max_s = s_l.max(s_r) as i32;
+            let thresh = (18 + q_term + max_s * 8).clamp(18, 68);
+            let max_d = thresh / 2;
+            let wide = max_s >= 2;
+            for y in y0..y1 {
+                let row = y * stride;
+                deblock_seam_6tap(
+                    bgra,
+                    row + (x - 3) * 4,
+                    row + (x - 2) * 4,
+                    row + (x - 1) * 4,
+                    row + x * 4,
+                    row + (x + 1) * 4,
+                    row + (x + 2) * 4,
+                    thresh,
+                    max_d,
+                    wide,
+                );
+            }
+        }
+    }
+
+    // 2. Horizontal 64x64 seams (`y = ty * 64`)
+    for ty in 1..rows {
+        let y = ty * TILE_SIZE as usize;
+        if y < 3 || y + 3 > h {
+            continue;
+        }
+        for tx in 0..cols {
+            let s_t = tile_video_scale[(ty - 1) * cols + tx];
+            let s_b = tile_video_scale[ty * cols + tx];
+            if s_t == 0 || s_b == 0 {
+                continue;
+            }
+            let x0 = tx * TILE_SIZE as usize;
+            let x1 = (x0 + TILE_SIZE as usize).min(w);
+            let max_s = s_t.max(s_b) as i32;
+            let thresh = (18 + q_term + max_s * 8).clamp(18, 68);
+            let max_d = thresh / 2;
+            let wide = max_s >= 2;
+            for x in x0..x1 {
+                let col_off = x * 4;
+                deblock_seam_6tap(
+                    bgra,
+                    (y - 3) * stride + col_off,
+                    (y - 2) * stride + col_off,
+                    (y - 1) * stride + col_off,
+                    y * stride + col_off,
+                    (y + 1) * stride + col_off,
+                    (y + 2) * stride + col_off,
+                    thresh,
+                    max_d,
+                    wide,
+                );
+            }
+        }
     }
 }
 
@@ -9934,7 +11303,7 @@ mod tests {
         let cols = w.div_ceil(TILE_SIZE) as usize;
         let ui_tidx = cols + 1; // tile (1, 1): outside the video region
 
-        let make_frame = |video_seed: u32, ui_on: bool| -> Vec<u8> {
+        let make_frame = |video_seed: u32, ui_phase: u32| -> Vec<u8> {
             let mut buf = vec![0u8; (w * h * 4) as usize];
             let mut rng = video_seed.wrapping_mul(2_654_435_761).wrapping_add(1);
             for y in 0..h {
@@ -9948,9 +11317,9 @@ mod tests {
                             (n / 2).wrapping_add(x as u8),
                             (n / 3).wrapping_add(y as u8),
                         ]
-                    } else if ui_on && (64..128).contains(&x) && (64..128).contains(&y) {
+                    } else if ui_phase > 0 && (64..128).contains(&x) && (64..128).contains(&y) {
                         // Sharp text-like pattern that DCT cannot reproduce exactly.
-                        let on = (x * 7 + y * 3) % 5 < 2;
+                        let on = ((x + ui_phase) * 7 + y * 3) % 5 < 2;
                         if on {
                             [250, 250, 250]
                         } else {
@@ -9971,23 +11340,33 @@ mod tests {
             out
         };
 
-        let f = make_frame(0, false);
+        let f = make_frame(0, 0);
         let p0 = enc.encode(w, h, &f, 50);
         decode_and_check(&enc, &p0);
         for i in 1..3 {
-            let pkt = enc.encode(w, h, &make_frame(i, false), 50);
+            let pkt = enc.encode(w, h, &make_frame(i, 0), 50);
             decode_and_check(&enc, &pkt);
         }
 
-        // UI tile changes once mid-playback: massive motion makes it lossy (half-res).
-        let p = enc.encode(w, h, &make_frame(3, true), 50);
+        // 1. Single-frame UI update mid-playback must stay immediately lossless (never caught
+        //    in the playing video's `massive_motion` lossy mode).
+        let p = enc.encode(w, h, &make_frame(3, 1), 50);
         decode_and_check(&enc, &p);
+        assert!(
+            !enc.tiles[ui_tidx].is_lossy(),
+            "single-frame static UI tile outside video must stay lossless"
+        );
+
+        // 2. A second consecutive change on that UI tile (e.g. a brief UI animation) enters
+        //    lossy mode and then settles back to lossless without waiting for video idle.
+        let p_anim = enc.encode(w, h, &make_frame(4, 2), 50);
+        decode_and_check(&enc, &p_anim);
         assert!(enc.tiles[ui_tidx].is_lossy());
         let changed_at = enc.tiles[ui_tidx].last_change;
 
         // Video keeps playing; the unchanged UI tile must not be re-encoded every frame.
-        for i in 4..7 {
-            let pkt = enc.encode(w, h, &make_frame(i, true), 50);
+        for i in 5..8 {
+            let pkt = enc.encode(w, h, &make_frame(i, 2), 50);
             decode_and_check(&enc, &pkt);
             assert_eq!(
                 enc.tiles[ui_tidx].last_change, changed_at,
@@ -9997,7 +11376,7 @@ mod tests {
 
         // Once settled, it is refined losslessly inside a regular video frame.
         std::thread::sleep(SETTLED_REFINE_DELAY + Duration::from_millis(20));
-        let src = make_frame(7, true);
+        let src = make_frame(8, 2);
         let pkt = enc.encode(w, h, &src, 50);
         let out = decode_and_check(&enc, &pkt);
         assert!(!enc.tiles[ui_tidx].is_lossy(), "UI tile should be refined");
@@ -11331,15 +12710,31 @@ mod tests {
             }
             enc_gpu.prev_ref_bgra.resize(frame.len(), 0);
             enc_gpu.prev_ref_bgra.copy_from_slice(&enc_gpu.ref_bgra);
+            let detected_mv =
+                detect_scroll_copy_rect(&enc_gpu.ref_bgra, frame, ew, eh).and_then(|op| {
+                    let dx = op.dst_x as i32 - op.src_x as i32;
+                    let dy = op.dst_y as i32 - op.src_y as i32;
+                    if dx != 0 || dy != 0 {
+                        Some((dx as i16, dy as i16))
+                    } else {
+                        None
+                    }
+                });
             let lq = build_quant_table(&BASE_LUMA_QUANT, 75);
             let cq = build_quant_table(&BASE_CHROMA_QUANT, 75);
             let mut raw_pkt = vec![PACKET_VERSION, 0, 75, 0];
+            if let Some((dx, dy)) = detected_mv {
+                raw_pkt[1] |= FLAG_FRAME_MV;
+                raw_pkt.extend_from_slice(&dx.to_le_bytes());
+                raw_pkt.extend_from_slice(&dy.to_le_bytes());
+            }
             raw_pkt.extend_from_slice(&(dirty.len() as u32).to_le_bytes());
             let (used_lossy_gpu, used_lmv, _) = encode_tiles_with_gpu(
                 &engine,
                 &mut enc_gpu.ref_bgra,
                 &mut enc_gpu.prev_ref_bgra,
                 true,
+                None,
                 frame,
                 &mut enc_gpu.tiles,
                 ew,
@@ -11348,7 +12743,7 @@ mod tests {
                 75,
                 false,
                 true,
-                None,
+                detected_mv,
                 &lq,
                 &cq,
                 &mut raw_pkt,
@@ -11591,7 +12986,7 @@ mod tests {
             rb_swizzle: false,
             external_memory: false,
         };
-        let make_frame = |video_seed: u32, ui_on: bool| -> Vec<u8> {
+        let make_frame = |video_seed: u32, ui_phase: u32| -> Vec<u8> {
             let mut buf = vec![0u8; (w * h * 4) as usize];
             let mut rng = video_seed.wrapping_mul(2_654_435_761).wrapping_add(1);
             for y in 0..h {
@@ -11605,8 +13000,8 @@ mod tests {
                             (n / 2).wrapping_add(x as u8),
                             (n / 3).wrapping_add(y as u8),
                         ]
-                    } else if ui_on && (64..128).contains(&x) && (64..128).contains(&y) {
-                        let on = (x * 7 + y * 3) % 5 < 2;
+                    } else if ui_phase > 0 && (64..128).contains(&x) && (64..128).contains(&y) {
+                        let on = ((x + ui_phase) * 7 + y * 3) % 5 < 2;
                         if on {
                             [250, 250, 250]
                         } else {
@@ -11632,21 +13027,28 @@ mod tests {
         };
 
         for i in 0..3 {
-            step(&mut enc, &make_frame(i, false));
+            step(&mut enc, &make_frame(i, 0));
         }
-        step(&mut enc, &make_frame(3, true));
+        // 1. Single-frame UI update mid-playback stays immediately lossless on VRAM too.
+        step(&mut enc, &make_frame(3, 1));
         assert!(enc.vram_resident);
+        assert!(
+            !enc.tiles[ui_tidx].is_lossy(),
+            "single-frame static UI tile outside video must stay lossless (VRAM)"
+        );
+        // 2. A second consecutive change enters lossy mode and settles without idle.
+        step(&mut enc, &make_frame(4, 2));
         assert!(enc.tiles[ui_tidx].is_lossy());
         let changed_at = enc.tiles[ui_tidx].last_change;
-        for i in 4..7 {
-            step(&mut enc, &make_frame(i, true));
+        for i in 5..8 {
+            step(&mut enc, &make_frame(i, 2));
             assert_eq!(
                 enc.tiles[ui_tidx].last_change, changed_at,
                 "unchanged lossy UI tile was treated as dirty (VRAM)"
             );
         }
         std::thread::sleep(SETTLED_REFINE_DELAY + Duration::from_millis(20));
-        let src = make_frame(7, true);
+        let src = make_frame(8, 2);
         let out = step(&mut enc, &src);
         assert!(
             !enc.tiles[ui_tidx].is_lossy(),
@@ -12872,6 +14274,7 @@ mod tests {
                     &mut enc_g.ref_bgra,
                     &mut enc_g.prev_ref_bgra,
                     true,
+                    None,
                     &f2,
                     &mut enc_g.tiles,
                     w,
@@ -13480,6 +14883,731 @@ mod tests {
             assert_eq!(
                 *vdec.bgra, v_last,
                 "VRAM smooth scroll must converge 100% lossless on idle"
+            );
+        }
+    }
+
+    #[test]
+    fn cross_tile_video_deblock_smooths_64x64_seams_without_touching_ui_or_ref() {
+        let w = 1280u32;
+        let h = 768u32;
+        let make_frame = |phase: u32| -> Vec<u8> {
+            let mut fb = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let o = ((y * w + x) * 4) as usize;
+                    if x < 128 {
+                        // Crisp flat UI sidebar with 1px border at x=127 and sharp text bars.
+                        let is_border = x == 127 || (y % 24 == 0) || ((x % 16 == 4) && (y % 24 < 12));
+                        if is_border {
+                            fb[o..o + 4].copy_from_slice(&[235, 235, 235, 255]);
+                        } else {
+                            fb[o..o + 4].copy_from_slice(&[30, 30, 34, 255]);
+                        }
+                    } else {
+                        // Moving band-limited natural video waves + soft highlights across
+                        // 64x64 tile boundaries so low-Q scaled DCT creates real tile-seam steps.
+                        let fx = (x as f64 + phase as f64 * 23.0) / 36.0;
+                        let fy = (y as f64 + phase as f64 * 17.0) / 31.0;
+                        let r = (128.0 + 72.0 * fx.sin() + 34.0 * (fx * 1.9 + fy).cos())
+                            .clamp(8.0, 248.0);
+                        let g = (120.0 + 68.0 * fy.cos() + 32.0 * (fx - fy * 1.7).sin())
+                            .clamp(8.0, 248.0);
+                        let b = (115.0 + 64.0 * (fx * 1.3 + fy * 1.5).sin()).clamp(8.0, 248.0);
+                        fb[o] = b as u8;
+                        fb[o + 1] = g as u8;
+                        fb[o + 2] = r as u8;
+                        fb[o + 3] = 255;
+                    }
+                }
+            }
+            fb
+        };
+
+        let mut enc = SmartTileEncoder::new();
+        let mut dec = SmartTileDecoder::new();
+
+        // Keyframe
+        let f0 = make_frame(0);
+        let p0 = enc.encode(w, h, &f0, 80);
+        let (d0, _) = dec.decode_with_damage(w, h, &p0.payload).unwrap();
+        assert_eq!(*dec.bgra, enc.ref_bgra);
+        assert_eq!(*d0, f0);
+
+        // 4 consecutive video frames at low quality (Q=28) so video region enters Half/Quarter-Res DCT.
+        let mut last_frame = f0;
+        let mut last_disp = d0;
+        for step in 1..=4u32 {
+            let f = make_frame(step);
+            let pkt = enc.encode(w, h, &f, 28);
+            let (disp, _) = dec.decode_with_damage(w, h, &pkt.payload).unwrap();
+            assert_eq!(
+                *dec.bgra, enc.ref_bgra,
+                "decoder reference buffer must remain 100% bit-exact on step {step}"
+            );
+            last_frame = f;
+            last_disp = disp;
+        }
+
+        // 1. UI sidebar (x < 128) must be 100% bit-exact untouched by cross-tile video deblocking.
+        for y in 0..h {
+            for x in 0..128u32 {
+                let o = ((y * w + x) * 4) as usize;
+                assert_eq!(
+                    &last_disp[o..o + 4],
+                    &last_frame[o..o + 4],
+                    "cross-tile video deblocking touched lossless UI pixel ({x}, {y})"
+                );
+            }
+        }
+
+        // 2. Measure 64x64 seam discontinuity error (step error vs ground-truth gradient)
+        // inside the video region (x >= 192) before vs after display-only deblocking.
+        let seam_step_err_mse = |buf: &[u8]| -> f64 {
+            let mut sum = 0.0f64;
+            let mut n = 0u64;
+            for tx in 3..(w / TILE_SIZE) {
+                let bx = tx * TILE_SIZE;
+                for y in 0..h {
+                    let o0 = ((y * w + (bx - 1)) * 4) as usize;
+                    let o1 = ((y * w + bx) * 4) as usize;
+                    for c in 0..3 {
+                        let d_rec = buf[o1 + c] as f64 - buf[o0 + c] as f64;
+                        let d_src = last_frame[o1 + c] as f64 - last_frame[o0 + c] as f64;
+                        let err = d_rec - d_src;
+                        sum += err * err;
+                        n += 1;
+                    }
+                }
+            }
+            for ty in 1..(h / TILE_SIZE) {
+                let by = ty * TILE_SIZE;
+                for x in 192..w {
+                    let o0 = (((by - 1) * w + x) * 4) as usize;
+                    let o1 = ((by * w + x) * 4) as usize;
+                    for c in 0..3 {
+                        let d_rec = buf[o1 + c] as f64 - buf[o0 + c] as f64;
+                        let d_src = last_frame[o1 + c] as f64 - last_frame[o0 + c] as f64;
+                        let err = d_rec - d_src;
+                        sum += err * err;
+                        n += 1;
+                    }
+                }
+            }
+            sum / n.max(1) as f64
+        };
+
+        let raw_seam_mse = seam_step_err_mse(&dec.bgra);
+        let filt_seam_mse = seam_step_err_mse(&last_disp);
+        assert!(
+            filt_seam_mse < raw_seam_mse * 0.90,
+            "expected cross-tile deblocking to reduce 64x64 seam step error by >= 10% (raw={raw_seam_mse:.2}, filtered={filt_seam_mse:.2})"
+        );
+
+        // 3. After idle lossless refresh completes, decode_with_damage must return zero-copy exact ref.
+        let mut final_disp = last_disp;
+        while let Some(rp) =
+            enc.encode_lossless_refresh(DEFAULT_REFRESH_CHUNK_TILES, DEFAULT_REFRESH_MAX_BYTES)
+        {
+            let (d, _) = dec.decode_with_damage(w, h, &rp.payload).unwrap();
+            assert_eq!(*dec.bgra, enc.ref_bgra);
+            final_disp = d;
+        }
+        assert!(
+            Arc::ptr_eq(&final_disp, &dec.bgra),
+            "after lossless convergence, display_bgra must be zero-copy Arc::clone(&dec.bgra)"
+        );
+        assert_eq!(*final_disp, last_frame);
+    }
+
+    #[test]
+    fn subblock_16x16_mask_stops_video_spillover_onto_adjacent_ui_and_rejects_bad_masks() {
+        let w = 512u32;
+        let h = 512u32;
+        // Mixed-content window: crisp colored UI header + text at y=64..96, playing video at
+        // y=100..480 (straddling tile row ty=1 = y=64..128 and left border x=100..480!).
+        let make_frame = |phase: u32| -> Vec<u8> {
+            let mut fb = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let o = ((y * w + x) * 4) as usize;
+                    if (100..480).contains(&y) && (100..480).contains(&x) {
+                        let fx = (x as f64 + phase as f64 * 17.0) / 32.0;
+                        let fy = (y as f64 + phase as f64 * 13.0) / 29.0;
+                        fb[o] = (128.0 + 90.0 * (fx + fy).sin()).clamp(4.0, 250.0) as u8;
+                        fb[o + 1] = (120.0 + 85.0 * fy.cos()).clamp(4.0, 250.0) as u8;
+                        fb[o + 2] = (130.0 + 95.0 * fx.sin()).clamp(4.0, 250.0) as u8;
+                        fb[o + 3] = 255;
+                    } else if (68..92).contains(&y) && (x % 8 == 2 || y == 74 || y == 86) {
+                        // Crisp red/cyan UI text strokes in y=64..96 (same 64x64 tile as video y=100!)
+                        fb[o..o + 4].copy_from_slice(&[64, 196, 248, 255]);
+                    } else {
+                        fb[o..o + 4].copy_from_slice(&[30, 30, 34, 255]);
+                    }
+                }
+            }
+            fb
+        };
+
+        // 1. CPU path: verify zero spillover in y=64..96 and x=64..96 across 6 video frames at Q=30.
+        let mut enc = SmartTileEncoder::new();
+        let mut dec = SmartTileDecoder::new();
+        let f0 = make_frame(0);
+        let p0 = enc.encode(w, h, &f0, 80);
+        assert_eq!(dec.decode(w, h, &p0.payload).unwrap(), f0);
+
+        let mut last_f = f0.clone();
+        for step in 1..=6u32 {
+            let f = make_frame(step);
+            let pkt = enc.encode(w, h, &f, 30);
+            let (disp, _) = dec.decode_with_damage(w, h, &pkt.payload).unwrap();
+            assert_eq!(
+                *dec.bgra, enc.ref_bgra,
+                "CPU sub-block masked frame {step} must stay bit-exact with reference"
+            );
+            // Every pixel in y=64..96 (top two 16x16 quadrant rows of border tile row ty=1)
+            // MUST remain 100% bit-exact lossless — zero video spillover!
+            for y in 64..96u32 {
+                for x in 0..w {
+                    let o = ((y * w + x) * 4) as usize;
+                    assert_eq!(
+                        &disp[o..o + 4],
+                        &f0[o..o + 4],
+                        "video spilled onto static UI pixel ({x}, {y}) on CPU step {step}"
+                    );
+                }
+            }
+            // Same for left static margin x=64..96 (left two 16x16 quadrant cols of border col tx=1)
+            for y in 0..h {
+                for x in 64..96u32 {
+                    let o = ((y * w + x) * 4) as usize;
+                    assert_eq!(
+                        &disp[o..o + 4],
+                        &f0[o..o + 4],
+                        "video spilled onto left UI margin pixel ({x}, {y}) on CPU step {step}"
+                    );
+                }
+            }
+            last_f = f;
+        }
+        while let Some(rp) =
+            enc.encode_lossless_refresh(DEFAULT_REFRESH_CHUNK_TILES, DEFAULT_REFRESH_MAX_BYTES)
+        {
+            let _ = dec.decode(w, h, &rp.payload).unwrap();
+        }
+        assert_eq!(*dec.bgra, last_f);
+
+        // 2. VRAM GPU path: identical spillover-free guarantee.
+        #[cfg(feature = "gpu-encoder")]
+        if let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) {
+            let tex = engine.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("subblock_mask_vram_tex"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let gframe = vram::GpuTextureFrame {
+                engine: Arc::clone(&engine),
+                texture: tex.clone(),
+                view,
+                width: w,
+                height: h,
+                crop_x: 0,
+                crop_y: 0,
+                rb_swizzle: false,
+                external_memory: false,
+            };
+            let upload = |src: &[u8]| {
+                engine.queue().write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    src,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 4),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            };
+            let mut venc = SmartTileEncoder::new();
+            let mut vdec = SmartTileDecoder::new();
+            upload(&f0);
+            let _ = vdec
+                .decode(w, h, &venc.encode_gpu_texture(&gframe, 80).unwrap().payload)
+                .unwrap();
+            let mut v_last = f0.clone();
+            for step in 1..=6u32 {
+                let f = make_frame(step);
+                upload(&f);
+                let pkt = venc.encode_gpu_texture(&gframe, 30).unwrap();
+                let (disp, _) = vdec.decode_with_damage(w, h, &pkt.payload).unwrap();
+                for y in 64..96u32 {
+                    for x in 0..w {
+                        let o = ((y * w + x) * 4) as usize;
+                        assert_eq!(
+                            &disp[o..o + 4],
+                            &f0[o..o + 4],
+                            "video spilled onto static UI pixel ({x}, {y}) on VRAM step {step}"
+                        );
+                    }
+                }
+                v_last = f;
+            }
+            while let Some(rp) = venc
+                .encode_lossless_refresh(DEFAULT_REFRESH_CHUNK_TILES, DEFAULT_REFRESH_MAX_BYTES)
+            {
+                let _ = vdec.decode(w, h, &rp.payload).unwrap();
+            }
+            assert_eq!(*vdec.bgra, v_last, "VRAM sub-block masked frames must converge lossless");
+        }
+
+        // 3. Adversarial malformed MODE_FLAG_SUBBLOCK_MASK packets must be cleanly rejected.
+        let mut bad_dec = SmartTileDecoder::new();
+        let seed_pkt = compress_packet_adaptive(
+            &[
+                PACKET_VERSION,
+                FLAG_KEYFRAME,
+                80,
+                0,
+                0,
+                0,
+                0,
+                0, // 0 tiles
+            ],
+            false,
+        );
+        let _ = bad_dec.decode(40, 28, &seed_pkt).unwrap();
+
+        let make_bad_tile = |mode: u8, extra: &[u8]| -> Vec<u8> {
+            let mut raw = vec![PACKET_VERSION, 0, 60, 0, 1, 0, 0, 0, 0, 0, 0, 0, mode];
+            raw.extend_from_slice(extra);
+            compress_packet_adaptive(&raw, false)
+        };
+        // Zero mask
+        assert!(bad_dec
+            .decode(40, 28, &make_bad_tile(MODE_DCT_INTER | MODE_FLAG_SUBBLOCK_MASK, &[0, 0]))
+            .is_err());
+        // Out-of-bounds mask bit (40x28 has 3x2 = 6 sub-blocks -> bit 6 invalid)
+        assert!(bad_dec
+            .decode(40, 28, &make_bad_tile(MODE_DCT_INTER | MODE_FLAG_SUBBLOCK_MASK, &[1 << 6, 0]))
+            .is_err());
+        // Truncated mask header
+        assert!(bad_dec
+            .decode(40, 28, &make_bad_tile(MODE_DCT_INTER | MODE_FLAG_SUBBLOCK_MASK, &[1]))
+            .is_err());
+        // Invalid mode combination (Intra + SUBBLOCK_MASK)
+        assert!(bad_dec
+            .decode(40, 28, &make_bad_tile(MODE_DCT_INTRA | MODE_FLAG_SUBBLOCK_MASK, &[1, 0]))
+            .is_err());
+        // Invalid flag combination (MV + SUBBLOCK_MASK)
+        assert!(bad_dec
+            .decode(
+                40,
+                28,
+                &make_bad_tile(MODE_DCT_INTER | MODE_FLAG_SUBBLOCK_MASK | MODE_FLAG_MV, &[1, 0]),
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn mixed_content_scrolled_video_crops_edges_and_converges_all_static_tiles_on_cpu_and_vram() {
+        let w = 1280u32;
+        let h = 768u32;
+        let cols = (w / TILE_SIZE) as usize; // 20
+        let rows = (h / TILE_SIZE) as usize; // 12
+
+        // Realistic mixed-content browser window:
+        // - Top navbar (y < 96), left sidebar (x < 192), right comments (x >= 1024), bottom feed (y >= 576)
+        // - Non-64-aligned <video> rectangle at x=204..1012, y=108..564 (straddling tile borders on all 4 sides)
+        let make_page = |scroll_y: u32, video_phase: u32, card_ver: u32, spinner_phase: u32| -> Vec<u8> {
+            let mut fb = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                let wy = y + scroll_y;
+                for x in 0..w {
+                    let o = ((y * w + x) * 4) as usize;
+                    if (204..1012).contains(&x) && (108..564).contains(&y) {
+                        // Moving video inside non-64-aligned rectangle
+                        let fx = (x as f64 + video_phase as f64 * 19.0) / 34.0;
+                        let fy = (y as f64 + video_phase as f64 * 11.0) / 29.0;
+                        fb[o] = (128.0 + 92.0 * (fx + fy).sin()).clamp(8.0, 248.0) as u8;
+                        fb[o + 1] = (120.0 + 84.0 * fy.cos()).clamp(8.0, 248.0) as u8;
+                        fb[o + 2] = (130.0 + 96.0 * fx.sin()).clamp(8.0, 248.0) as u8;
+                        fb[o + 3] = 255;
+                    } else if card_ver > 0 && (0..64).contains(&x) && (320..384).contains(&y) {
+                        // Single-frame static card update at tile (0, 5) outside video
+                        let p = ((x * 5 + y * 9 + card_ver * 41) & 0xFF) as u8;
+                        fb[o..o + 4].copy_from_slice(&[p, p.wrapping_add(50), 210, 255]);
+                    } else if spinner_phase > 0
+                        && (1152..1216).contains(&x)
+                        && (320..384).contains(&y)
+                    {
+                        // Isolated 1-tile animated UI widget at tile (18, 5) outside video
+                        let p = ((x * 7 + y * 13 + spinner_phase * 37) & 0xFF) as u8;
+                        fb[o..o + 4].copy_from_slice(&[200, p, p.wrapping_add(80), 255]);
+                    } else {
+                        // Crisp static UI text/cards/thumbnails outside video
+                        let is_text = ((wy % 20) == 6 || (wy % 20) == 12) && ((x % 9) < 5);
+                        let is_thumb = (1040..1260).contains(&x) && ((wy % 96) < 48);
+                        if is_thumb {
+                            fb[o] = ((x.wrapping_mul(3) + wy) & 0xFF) as u8;
+                            fb[o + 1] = ((x ^ wy) & 0xFF) as u8;
+                            fb[o + 2] = ((wy.wrapping_mul(5)) & 0xFF) as u8;
+                            fb[o + 3] = 255;
+                        } else if is_text {
+                            fb[o..o + 4].copy_from_slice(&[228, 228, 234, 255]);
+                        } else {
+                            fb[o..o + 4].copy_from_slice(&[28, 28, 32, 255]);
+                        }
+                    }
+                }
+            }
+            fb
+        };
+
+        let is_strictly_outside_video = |tx: usize, ty: usize| -> bool {
+            // Video spans x=204..1012 (tx=3..=15) and y=108..564 (ty=1..=8)
+            !(3..16).contains(&tx) || !(1..9).contains(&ty)
+        };
+
+        // Helper that runs the full mixed-content lifecycle on any encoder closure (CPU or VRAM).
+        let run_scenario = |label: &str,
+                            mut encode_step: Box<
+            dyn FnMut(&mut SmartTileEncoder, &[u8], u8) -> SmartTilePacket,
+        >,
+                            check_cpu_ref: bool| {
+            let mut enc = SmartTileEncoder::new();
+            let mut dec = SmartTileDecoder::new();
+
+            // Keyframe
+            let f0 = make_page(0, 0, 0, 0);
+            let p0 = encode_step(&mut enc, &f0, 80);
+            let (d0, _) = dec.decode_with_damage(w, h, &p0.payload).unwrap();
+            assert_eq!(*d0, f0, "{label}: keyframe mismatch");
+
+            // Phase 1: Scroll video into view for 3 frames at Half-Res Q=48
+            for s in 1..=3u32 {
+                let f = make_page(s * 36, s, 0, 0);
+                let pkt = encode_step(&mut enc, &f, 48);
+                let _ = dec.decode_with_damage(w, h, &pkt.payload).unwrap();
+                if check_cpu_ref {
+                    assert_eq!(*dec.bgra, enc.ref_bgra, "{label}: scroll {s} ref mismatch");
+                }
+            }
+
+            // Phase 2: Stop scrolling (scroll_y=108), wait past SETTLED_REFINE_DELAY, then
+            // play 25 consecutive video frames at Q=48 (no idle!).
+            std::thread::sleep(SETTLED_REFINE_DELAY + Duration::from_millis(20));
+            let mut top_border_snapshot = Vec::new();
+            let mut last_disp = d0;
+            let mut last_src = f0;
+            for v in 4..=28u32 {
+                let f = make_page(108, v, 0, 0);
+                let pkt = encode_step(&mut enc, &f, 48);
+                let (disp, _) = dec.decode_with_damage(w, h, &pkt.payload).unwrap();
+                if check_cpu_ref {
+                    assert_eq!(*dec.bgra, enc.ref_bgra, "{label}: video frame {v} ref mismatch");
+                }
+                if v == 10 {
+                    // Snapshot top border UI strip y=64..96 (inside border tile row ty=1)
+                    // after initial border Half-Res -> Full-Res upgrade has landed.
+                    let start = (64 * w * 4) as usize;
+                    let end = (96 * w * 4) as usize;
+                    top_border_snapshot = disp[start..end].to_vec();
+                } else if v > 10 {
+                    // Across frames 11..=28, top border UI strip y=64..96 MUST remain
+                    // 100% frozen untouched (video cropped to 16x16 quadrants even after scroll!).
+                    let start = (64 * w * 4) as usize;
+                    let end = (96 * w * 4) as usize;
+                    assert_eq!(
+                        &disp[start..end],
+                        &top_border_snapshot[..],
+                        "{label}: top video-border UI strip mutated on video frame {v}"
+                    );
+                }
+                last_disp = disp;
+                last_src = f;
+            }
+
+            // Assert 100% of static tiles strictly outside the video converged to Lossless
+            // and match ground-truth pixels bit-for-bit (ZERO stray static tiles stuck lossy!).
+            let mut stray_lossy = Vec::new();
+            for ty in 0..rows {
+                for tx in 0..cols {
+                    if !is_strictly_outside_video(tx, ty) {
+                        continue;
+                    }
+                    let tidx = ty * cols + tx;
+                    if enc.tiles[tidx].is_lossy() {
+                        stray_lossy.push((tx, ty, enc.tiles[tidx].fidelity));
+                    }
+                    let x0 = (tx as u32) * TILE_SIZE;
+                    let y0 = (ty as u32) * TILE_SIZE;
+                    for py in 0..TILE_SIZE {
+                        let off = (((y0 + py) * w + x0) * 4) as usize;
+                        assert_eq!(
+                            &last_disp[off..off + (TILE_SIZE as usize * 4)],
+                            &last_src[off..off + (TILE_SIZE as usize * 4)],
+                            "{label}: stray static tile ({tx},{ty}) row {py} not bit-exact lossless"
+                        );
+                    }
+                }
+            }
+            assert!(
+                stray_lossy.is_empty(),
+                "{label}: stray static tiles outside video remained lossy: {stray_lossy:?}"
+            );
+
+            // Phase 3a: Single-frame static card update at (0, 5) outside video must stay Lossless!
+            let f_card = make_page(108, 29, 1, 0);
+            let p_card = encode_step(&mut enc, &f_card, 48);
+            let _ = dec.decode_with_damage(w, h, &p_card.payload).unwrap();
+            assert!(
+                !enc.tiles[5 * cols].is_lossy(),
+                "{label}: single-frame static card update outside video was caught as lossy"
+            );
+
+            // Phase 3b: Isolated 1-tile animated UI widget at (18, 5) outside video must NEVER
+            // drop into Half-Res or Quarter-Res (2D video-cluster gating).
+            for sp in 1..=5u32 {
+                let f_sp = make_page(108, 29 + sp, 1, sp);
+                let p_sp = encode_step(&mut enc, &f_sp, 48);
+                let _ = dec.decode_with_damage(w, h, &p_sp.payload).unwrap();
+                let fid = enc.tiles[5 * cols + 18].fidelity;
+                assert!(
+                    !matches!(fid, TileFidelity::HalfDct { .. } | TileFidelity::QuarterDct { .. }),
+                    "{label}: isolated 1-tile UI widget outside video dropped to scaled DCT: {fid:?}"
+                );
+            }
+        };
+
+        // 1. Run full mixed-content lifecycle on CPU path
+        run_scenario(
+            "CPU",
+            Box::new(move |enc, bgra, q| enc.encode(w, h, bgra, q)),
+            true,
+        );
+
+        // 2. Run full mixed-content lifecycle on VRAM GPU path
+        #[cfg(feature = "gpu-encoder")]
+        if let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) {
+            let tex = engine.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("mixed_content_vram_tex"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let gframe = vram::GpuTextureFrame {
+                engine: Arc::clone(&engine),
+                texture: tex.clone(),
+                view,
+                width: w,
+                height: h,
+                crop_x: 0,
+                crop_y: 0,
+                rb_swizzle: false,
+                external_memory: false,
+            };
+            run_scenario(
+                "VRAM",
+                Box::new(move |enc, bgra, q| {
+                    engine.queue().write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        bgra,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(w * 4),
+                            rows_per_image: Some(h),
+                        },
+                        wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    enc.encode_gpu_texture(&gframe, q).unwrap()
+                }),
+                false,
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_content_ambient_glow_outside_video_stays_lossless_and_preserves_16x16_crop() {
+        let w = 1280u32;
+        let h = 768u32;
+        let cols = (w / TILE_SIZE) as usize;
+        let rows = (h / TILE_SIZE) as usize;
+
+        // Simulates a browser video player with YouTube-style Ambient Mode glow extending
+        // 1-2 full tiles outside the <video> rect (shifting background pixels by +/-1..2 RGB
+        // every frame) with crisp text/UI sitting on top of the glow.
+        let make_ambient_frame = |phase: u32| -> Vec<u8> {
+            let mut fb = vec![0u8; (w * h * 4) as usize];
+            let glow = (phase % 3) as u8; // +/-1..2 subtle ambient glow tick every frame
+            for y in 0..h {
+                for x in 0..w {
+                    let o = ((y * w + x) * 4) as usize;
+                    if (204..1012).contains(&x) && (108..564).contains(&y) {
+                        let fx = (x as f64 + phase as f64 * 17.0) / 30.0;
+                        let fy = (y as f64 + phase as f64 * 13.0) / 27.0;
+                        fb[o] = (128.0 + 90.0 * (fx + fy).sin()).clamp(8.0, 248.0) as u8;
+                        fb[o + 1] = (120.0 + 85.0 * fy.cos()).clamp(8.0, 248.0) as u8;
+                        fb[o + 2] = (130.0 + 95.0 * fx.sin()).clamp(8.0, 248.0) as u8;
+                        fb[o + 3] = 255;
+                    } else {
+                        let in_halo = (64..1152).contains(&x) && (0..640).contains(&y);
+                        let is_text = ((y % 20) == 6 || (y % 20) == 12) && ((x % 9) < 5);
+                        if is_text {
+                            fb[o..o + 4].copy_from_slice(&[230, 230, 236, 255]);
+                        } else if in_halo {
+                            // Subtle +/-1..2 ambient glow on a smooth radial gradient
+                            let grad = ((x / 16 + y / 16) & 15) as u8;
+                            fb[o] = 24 + grad + glow;
+                            fb[o + 1] = 22 + (grad / 2) + (glow / 2);
+                            fb[o + 2] = 28 + grad + glow;
+                            fb[o + 3] = 255;
+                        } else {
+                            fb[o..o + 4].copy_from_slice(&[26, 26, 30, 255]);
+                        }
+                    }
+                }
+            }
+            fb
+        };
+
+        let is_strictly_outside_video = |tx: usize, ty: usize| -> bool {
+            !(3..16).contains(&tx) || !(1..9).contains(&ty)
+        };
+
+        let run_ambient = |label: &str,
+                           mut encode_step: Box<
+            dyn FnMut(&mut SmartTileEncoder, &[u8], u8) -> SmartTilePacket,
+        >| {
+            let mut enc = SmartTileEncoder::new();
+            let mut dec = SmartTileDecoder::new();
+            let f0 = make_ambient_frame(0);
+            let p0 = encode_step(&mut enc, &f0, 80);
+            let _ = dec.decode_with_damage(w, h, &p0.payload).unwrap();
+
+            for step in 1..=8u32 {
+                let f = make_ambient_frame(step);
+                let pkt = encode_step(&mut enc, &f, 45);
+                let _ = dec.decode_with_damage(w, h, &pkt.payload).unwrap();
+            }
+
+            // Every tile 1-2 tiles outside the video (even inside the animated Ambient Mode
+            // glow halo!) must stay crisp lossless/TextRamp — NEVER video DCT!
+            for ty in 0..rows {
+                for tx in 0..cols {
+                    if !is_strictly_outside_video(tx, ty) {
+                        continue;
+                    }
+                    let fid = enc.tiles[ty * cols + tx].fidelity;
+                    assert!(
+                        matches!(fid, TileFidelity::Lossless | TileFidelity::TextRamp),
+                        "{label}: ambient-glow tile ({tx},{ty}) outside video was caught as video DCT: {fid:?}"
+                    );
+                }
+            }
+
+            // Border tile (tx=6, ty=1) above the video (y=64..96 is Ambient Mode UI, y=108..128 is video)
+            // must stay FullDct (16x16 cropped) rather than dropping to HalfDct!
+            let border_fid = enc.tiles[cols + 6].fidelity;
+            assert!(
+                !matches!(
+                    border_fid,
+                    TileFidelity::HalfDct { .. } | TileFidelity::QuarterDct { .. }
+                ),
+                "{label}: video border tile with ambient glow dropped to scaled DCT: {border_fid:?}"
+            );
+        };
+
+        run_ambient("CPU", Box::new(move |enc, bgra, q| enc.encode(w, h, bgra, q)));
+
+        #[cfg(feature = "gpu-encoder")]
+        if let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) {
+            let tex = engine.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("ambient_glow_vram_tex"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let gframe = vram::GpuTextureFrame {
+                engine: Arc::clone(&engine),
+                texture: tex.clone(),
+                view,
+                width: w,
+                height: h,
+                crop_x: 0,
+                crop_y: 0,
+                rb_swizzle: false,
+                external_memory: false,
+            };
+            run_ambient(
+                "VRAM",
+                Box::new(move |enc, bgra, q| {
+                    engine.queue().write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        bgra,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(w * 4),
+                            rows_per_image: Some(h),
+                        },
+                        wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    enc.encode_gpu_texture(&gframe, q).unwrap()
+                }),
             );
         }
     }
