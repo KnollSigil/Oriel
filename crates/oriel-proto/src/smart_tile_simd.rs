@@ -1577,10 +1577,14 @@ pub mod avx2 {
                     _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(vacb, y_ac), c32), 6);
                 let dcr =
                     _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(vacr, y_ac), c32), 6);
-                let cb =
-                    _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(cb_base, dcb), zero), max255);
-                let cr =
-                    _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(cr_base, dcr), zero), max255);
+                let cb = _mm256_min_epi32(
+                    _mm256_max_epi32(_mm256_add_epi32(cb_base, dcb), zero),
+                    max255,
+                );
+                let cr = _mm256_min_epi32(
+                    _mm256_max_epi32(_mm256_add_epi32(cr_base, dcr), zero),
+                    max255,
+                );
 
                 let c = _mm256_sub_epi32(cb, c128);
                 let d = _mm256_sub_epi32(cr, c128);

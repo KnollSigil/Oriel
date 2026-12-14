@@ -1859,11 +1859,9 @@ impl EventForwarder {
                     oriel_proto::smart_tile::RefreshStage::Lossless => POPUP_IDLE_REFRESH_DELAY,
                 };
                 let stage_wait = target_delay.saturating_sub(st.last_update.elapsed());
-                let pace_wait = st
-                    .last_refresh_sent
-                    .map_or(Duration::ZERO, |t| {
-                        POPUP_REFRESH_CHUNK_PACING.saturating_sub(t.elapsed())
-                    });
+                let pace_wait = st.last_refresh_sent.map_or(Duration::ZERO, |t| {
+                    POPUP_REFRESH_CHUNK_PACING.saturating_sub(t.elapsed())
+                });
                 Some((wid, stage_wait.max(pace_wait)))
             })
             .min_by_key(|&(_, wait)| wait)
