@@ -86,7 +86,7 @@ fn use_gpu() -> bool {
 /// Tile edge length in pixels (must be a multiple of 16 for 4:2:0 8x8 DCT blocks).
 pub const TILE_SIZE: u32 = 64;
 
-const PACKET_VERSION: u8 = 3;
+const PACKET_VERSION: u8 = 4;
 const FLAG_KEYFRAME: u8 = 1 << 0;
 /// Frame carries a dominant scroll motion vector `(mv_dx, mv_dy)` (`i16`, `i16`) after copy rects,
 /// allowing tiles to use `MODE_MV_SKIP` or `MODE_FLAG_MV` against the previous reference frame.
@@ -137,9 +137,24 @@ const CPU_SCAN_SCC: u8 = 1 << 2;
 /// Bit flag OR'd onto Full-Res `MODE_DCT_INTER` (zero-MV) to carry a 2-byte `u16` `dirty_16x16_mask`
 /// so video-border tiles update only active `16x16` quadrants and leave adjacent static UI untouched.
 const MODE_FLAG_SUBBLOCK_MASK: u8 = 1 << 4;
+/// Bit flag OR'd onto `MODE_DCT_INTRA` / `MODE_DCT_SCC_INTRA` for JPEG XL-style Spectral Progressive
+/// Pass 1 (DC + low-AC zig-zag indices `0..SPECTRAL_SPLIT`). Disjoint from `MODE_FLAG_SUBBLOCK_MASK`
+/// because Intra modes never carry a sub-block mask.
+const MODE_FLAG_SPECTRAL_BASE: u8 = 1 << 4;
 /// Bit flag OR'd onto any `MODE_DCT_*INTER` tile mode to carry a per-tile 2D motion vector
 /// `(dx: i8, dy: i8)` for panning video and moving objects.
 const MODE_FLAG_LOCAL_MV: u8 = 1 << 5;
+/// Bit flag OR'd onto `MODE_DCT_INTRA` / `MODE_DCT_SCC_INTRA` for JPEG XL-style Spectral Progressive
+/// Pass 2 (high-AC zig-zag indices `SPECTRAL_SPLIT..64`), accumulated onto cached Pass-1 coefficients
+/// in the DCT domain with zero duplicate bits and 100% bit-exact parity with single-pass Full-Res DCT.
+const MODE_FLAG_SPECTRAL_HF: u8 = 1 << 5;
+/// Zig-zag cutoff between Spectral Pass 1 (`0..10`, exact 4x4 upper-left frequency triangle
+/// `row + col <= 3`) and Spectral Pass 2 (`10..64`, remaining 54 high-frequency AC coefficients).
+const SPECTRAL_SPLIT: usize = 10;
+/// Minimum dirty tile count in a single frame to engage Spectral Progressive Pass 1 on Intra tiles
+/// (tab switches, new windows, photo-page scrolls, scene cuts), matching the `> 64` tile burst
+/// threshold so small/medium UI edits stay single-pass.
+const SPECTRAL_BURST_MIN_TILES: usize = 65;
 /// Bit flag OR'd onto any `MODE_DCT_*INTER` tile mode to predict from `(x0 - mv_dx, y0 - mv_dy)`
 /// in the previous reference frame instead of `(x0, y0)`.
 const MODE_FLAG_MV: u8 = 1 << 6;
@@ -1160,7 +1175,6 @@ fn encode_plane_qblocks(
 /// per block, two `i16` coefficients per word in natural order) and emits identical bytes.
 /// Blocks without AC coefficients, the common case on UI content, skip unpacking and the
 /// zigzag scan.
-#[cfg(any(feature = "gpu-encoder", test))]
 fn encode_plane_packed(words: &[i32], blocks_x: usize, blocks_y: usize, out: &mut Vec<u8>) {
     let count = blocks_x * blocks_y;
     let mut dcs = [0i32; 64];
@@ -1463,6 +1477,519 @@ fn decode_plane_ext(
                         for c in 0..8 {
                             recon_plane[row_off + c] = (idct[r * 8 + c] + 128).clamp(0, 255);
                         }
+                    }
+                }
+            }
+        }
+    }
+    if apply_loop_filter {
+        deblock_and_sao_plane(recon_plane, plane_dim, blocks_x, blocks_y, quant[0]);
+    }
+    Ok(())
+}
+
+/// Returns `true` iff natural 8x8 DCT index `k = row * 8 + col` belongs to Spectral Pass 1
+/// (`ZIGZAG[0..SPECTRAL_SPLIT]`, which is the exact 4x4 upper-left triangle `row + col <= 3`).
+#[inline]
+const fn is_spectral_base_natural(k: usize) -> bool {
+    ((k >> 3) + (k & 7)) <= 3
+}
+
+/// Serialize Spectral Pass 1 (`zi = 0..SPECTRAL_SPLIT`) for one quantized 8x8 block.
+#[inline]
+fn encode_rle_block_spectral_base(q_block: &[i32; 64], prev_dc: &mut i32, out: &mut Vec<u8>) {
+    let dc = q_block[0];
+    write_coeff(out, dc - *prev_dc);
+    *prev_dc = dc;
+
+    let mut last_nz = 0usize;
+    for zi in (1..SPECTRAL_SPLIT).rev() {
+        if q_block[ZIGZAG[zi]] != 0 {
+            last_nz = zi;
+            break;
+        }
+    }
+    if last_nz == 0 {
+        out.push(0); // EOB immediately
+        return;
+    }
+
+    let mut zeros = 0u8;
+    for zi in 1..=last_nz {
+        let v = q_block[ZIGZAG[zi]];
+        if v == 0 {
+            zeros += 1;
+        } else {
+            out.push(zeros + 1);
+            write_coeff(out, v);
+            zeros = 0;
+        }
+    }
+    if last_nz < SPECTRAL_SPLIT - 1 {
+        out.push(0); // EOB
+    }
+}
+
+/// Serialize Spectral Pass 2 (`zi = SPECTRAL_SPLIT..64`) for one quantized 8x8 block.
+#[inline]
+fn encode_rle_block_spectral_hf(q_block: &[i32; 64], out: &mut Vec<u8>) {
+    let mut last_nz = 0usize;
+    for zi in (SPECTRAL_SPLIT..64).rev() {
+        if q_block[ZIGZAG[zi]] != 0 {
+            last_nz = zi;
+            break;
+        }
+    }
+    if last_nz == 0 {
+        out.push(0); // No HF coefficients in this block
+        return;
+    }
+
+    let mut zeros = 0u8;
+    for zi in SPECTRAL_SPLIT..=last_nz {
+        let v = q_block[ZIGZAG[zi]];
+        if v == 0 {
+            zeros += 1;
+        } else {
+            out.push(zeros + 1);
+            write_coeff(out, v);
+            zeros = 0;
+        }
+    }
+    if last_nz < 63 {
+        out.push(0); // EOB
+    }
+}
+
+/// Returns `true` if any packed GPU quantized block in `words` (`num_blocks * 32` `i32`s)
+/// has a non-zero high-frequency coefficient (`zi in SPECTRAL_SPLIT..64`).
+fn packed_blocks_have_hf(words: &[i32], num_blocks: usize) -> bool {
+    for i in 0..num_blocks {
+        let blk = &words[i * 32..i * 32 + 32];
+        for (j, &w) in blk.iter().enumerate() {
+            if w == 0 {
+                continue;
+            }
+            let k0 = j * 2;
+            let k1 = k0 + 1;
+            let wu = w as u32;
+            if !is_spectral_base_natural(k0) && (wu & 0xFFFF) != 0 {
+                return true;
+            }
+            if !is_spectral_base_natural(k1) && (wu >> 16) != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Packs `q_blocks` (`count` blocks of `[i32; 64]`) into the GPU-compatible `i16x2` layout
+/// (`count * 32` `i32` words) for compact `EncoderSpectralState` caching.
+fn pack_qblocks_i16x2(q_blocks: &[[i32; 64]], out_words: &mut Vec<i32>) {
+    out_words.reserve(q_blocks.len() * 32);
+    for blk in q_blocks {
+        for j in 0..32 {
+            let q0 = blk[j * 2].clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16 as u32;
+            let q1 = blk[j * 2 + 1].clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16 as u32;
+            out_words.push((q0 | (q1 << 16)) as i32);
+        }
+    }
+}
+
+/// Serialize Spectral Pass 1 (`zi = 0..SPECTRAL_SPLIT`) from packed `i16x2` blocks.
+fn encode_plane_packed_spectral_base(
+    words: &[i32],
+    blocks_x: usize,
+    blocks_y: usize,
+    out: &mut Vec<u8>,
+) {
+    let count = blocks_x * blocks_y;
+    let mut dcs = [0i32; 64];
+    for (i, dc) in dcs.iter_mut().enumerate().take(count) {
+        *dc = (words[i * 32] as u32 & 0xFFFF) as u16 as i16 as i32;
+    }
+    apply_fwd_superblock_wht_dcs(&mut dcs[..count], blocks_x, blocks_y);
+
+    let mut prev_dc = 0i32;
+    let sb_x = blocks_x / 2;
+    let sb_y = blocks_y / 2;
+    for (i, &dc) in dcs.iter().enumerate().take(count) {
+        let by = i / blocks_x;
+        let bx = i % blocks_x;
+        let in_sb = by < sb_y * 2 && bx < sb_x * 2;
+        let mut zero_pred = 0i32;
+        let pred = if in_sb && ((by & 1) != 0 || (bx & 1) != 0) {
+            &mut zero_pred
+        } else {
+            &mut prev_dc
+        };
+        let blk = &words[i * 32..i * 32 + 32];
+        let mut q = [0i32; 64];
+        // Only unpack the 4 rows (`0..4`) that contain `is_spectral_base_natural(k)`.
+        for j in 0..16 {
+            let w = blk[j] as u32;
+            q[j * 2] = (w & 0xFFFF) as u16 as i16 as i32;
+            q[j * 2 + 1] = (w >> 16) as u16 as i16 as i32;
+        }
+        q[0] = dc;
+        encode_rle_block_spectral_base(&q, pred, out);
+    }
+}
+
+/// Serialize Spectral Pass 2 (`zi = SPECTRAL_SPLIT..64`) from cached packed `i16x2` blocks.
+fn encode_plane_packed_spectral_hf(
+    words: &[i32],
+    blocks_x: usize,
+    blocks_y: usize,
+    out: &mut Vec<u8>,
+) {
+    let count = blocks_x * blocks_y;
+    for i in 0..count {
+        let blk = &words[i * 32..i * 32 + 32];
+        let mut q = [0i32; 64];
+        for (j, &w) in blk.iter().enumerate() {
+            let wu = w as u32;
+            q[j * 2] = (wu & 0xFFFF) as u16 as i16 as i32;
+            q[j * 2 + 1] = (wu >> 16) as u16 as i16 as i32;
+        }
+        encode_rle_block_spectral_hf(&q, out);
+    }
+}
+
+/// Forward-DCT + quantize a full Intra plane, reconstruct the **Pass-1 Spectral Base** (`zi < SPECTRAL_SPLIT`)
+/// into `recon_plane`, and append the full quantized `i16x2` blocks (`0..64`) into `out_packed`.
+#[allow(clippy::too_many_arguments)]
+fn encode_intra_plane_spectral_pass1(
+    cur_plane: &[i32],
+    recon_plane: &mut [i32],
+    plane_dim: usize,
+    blocks_x: usize,
+    blocks_y: usize,
+    quant: &[i32; 64],
+    apply_loop_filter: bool,
+    out_packed: &mut Vec<i32>,
+) {
+    let count = blocks_x * blocks_y;
+    let mut q_blocks_uninit: [std::mem::MaybeUninit<[i32; 64]>; 64] =
+        [const { std::mem::MaybeUninit::uninit() }; 64];
+    for by in 0..blocks_y {
+        for bx in 0..blocks_x {
+            let mut block = [0i32; 64];
+            for r in 0..8 {
+                let row_off = (by * 8 + r) * plane_dim + bx * 8;
+                for c in 0..8 {
+                    block[r * 8 + c] = cur_plane[row_off + c] - 128;
+                }
+            }
+            let dct = dct_8x8(&block);
+            let q_slot = q_blocks_uninit[by * blocks_x + bx].write([0i32; 64]);
+            let mut dequant_base = [0i32; 64];
+            let q0 = quantize_div(dct[0], quant[0]);
+            q_slot[0] = q0;
+            dequant_base[0] = (q0 * quant[0]).clamp(-32_768, 32_768);
+            let mut has_base_ac = false;
+            for i in 1..64 {
+                let qv = quantize_div(dct[i], quant[i]);
+                q_slot[i] = qv;
+                if qv != 0 && is_spectral_base_natural(i) {
+                    has_base_ac = true;
+                    dequant_base[i] = (qv * quant[i]).clamp(-32_768, 32_768);
+                }
+            }
+            if !has_base_ac {
+                let col0 = dequant_base[0].wrapping_mul(C4).wrapping_add(1 << 10) >> 11;
+                let dc_spatial = col0.wrapping_mul(C4).wrapping_add(1 << 16) >> 17;
+                let v = (dc_spatial + 128).clamp(0, 255);
+                for r in 0..8 {
+                    let row_off = (by * 8 + r) * plane_dim + bx * 8;
+                    recon_plane[row_off..row_off + 8].fill(v);
+                }
+            } else {
+                let idct = idct_8x8(&dequant_base);
+                for r in 0..8 {
+                    let row_off = (by * 8 + r) * plane_dim + bx * 8;
+                    for c in 0..8 {
+                        recon_plane[row_off + c] = (idct[r * 8 + c] + 128).clamp(0, 255);
+                    }
+                }
+            }
+        }
+    }
+    let q_blocks_init = unsafe {
+        std::slice::from_raw_parts(q_blocks_uninit.as_ptr() as *const [i32; 64], count)
+    };
+    pack_qblocks_i16x2(q_blocks_init, out_packed);
+    if apply_loop_filter {
+        deblock_and_sao_plane(recon_plane, plane_dim, blocks_x, blocks_y, quant[0]);
+    }
+}
+
+/// Reconstructs the exact full-DCT Intra plane (`zi = 0..64`) from cached packed `i16x2` blocks.
+/// Used by the encoder on Spectral Pass 2 so encoder and decoder stay 100% bit-identical.
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_intra_plane_from_packed(
+    words: &[i32],
+    recon_plane: &mut [i32],
+    plane_dim: usize,
+    blocks_x: usize,
+    blocks_y: usize,
+    quant: &[i32; 64],
+    apply_loop_filter: bool,
+) {
+    for by in 0..blocks_y {
+        for bx in 0..blocks_x {
+            let b_idx = by * blocks_x + bx;
+            let blk = &words[b_idx * 32..b_idx * 32 + 32];
+            let q0 = (blk[0] as u32 & 0xFFFF) as u16 as i16 as i32;
+            let deq0 = q0.saturating_mul(quant[0]).clamp(-32_768, 32_768);
+            let ac_bits = blk[1..]
+                .iter()
+                .fold((blk[0] as u32) >> 16, |acc, &w| acc | w as u32);
+            if ac_bits == 0 {
+                let col0 = deq0.wrapping_mul(C4).wrapping_add(1 << 10) >> 11;
+                let dc_spatial = col0.wrapping_mul(C4).wrapping_add(1 << 16) >> 17;
+                let v = (dc_spatial + 128).clamp(0, 255);
+                for r in 0..8 {
+                    let row_off = (by * 8 + r) * plane_dim + bx * 8;
+                    recon_plane[row_off..row_off + 8].fill(v);
+                }
+            } else {
+                let mut dequant = [0i32; 64];
+                dequant[0] = deq0;
+                for (j, &w) in blk.iter().enumerate() {
+                    let wu = w as u32;
+                    let k0 = j * 2;
+                    let k1 = k0 + 1;
+                    if k0 > 0 {
+                        let c0 = (wu & 0xFFFF) as u16 as i16 as i32;
+                        if c0 != 0 {
+                            dequant[k0] = c0.saturating_mul(quant[k0]).clamp(-32_768, 32_768);
+                        }
+                    }
+                    let c1 = (wu >> 16) as u16 as i16 as i32;
+                    if c1 != 0 {
+                        dequant[k1] = c1.saturating_mul(quant[k1]).clamp(-32_768, 32_768);
+                    }
+                }
+                let idct = idct_8x8(&dequant);
+                for r in 0..8 {
+                    let row_off = (by * 8 + r) * plane_dim + bx * 8;
+                    for c in 0..8 {
+                        recon_plane[row_off + c] = (idct[r * 8 + c] + 128).clamp(0, 255);
+                    }
+                }
+            }
+        }
+    }
+    if apply_loop_filter {
+        deblock_and_sao_plane(recon_plane, plane_dim, blocks_x, blocks_y, quant[0]);
+    }
+}
+
+/// Decode Spectral Pass 1 (`zi = 0..SPECTRAL_SPLIT`) for an Intra plane, storing the quantized
+/// Pass-1 coefficients (with inverse-WHT'd DC) into `out_q_base` (`count * SPECTRAL_SPLIT` `i16`s)
+/// and reconstructing the Pass-1 preview into `recon_plane`.
+#[allow(clippy::too_many_arguments)]
+fn decode_plane_spectral_base(
+    data: &[u8],
+    pos: &mut usize,
+    recon_plane: &mut [i32],
+    plane_dim: usize,
+    blocks_x: usize,
+    blocks_y: usize,
+    quant: &[i32; 64],
+    apply_loop_filter: bool,
+    out_q_base: &mut Vec<i16>,
+) -> Result<()> {
+    let mut prev_dc = 0i32;
+    let count = blocks_x * blocks_y;
+    let sb_x = blocks_x / 2;
+    let sb_y = blocks_y / 2;
+    let mut dcs = [0i32; 64];
+    let base_start = out_q_base.len();
+    out_q_base.resize(base_start + count * SPECTRAL_SPLIT, 0);
+
+    for i in 0..count {
+        let by = i / blocks_x;
+        let bx = i % blocks_x;
+        let in_sb = by < sb_y * 2 && bx < sb_x * 2;
+        let dc_delta = read_coeff(data, pos)?;
+        let dc = if in_sb && !((by & 1) == 0 && (bx & 1) == 0) {
+            dc_delta
+        } else {
+            let v = prev_dc.saturating_add(dc_delta);
+            prev_dc = v;
+            v
+        };
+        dcs[i] = dc;
+
+        if *pos >= data.len() {
+            bail!("unexpected EOF reading spectral base DCT RLE token");
+        }
+        let first_tok = data[*pos];
+        *pos += 1;
+        if first_tok != 0 {
+            let mut tok = first_tok;
+            let mut zi = 1usize;
+            loop {
+                let run = (tok - 1) as usize;
+                zi += run;
+                if zi >= SPECTRAL_SPLIT {
+                    bail!("spectral base DCT RLE run overflow");
+                }
+                let c = read_coeff(data, pos)?;
+                out_q_base[base_start + i * SPECTRAL_SPLIT + zi] =
+                    c.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                zi += 1;
+                if zi >= SPECTRAL_SPLIT {
+                    break;
+                }
+                if *pos >= data.len() {
+                    bail!("unexpected EOF reading spectral base DCT RLE token");
+                }
+                tok = data[*pos];
+                *pos += 1;
+                if tok == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    apply_inv_superblock_wht_dcs(&mut dcs[..count], blocks_x, blocks_y);
+    for (i, &dc) in dcs.iter().enumerate().take(count) {
+        out_q_base[base_start + i * SPECTRAL_SPLIT] =
+            dc.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    }
+
+    for by in 0..blocks_y {
+        for bx in 0..blocks_x {
+            let b_idx = by * blocks_x + bx;
+            let q_sl = &out_q_base[base_start + b_idx * SPECTRAL_SPLIT
+                ..base_start + (b_idx + 1) * SPECTRAL_SPLIT];
+            let deq0 = (q_sl[0] as i32)
+                .saturating_mul(quant[0])
+                .clamp(-32_768, 32_768);
+            let mut has_ac = false;
+            let mut dequant = [0i32; 64];
+            dequant[0] = deq0;
+            for zi in 1..SPECTRAL_SPLIT {
+                let c = q_sl[zi] as i32;
+                if c != 0 {
+                    has_ac = true;
+                    let zz = ZIGZAG[zi];
+                    dequant[zz] = c.saturating_mul(quant[zz]).clamp(-32_768, 32_768);
+                }
+            }
+            if !has_ac {
+                let col0 = deq0.wrapping_mul(C4).wrapping_add(1 << 10) >> 11;
+                let dc_spatial = col0.wrapping_mul(C4).wrapping_add(1 << 16) >> 17;
+                let v = (dc_spatial + 128).clamp(0, 255);
+                for r in 0..8 {
+                    let row_off = (by * 8 + r) * plane_dim + bx * 8;
+                    recon_plane[row_off..row_off + 8].fill(v);
+                }
+            } else {
+                let idct = idct_8x8(&dequant);
+                for r in 0..8 {
+                    let row_off = (by * 8 + r) * plane_dim + bx * 8;
+                    for c in 0..8 {
+                        recon_plane[row_off + c] = (idct[r * 8 + c] + 128).clamp(0, 255);
+                    }
+                }
+            }
+        }
+    }
+    if apply_loop_filter {
+        deblock_and_sao_plane(recon_plane, plane_dim, blocks_x, blocks_y, quant[0]);
+    }
+    Ok(())
+}
+
+/// Decode Spectral Pass 2 (`zi = SPECTRAL_SPLIT..64`) for an Intra plane, combining with
+/// cached Pass-1 quantized coefficients `q_base` in the DCT domain for 100% bit-exact full IDCT.
+#[allow(clippy::too_many_arguments)]
+fn decode_plane_spectral_hf(
+    data: &[u8],
+    pos: &mut usize,
+    q_base: &[i16],
+    recon_plane: &mut [i32],
+    plane_dim: usize,
+    blocks_x: usize,
+    blocks_y: usize,
+    quant: &[i32; 64],
+    apply_loop_filter: bool,
+) -> Result<()> {
+    let count = blocks_x * blocks_y;
+    if q_base.len() < count * SPECTRAL_SPLIT {
+        bail!("spectral base cache size mismatch");
+    }
+    for by in 0..blocks_y {
+        for bx in 0..blocks_x {
+            let b_idx = by * blocks_x + bx;
+            let q_sl = &q_base[b_idx * SPECTRAL_SPLIT..(b_idx + 1) * SPECTRAL_SPLIT];
+            let deq0 = (q_sl[0] as i32)
+                .saturating_mul(quant[0])
+                .clamp(-32_768, 32_768);
+            let mut has_ac = false;
+            let mut dequant = [0i32; 64];
+            dequant[0] = deq0;
+            for zi in 1..SPECTRAL_SPLIT {
+                let c = q_sl[zi] as i32;
+                if c != 0 {
+                    has_ac = true;
+                    let zz = ZIGZAG[zi];
+                    dequant[zz] = c.saturating_mul(quant[zz]).clamp(-32_768, 32_768);
+                }
+            }
+
+            if *pos >= data.len() {
+                bail!("unexpected EOF reading spectral HF DCT RLE token");
+            }
+            let first_tok = data[*pos];
+            *pos += 1;
+            if first_tok != 0 {
+                has_ac = true;
+                let mut tok = first_tok;
+                let mut zi = SPECTRAL_SPLIT;
+                loop {
+                    let run = (tok - 1) as usize;
+                    zi += run;
+                    if zi >= 64 {
+                        bail!("spectral HF DCT RLE run overflow");
+                    }
+                    let zz = ZIGZAG[zi];
+                    let c = read_coeff(data, pos)?;
+                    dequant[zz] = c.saturating_mul(quant[zz]).clamp(-32_768, 32_768);
+                    zi += 1;
+                    if zi >= 64 {
+                        break;
+                    }
+                    if *pos >= data.len() {
+                        bail!("unexpected EOF reading spectral HF DCT RLE token");
+                    }
+                    tok = data[*pos];
+                    *pos += 1;
+                    if tok == 0 {
+                        break;
+                    }
+                }
+            }
+
+            if !has_ac {
+                let col0 = deq0.wrapping_mul(C4).wrapping_add(1 << 10) >> 11;
+                let dc_spatial = col0.wrapping_mul(C4).wrapping_add(1 << 16) >> 17;
+                let v = (dc_spatial + 128).clamp(0, 255);
+                for r in 0..8 {
+                    let row_off = (by * 8 + r) * plane_dim + bx * 8;
+                    recon_plane[row_off..row_off + 8].fill(v);
+                }
+            } else {
+                let idct = idct_8x8(&dequant);
+                for r in 0..8 {
+                    let row_off = (by * 8 + r) * plane_dim + bx * 8;
+                    for c in 0..8 {
+                        recon_plane[row_off + c] = (idct[r * 8 + c] + 128).clamp(0, 255);
                     }
                 }
             }
@@ -2641,6 +3168,9 @@ enum TileFidelity {
     TextRamp,
     /// Full-resolution 1x1 DCT (`q` in `20..=95`).
     FullDct { q: u8, scc: bool },
+    /// JPEG XL-style Spectral Progressive Pass-1 base (`zi = 0..SPECTRAL_SPLIT` at quality `q`),
+    /// awaiting Pass-2 HF refinement (`zi = SPECTRAL_SPLIT..64`) in Stage 1 (`35 ms`).
+    SpectralBase { q: u8, scc: bool },
     /// 2x2 downsampled Half-Res DCT.
     HalfDct { scc: bool },
     /// 4x4 downsampled Quarter-Res DCT.
@@ -2658,7 +3188,7 @@ impl TileFidelity {
         match self {
             Self::Lossless | Self::TextRamp => false,
             Self::FullDct { q, .. } => q < 74,
-            Self::HalfDct { .. } | Self::QuarterDct { .. } => true,
+            Self::SpectralBase { .. } | Self::HalfDct { .. } | Self::QuarterDct { .. } => true,
         }
     }
 
@@ -2667,7 +3197,10 @@ impl TileFidelity {
         match self {
             Self::Lossless => false,
             Self::TextRamp => true,
-            Self::FullDct { scc, .. } | Self::HalfDct { scc } | Self::QuarterDct { scc } => scc,
+            Self::FullDct { scc, .. }
+            | Self::SpectralBase { scc, .. }
+            | Self::HalfDct { scc }
+            | Self::QuarterDct { scc } => scc,
         }
     }
 }
@@ -2718,6 +3251,7 @@ impl TileTrack {
         matches!(
             self.fidelity,
             TileFidelity::FullDct { .. }
+                | TileFidelity::SpectralBase { .. }
                 | TileFidelity::HalfDct { .. }
                 | TileFidelity::QuarterDct { .. }
         )
@@ -2820,6 +3354,116 @@ fn remap_tiles_preserve_overlap(
     out
 }
 
+/// Cached full quantized 8x8 DCT blocks (`0..64`, packed `i16x2`) from Spectral Pass 1,
+/// allowing Pass 2 (`MODE_FLAG_SPECTRAL_HF`) to emit `zi = SPECTRAL_SPLIT..64` with zero
+/// extra forward DCT work on CPU or GPU.
+struct EncoderSpectralTile {
+    quality: u8,
+    is_scc: bool,
+    alpha_cb: i8,
+    alpha_cr: i8,
+    /// Packed `i16x2` quantized blocks (`(num_luma + 2 * num_chroma) * 32` `i32` words).
+    q_words: Vec<i32>,
+}
+
+/// Emit Spectral Pass 2 (`MODE_FLAG_SPECTRAL_HF`) for a cached tile and reconstruct its
+/// bit-exact full-DCT pixels (`zi = 0..64`) into `dst_bgra` at `(dst_x0, dst_y0)`.
+#[allow(clippy::too_many_arguments)]
+fn emit_and_reconstruct_spectral_hf_tile(
+    state: &EncoderSpectralTile,
+    tw: u32,
+    th: u32,
+    dst_bgra: &mut [u8],
+    dst_w: u32,
+    dst_x0: u32,
+    dst_y0: u32,
+    out: &mut Vec<u8>,
+) {
+    let mode = if state.is_scc {
+        MODE_DCT_SCC_INTRA | MODE_FLAG_SPECTRAL_HF
+    } else {
+        MODE_DCT_INTRA | MODE_FLAG_SPECTRAL_HF
+    };
+    out.push(mode);
+
+    let luma_bx = (tw as usize).div_ceil(8);
+    let luma_by = (th as usize).div_ceil(8);
+    let chroma_bx = ((tw as usize).div_ceil(2)).div_ceil(8);
+    let chroma_by = ((th as usize).div_ceil(2)).div_ceil(8);
+    let num_luma = luma_bx * luma_by;
+    let num_chroma = chroma_bx * chroma_by;
+    let luma_end = num_luma * 32;
+    let cb_end = luma_end + num_chroma * 32;
+    let cr_end = cb_end + num_chroma * 32;
+
+    encode_plane_packed_spectral_hf(&state.q_words[..luma_end], luma_bx, luma_by, out);
+    encode_plane_packed_spectral_hf(&state.q_words[luma_end..cb_end], chroma_bx, chroma_by, out);
+    encode_plane_packed_spectral_hf(&state.q_words[cb_end..cr_end], chroma_bx, chroma_by, out);
+
+    let luma_q = build_quant_table(&BASE_LUMA_QUANT, state.quality);
+    let chroma_q = build_quant_table(&BASE_CHROMA_QUANT, state.quality);
+    let mut recon_y = [0i32; 64 * 64];
+    let mut recon_cb = [0i32; 32 * 32];
+    let mut recon_cr = [0i32; 32 * 32];
+    let apply_loop_filter = !state.is_scc;
+    reconstruct_intra_plane_from_packed(
+        &state.q_words[..luma_end],
+        &mut recon_y,
+        64,
+        luma_bx,
+        luma_by,
+        &luma_q,
+        apply_loop_filter,
+    );
+    reconstruct_intra_plane_from_packed(
+        &state.q_words[luma_end..cb_end],
+        &mut recon_cb,
+        32,
+        chroma_bx,
+        chroma_by,
+        &chroma_q,
+        apply_loop_filter,
+    );
+    reconstruct_intra_plane_from_packed(
+        &state.q_words[cb_end..cr_end],
+        &mut recon_cr,
+        32,
+        chroma_bx,
+        chroma_by,
+        &chroma_q,
+        apply_loop_filter,
+    );
+    if state.is_scc {
+        ycbcr420_cfl_to_bgra_tile(
+            &recon_y,
+            &recon_cb,
+            &recon_cr,
+            None,
+            state.alpha_cb,
+            state.alpha_cr,
+            dst_bgra,
+            dst_w,
+            dst_x0,
+            dst_y0,
+            tw,
+            th,
+        );
+    } else {
+        ycbcr420_to_bgra_tile(
+            &recon_y,
+            &recon_cb,
+            &recon_cr,
+            None,
+            dst_bgra,
+            dst_w,
+            dst_x0,
+            dst_y0,
+            tw,
+            th,
+        );
+    }
+}
+
 /// Per-window adaptive `SmartTile` encoder.
 #[derive(Default)]
 pub struct SmartTileEncoder {
@@ -2859,6 +3503,8 @@ pub struct SmartTileEncoder {
     last_resize: Option<Instant>,
     /// True while the client compositor reports `xdg_toplevel::State::Resizing` (interactive drag).
     resizing: bool,
+    /// Sparse cache of Pass-1 quantized blocks for tiles in `TileFidelity::SpectralBase`.
+    spectral_pending: HashMap<usize, EncoderSpectralTile>,
 }
 
 impl SmartTileEncoder {
@@ -3071,6 +3717,7 @@ impl SmartTileEncoder {
             self.no_scroll_streak = 0;
             self.full_screen_video_streak = 0;
             self.last_full_screen_motion = None;
+            self.spectral_pending.clear();
         }
         #[cfg(feature = "gpu-encoder")]
         {
@@ -3258,6 +3905,10 @@ impl SmartTileEncoder {
         let chroma_q = build_quant_table(&BASE_CHROMA_QUANT, quality);
 
         let dirty_tile_count = dirty_tiles.len();
+        for &(_, _, _, _, _, _, tidx) in &dirty_tiles {
+            self.spectral_pending.remove(&tidx);
+        }
+        let allow_spectral = dirty_tile_count >= SPECTRAL_BURST_MIN_TILES;
         let has_active_video_tiles = !is_keyframe
             && dirty_tiles
                 .iter()
@@ -3308,6 +3959,7 @@ impl SmartTileEncoder {
         #[cfg(feature = "gpu-encoder")]
         let gpu_encoded = if use_gpu()
             && !is_keyframe
+            && !allow_spectral
             && !prefer_half_res
             && !prefer_quarter_res
             && dirty_tile_count >= gpu::GPU_MIN_BATCH_TILES
@@ -3399,8 +4051,13 @@ impl SmartTileEncoder {
                 }
 
                 let test_overrides = snapshot_test_overrides();
-                let mut band_outputs: Vec<(Vec<u8>, bool, bool, RowColorCache)> =
-                    Vec::with_capacity(num_workers);
+                let mut band_outputs: Vec<(
+                    Vec<u8>,
+                    bool,
+                    bool,
+                    RowColorCache,
+                    Vec<(usize, EncoderSpectralTile)>,
+                )> = Vec::with_capacity(num_workers);
                 std::thread::scope(|s| {
                     let mut handles = Vec::with_capacity(num_workers);
                     for (
@@ -3420,6 +4077,7 @@ impl SmartTileEncoder {
                             let mut local_mv_used = false;
                             let mut row_cache = RowColorCache::new();
                             let mut intrabc = Box::new(IntraBcHashTable::new());
+                            let mut spectral_out = Vec::new();
                             encode_tile_batch(
                                 ref_chunk,
                                 prev_ref_slice,
@@ -3436,6 +4094,7 @@ impl SmartTileEncoder {
                                 resize_active,
                                 quality,
                                 allow_single_frame_lossy,
+                                allow_spectral,
                                 prefer_half_res,
                                 prefer_quarter_res,
                                 allow_single_frame_scaled,
@@ -3447,8 +4106,9 @@ impl SmartTileEncoder {
                                 &mut out,
                                 &mut local_lossy,
                                 &mut local_mv_used,
+                                &mut spectral_out,
                             );
-                            (out, local_lossy, local_mv_used, row_cache)
+                            (out, local_lossy, local_mv_used, row_cache, spectral_out)
                         }));
                     }
                     for h in handles {
@@ -3459,13 +4119,16 @@ impl SmartTileEncoder {
                 let mut any_lossy = false;
                 let mut any_local_mv = false;
                 let mut last_cache = RowColorCache::new();
-                for (chunk_out, lossy, lmv, band_cache) in band_outputs {
+                for (chunk_out, lossy, lmv, band_cache, band_spectral) in band_outputs {
                     if !chunk_out.is_empty() {
                         last_cache = band_cache;
                     }
                     self.scratch_packet.extend_from_slice(&chunk_out);
                     any_lossy |= lossy;
                     any_local_mv |= lmv;
+                    for (tidx, spec) in band_spectral {
+                        self.spectral_pending.insert(tidx, spec);
+                    }
                 }
                 (any_lossy, any_local_mv, last_cache)
             } else {
@@ -3473,6 +4136,7 @@ impl SmartTileEncoder {
                 let mut any_local_mv = false;
                 let mut row_cache = RowColorCache::new();
                 let mut intrabc = Box::new(IntraBcHashTable::new());
+                let mut spectral_out = Vec::new();
                 encode_tile_batch(
                     &mut self.ref_bgra,
                     prev_ref_slice,
@@ -3489,6 +4153,7 @@ impl SmartTileEncoder {
                     resize_active,
                     quality,
                     allow_single_frame_lossy,
+                    allow_spectral,
                     prefer_half_res,
                     prefer_quarter_res,
                     allow_single_frame_scaled,
@@ -3500,7 +4165,11 @@ impl SmartTileEncoder {
                     &mut self.scratch_packet,
                     &mut any_lossy,
                     &mut any_local_mv,
+                    &mut spectral_out,
                 );
+                for (tidx, spec) in spectral_out {
+                    self.spectral_pending.insert(tidx, spec);
+                }
                 (any_lossy, any_local_mv, row_cache)
             }
         };
@@ -3527,28 +4196,45 @@ impl SmartTileEncoder {
                         let y0 = (ty as u32) * TILE_SIZE;
                         let tw = (width - x0).min(TILE_SIZE);
                         let th = (height - y0).min(TILE_SIZE);
-                        let is_scc = self.tiles[tidx].fidelity.is_scc_hint();
                         self.scratch_packet
                             .extend_from_slice(&(tx as u16).to_le_bytes());
                         self.scratch_packet
                             .extend_from_slice(&(ty as u16).to_le_bytes());
-                        write_fullres_dct_refinement_tile(
-                            &mut self.ref_bgra,
-                            bgra,
-                            width,
-                            x0,
-                            y0,
-                            tw,
-                            th,
-                            is_scc,
-                            &luma_q,
-                            &chroma_q,
-                            &mut self.scratch_packet,
-                        );
-                        self.tiles[tidx].fidelity = TileFidelity::FullDct {
-                            q: quality,
-                            scc: is_scc,
-                        };
+                        if let Some(spec) = self.spectral_pending.remove(&tidx) {
+                            emit_and_reconstruct_spectral_hf_tile(
+                                &spec,
+                                tw,
+                                th,
+                                &mut self.ref_bgra,
+                                width,
+                                x0,
+                                y0,
+                                &mut self.scratch_packet,
+                            );
+                            self.tiles[tidx].fidelity = TileFidelity::FullDct {
+                                q: spec.quality.max(74),
+                                scc: spec.is_scc,
+                            };
+                        } else {
+                            let is_scc = self.tiles[tidx].fidelity.is_scc_hint();
+                            write_fullres_dct_refinement_tile(
+                                &mut self.ref_bgra,
+                                bgra,
+                                width,
+                                x0,
+                                y0,
+                                tw,
+                                th,
+                                is_scc,
+                                &luma_q,
+                                &chroma_q,
+                                &mut self.scratch_packet,
+                            );
+                            self.tiles[tidx].fidelity = TileFidelity::FullDct {
+                                q: quality,
+                                scc: is_scc,
+                            };
+                        }
                         self.tiles[tidx].motion_streak = 0;
                         used_lossy = true;
                         refined += 1;
@@ -3582,6 +4268,7 @@ impl SmartTileEncoder {
                             &mut residual_samples,
                             &mut self.scratch_packet,
                         );
+                        self.spectral_pending.remove(&tidx);
                         self.tiles[tidx].fidelity = TileFidelity::Lossless;
                         self.tiles[tidx].motion_streak = 0;
                         refined += 1;
@@ -3701,6 +4388,7 @@ impl SmartTileEncoder {
             self.no_scroll_streak = 0;
             self.full_screen_video_streak = 0;
             self.last_full_screen_motion = None;
+            self.spectral_pending.clear();
         }
         self.vram_stage1_bytes_per_tile = 0;
         // Release any CPU-side full-frame buffers once VRAM-resident.
@@ -3973,6 +4661,7 @@ impl SmartTileEncoder {
             let mut row_cache = RowColorCache::new();
             let mut fast_used_lossy = false;
             for &(tx, ty, x0, y0, tw, th, tidx, sflags, solid_px) in &dirty_tiles {
+                self.spectral_pending.remove(&tidx);
                 row_cache.advance_tile(tx as u32, ty as u32);
                 self.scratch_packet
                     .extend_from_slice(&(tx as u16).to_le_bytes());
@@ -4194,9 +4883,11 @@ impl SmartTileEncoder {
             });
         }
 
+        let allow_spectral = num_changed >= SPECTRAL_BURST_MIN_TILES;
         let mut alpha_scatter_rects: Vec<vram::TileRect> = Vec::new();
         let mut alpha_scatter_pixels: Vec<u8> = Vec::new();
         let tiles_slice = &mut self.tiles;
+        let spectral_pending = &mut self.spectral_pending;
         let out_buf = &mut self.scratch_packet;
 
         let pass_res = self.vram_state.as_mut().unwrap().execute_encode_pass(
@@ -4204,6 +4895,7 @@ impl SmartTileEncoder {
             num_lossy_opaque,
             num_extract,
             scale,
+            allow_spectral,
             frame_mv,
             enable_local_mv,
             &luma_q,
@@ -4222,6 +4914,7 @@ impl SmartTileEncoder {
                     let cmd = cmds[cmd_idx];
                     let mv_word = mv_res[cmd_idx];
                     if (mv_word & vram::MV_RESULT_SKIP) != 0 {
+                        spectral_pending.remove(&tidx);
                         row_cache.advance_tile(tx as u32, ty as u32);
                         out_buf.extend_from_slice(&(tx as u16).to_le_bytes());
                         out_buf.extend_from_slice(&(ty as u16).to_le_bytes());
@@ -4243,6 +4936,7 @@ impl SmartTileEncoder {
                     let force_fullres = (cmd.flags & vram::CMD_FLAG_FORCE_FULLRES) != 0;
 
                     if cmd.batch_idx != u32::MAX {
+                        spectral_pending.remove(&tidx);
                         row_cache.advance_tile(tx as u32, ty as u32);
                         any_lossy = true;
                         out_buf.extend_from_slice(&(tx as u16).to_le_bytes());
@@ -4258,14 +4952,6 @@ impl SmartTileEncoder {
 
                         let mv_flag = (mv_word & 0xFF) as u8;
                         let eff_scale = if is_scc_dct || force_fullres { 1 } else { scale };
-                        tiles_slice[tidx].fidelity = match eff_scale {
-                            4 => TileFidelity::QuarterDct { scc: is_scc_hint },
-                            2 => TileFidelity::HalfDct { scc: is_scc_hint },
-                            _ => TileFidelity::FullDct {
-                                q: quality,
-                                scc: is_scc_dct || is_scc_hint,
-                            },
-                        };
                         let (mode_inter, mode_intra, scaled_w, scaled_h) = if is_scc_dct {
                             (
                                 MODE_DCT_SCC_INTER,
@@ -4296,6 +4982,33 @@ impl SmartTileEncoder {
                         let chroma_by = scaled_h.div_ceil(2).div_ceil(8);
                         let num_luma = luma_bx * luma_by;
                         let num_chroma = chroma_bx * chroma_by;
+                        let luma_end = q_blocks_base + num_luma * 32;
+                        let cb_end = luma_end + num_chroma * 32;
+                        let cr_end = cb_end + num_chroma * 32;
+
+                        let emit_spectral_base = allow_spectral
+                            && eff_scale == 1
+                            && !use_inter
+                            && packed_blocks_have_hf(
+                                &qblocks_flat[q_blocks_base..cr_end],
+                                num_luma + 2 * num_chroma,
+                            );
+
+                        tiles_slice[tidx].fidelity = if emit_spectral_base {
+                            TileFidelity::SpectralBase {
+                                q: quality,
+                                scc: is_scc_dct || is_scc_hint,
+                            }
+                        } else {
+                            match eff_scale {
+                                4 => TileFidelity::QuarterDct { scc: is_scc_hint },
+                                2 => TileFidelity::HalfDct { scc: is_scc_hint },
+                                _ => TileFidelity::FullDct {
+                                    q: quality,
+                                    scc: is_scc_dct || is_scc_hint,
+                                },
+                            }
+                        };
 
                         if use_inter {
                             out_buf.push(mode_inter | mv_flag);
@@ -4311,35 +5024,68 @@ impl SmartTileEncoder {
                             }
                         } else {
                             tiles_slice[tidx].last_mv_hpel = (0, 0);
-                            out_buf.push(mode_intra);
+                            out_buf.push(if emit_spectral_base {
+                                mode_intra | MODE_FLAG_SPECTRAL_BASE
+                            } else {
+                                mode_intra
+                            });
                         }
                         if is_scc_dct {
                             out_buf.push(alpha_cb);
                             out_buf.push(alpha_cr);
                         }
 
-                        let luma_end = q_blocks_base + num_luma * 32;
-                        let cb_end = luma_end + num_chroma * 32;
-                        let cr_end = cb_end + num_chroma * 32;
-                        encode_plane_packed(
-                            &qblocks_flat[q_blocks_base..luma_end],
-                            luma_bx,
-                            luma_by,
-                            out_buf,
-                        );
-                        encode_plane_packed(
-                            &qblocks_flat[luma_end..cb_end],
-                            chroma_bx,
-                            chroma_by,
-                            out_buf,
-                        );
-                        encode_plane_packed(
-                            &qblocks_flat[cb_end..cr_end],
-                            chroma_bx,
-                            chroma_by,
-                            out_buf,
-                        );
+                        if emit_spectral_base {
+                            encode_plane_packed_spectral_base(
+                                &qblocks_flat[q_blocks_base..luma_end],
+                                luma_bx,
+                                luma_by,
+                                out_buf,
+                            );
+                            encode_plane_packed_spectral_base(
+                                &qblocks_flat[luma_end..cb_end],
+                                chroma_bx,
+                                chroma_by,
+                                out_buf,
+                            );
+                            encode_plane_packed_spectral_base(
+                                &qblocks_flat[cb_end..cr_end],
+                                chroma_bx,
+                                chroma_by,
+                                out_buf,
+                            );
+                            spectral_pending.insert(
+                                tidx,
+                                EncoderSpectralTile {
+                                    quality,
+                                    is_scc: is_scc_dct,
+                                    alpha_cb: alpha_cb as i8,
+                                    alpha_cr: alpha_cr as i8,
+                                    q_words: qblocks_flat[q_blocks_base..cr_end].to_vec(),
+                                },
+                            );
+                        } else {
+                            encode_plane_packed(
+                                &qblocks_flat[q_blocks_base..luma_end],
+                                luma_bx,
+                                luma_by,
+                                out_buf,
+                            );
+                            encode_plane_packed(
+                                &qblocks_flat[luma_end..cb_end],
+                                chroma_bx,
+                                chroma_by,
+                                out_buf,
+                            );
+                            encode_plane_packed(
+                                &qblocks_flat[cb_end..cr_end],
+                                chroma_bx,
+                                chroma_by,
+                                out_buf,
+                            );
+                        }
                     } else if !wants_lossy && is_solid {
+                        spectral_pending.remove(&tidx);
                         row_cache.advance_tile(tx as u32, ty as u32);
                         out_buf.extend_from_slice(&(tx as u16).to_le_bytes());
                         out_buf.extend_from_slice(&(ty as u16).to_le_bytes());
@@ -4354,34 +5100,53 @@ impl SmartTileEncoder {
                         let cur_tile = &extract_bytes[ex_base..ex_base + 16384];
                         let ref_tile = &extract_bytes[ex_base + 16384..ex_base + 32768];
                         if cmd_idx >= num_changed && cmd_idx < settled_s1_end {
-                            // Stage-1 settled refinement: upgrade Half/Quarter-Res -> Full-Res
-                            // at packet `quality` so decoder dequant tables match bit-identically.
+                            // Stage-1 settled refinement: emit cached Spectral Pass 2 HF if
+                            // pending, else upgrade Half/Quarter-Res -> Full-Res at packet quality.
                             let mut ref_local = [0u8; 16384];
-                            ref_local.copy_from_slice(ref_tile);
-                            let scc_hint = tiles_slice[tidx].fidelity.is_scc_hint() || is_scc_hint;
-                            write_fullres_dct_refinement_tile(
-                                &mut ref_local,
-                                cur_tile,
-                                64,
-                                0,
-                                0,
-                                tw,
-                                th,
-                                scc_hint,
-                                &luma_q,
-                                &chroma_q,
-                                out_buf,
-                            );
-                            tiles_slice[tidx].fidelity = TileFidelity::FullDct {
-                                q: quality,
-                                scc: scc_hint,
-                            };
+                            if let Some(spec) = spectral_pending.remove(&tidx) {
+                                emit_and_reconstruct_spectral_hf_tile(
+                                    &spec,
+                                    tw,
+                                    th,
+                                    &mut ref_local,
+                                    64,
+                                    0,
+                                    0,
+                                    out_buf,
+                                );
+                                tiles_slice[tidx].fidelity = TileFidelity::FullDct {
+                                    q: spec.quality.max(74),
+                                    scc: spec.is_scc,
+                                };
+                            } else {
+                                ref_local.copy_from_slice(ref_tile);
+                                let scc_hint =
+                                    tiles_slice[tidx].fidelity.is_scc_hint() || is_scc_hint;
+                                write_fullres_dct_refinement_tile(
+                                    &mut ref_local,
+                                    cur_tile,
+                                    64,
+                                    0,
+                                    0,
+                                    tw,
+                                    th,
+                                    scc_hint,
+                                    &luma_q,
+                                    &chroma_q,
+                                    out_buf,
+                                );
+                                tiles_slice[tidx].fidelity = TileFidelity::FullDct {
+                                    q: quality,
+                                    scc: scc_hint,
+                                };
+                            }
                             tiles_slice[tidx].motion_streak = 0;
                             tiles_slice[tidx].last_mv_hpel = (0, 0);
                             any_lossy = true;
                             alpha_scatter_rects.push(vram::TileRect { x0, y0, tw, th });
                             alpha_scatter_pixels.extend_from_slice(&ref_local);
                         } else if cmd_idx >= settled_s1_end {
+                            spectral_pending.remove(&tidx);
                             // Stage-2 settled refinement: lossless residual against client preview.
                             refine_ref_local.clear();
                             refine_ref_local.extend_from_slice(ref_tile);
@@ -4403,6 +5168,7 @@ impl SmartTileEncoder {
                         } else if !is_keyframe
                             && (sflags & vram::SCAN_FLAG_STRONG_MOTION) == 0
                         {
+                            spectral_pending.remove(&tidx);
                             // Subtle +/-1..3 update (e.g. YouTube ambient glow): signed modular
                             // Golomb-Rice residual compresses 5-10x smaller than bitwise XOR.
                             refine_ref_local.clear();
@@ -4422,6 +5188,7 @@ impl SmartTileEncoder {
                             tiles_slice[tidx].last_mv_hpel = (0, 0);
                             tiles_slice[tidx].fidelity = TileFidelity::Lossless;
                         } else {
+                            spectral_pending.remove(&tidx);
                             let (cflags, _) = classify_cpu_tile(cur_tile, 64, 0, 0, tw, th);
                             let allow_ramp =
                                 (cflags & CPU_SCAN_SCC) != 0 && !resize_active && quality > 28;
@@ -4448,6 +5215,7 @@ impl SmartTileEncoder {
                             }
                         }
                     } else {
+                        spectral_pending.remove(&tidx);
                         // Video-border partial tile (16x16 sub-block mask) or semi-transparent
                         // lossy alpha tile: encode on 64x64 local buffer and scatter back to VRAM.
                         let ex_base = (cmd.extract_idx as usize) * 32768;
@@ -4527,6 +5295,7 @@ impl SmartTileEncoder {
                             let mut dummy_track = [tiles_slice[tidx]];
                             let mut local_lossy = false;
                             let mut local_mv_unused = false;
+                            let mut spectral_unused = Vec::new();
                             encode_tile_batch(
                                 &mut ref_local,
                                 None,
@@ -4543,6 +5312,7 @@ impl SmartTileEncoder {
                                 resize_active,
                                 quality,
                                 allow_single_frame_lossy,
+                                false,
                                 prefer_half_res,
                                 prefer_quarter_res,
                                 allow_single_frame_scaled,
@@ -4554,6 +5324,7 @@ impl SmartTileEncoder {
                                 out_buf,
                                 &mut local_lossy,
                                 &mut local_mv_unused,
+                                &mut spectral_unused,
                             );
                             any_lossy |= local_lossy;
                             tiles_slice[tidx].fidelity = dummy_track[0].fidelity;
@@ -4692,43 +5463,14 @@ impl SmartTileEncoder {
             }
             let vram_state = self.vram_state.as_mut()?;
 
-            let mut cmds = Vec::with_capacity(candidates.len());
-            let mut num_lossy_opaque = 0usize;
-            let mut num_extract = 0usize;
-            let mut next_q_word_offset = 0u32;
-            for &(_tx, _ty, x0, y0, tw, th, tidx) in &candidates {
-                let sflags = vram_state.scan_flags(tidx);
-                let is_opaque = (sflags & vram::SCAN_FLAG_OPAQUE) != 0;
-                let is_scc =
-                    self.tiles[tidx].fidelity.is_scc_hint() || (sflags & vram::SCAN_FLAG_SCC) != 0;
-                let mut cflags = vram::CMD_FLAG_WANTS_LOSSY;
-                if is_opaque {
-                    cflags |= vram::CMD_FLAG_OPAQUE;
-                }
-                if is_scc {
-                    cflags |= vram::CMD_FLAG_SCC;
-                }
-                let (batch_idx, extract_idx, q_word_offset) = if is_opaque {
-                    let q_off = next_q_word_offset;
-                    next_q_word_offset += vram::qblocks_words_per_tile(1) as u32;
-                    let b = num_lossy_opaque as u32;
-                    num_lossy_opaque += 1;
-                    (b, u32::MAX, q_off)
+            let mut spectral_cands = Vec::new();
+            let mut normal_cands = Vec::new();
+            for &cand in &candidates {
+                if self.spectral_pending.contains_key(&cand.6) {
+                    spectral_cands.push(cand);
                 } else {
-                    let e = num_extract as u32;
-                    num_extract += 1;
-                    (u32::MAX, e, 0)
-                };
-                cmds.push(vram::VramTileCmd {
-                    x0,
-                    y0,
-                    tw,
-                    th,
-                    flags: cflags,
-                    batch_idx,
-                    extract_idx,
-                    q_word_offset,
-                });
+                    normal_cands.push(cand);
+                }
             }
 
             let refresh_count = candidates.len();
@@ -4740,117 +5482,190 @@ impl SmartTileEncoder {
             self.scratch_packet
                 .extend_from_slice(&(refresh_count as u32).to_le_bytes());
 
-            let out_buf = &mut self.scratch_packet;
-            let tiles_slice = &mut self.tiles;
             let mut alpha_scatter_rects: Vec<vram::TileRect> = Vec::new();
             let mut alpha_scatter_pixels: Vec<u8> = Vec::new();
 
-            vram_state.execute_encode_pass(
-                &cmds,
-                num_lossy_opaque,
-                num_extract,
-                1,
-                None,
-                false,
-                &luma_q,
-                &chroma_q,
-                |_mv_res, qblocks_flat, extract_bytes| {
-                    for (cmd_idx, &(tx, ty, x0, y0, tw, th, tidx)) in candidates.iter().enumerate()
-                    {
-                        let cmd = cmds[cmd_idx];
-                        let is_opaque = (cmd.flags & vram::CMD_FLAG_OPAQUE) != 0;
-                        let is_scc_hint = (cmd.flags & vram::CMD_FLAG_SCC) != 0;
-                        out_buf.extend_from_slice(&(tx as u16).to_le_bytes());
-                        out_buf.extend_from_slice(&(ty as u16).to_le_bytes());
+            // Spectral Pass 2 (HF 10..64) needs ZERO GPU forward DCT: serialize cached `q_words`
+            // directly on CPU and scatter bit-exact reconstructed tiles back to VRAM `ref_buf`.
+            for &(tx, ty, x0, y0, tw, th, tidx) in &spectral_cands {
+                if let Some(spec) = self.spectral_pending.remove(&tidx) {
+                    self.scratch_packet
+                        .extend_from_slice(&(tx as u16).to_le_bytes());
+                    self.scratch_packet
+                        .extend_from_slice(&(ty as u16).to_le_bytes());
+                    let mut ref_local = [0u8; 16384];
+                    emit_and_reconstruct_spectral_hf_tile(
+                        &spec,
+                        tw,
+                        th,
+                        &mut ref_local,
+                        64,
+                        0,
+                        0,
+                        &mut self.scratch_packet,
+                    );
+                    self.tiles[tidx].fidelity = TileFidelity::FullDct {
+                        q: spec.quality.max(74),
+                        scc: spec.is_scc,
+                    };
+                    alpha_scatter_rects.push(vram::TileRect { x0, y0, tw, th });
+                    alpha_scatter_pixels.extend_from_slice(&ref_local);
+                }
+            }
 
-                        if is_opaque {
-                            let q_tile_base = cmd.q_word_offset as usize;
-                            let q_hdr = qblocks_flat[q_tile_base] as u32;
-                            let use_inter = (q_hdr & 1) != 0;
-                            let is_scc_dct = (q_hdr & 2) != 0;
-                            let alpha_cb = ((q_hdr >> 8) & 0xFF) as u8;
-                            let alpha_cr = ((q_hdr >> 16) & 0xFF) as u8;
-                            let q_blocks_base = q_tile_base + 1;
-
-                            let luma_bx = (tw as usize).div_ceil(8);
-                            let luma_by = (th as usize).div_ceil(8);
-                            let chroma_bx = ((tw as usize).div_ceil(2)).div_ceil(8);
-                            let chroma_by = ((th as usize).div_ceil(2)).div_ceil(8);
-                            let num_luma = luma_bx * luma_by;
-                            let num_chroma = chroma_bx * chroma_by;
-
-                            if use_inter {
-                                out_buf.push(if is_scc_dct {
-                                    MODE_DCT_SCC_INTER
-                                } else {
-                                    MODE_DCT_INTER
-                                });
-                            } else {
-                                out_buf.push(if is_scc_dct {
-                                    MODE_DCT_SCC_INTRA
-                                } else {
-                                    MODE_DCT_INTRA
-                                });
-                            }
-                            if is_scc_dct {
-                                out_buf.push(alpha_cb);
-                                out_buf.push(alpha_cr);
-                            }
-
-                            let luma_end = q_blocks_base + num_luma * 32;
-                            let cb_end = luma_end + num_chroma * 32;
-                            let cr_end = cb_end + num_chroma * 32;
-                            encode_plane_packed(
-                                &qblocks_flat[q_blocks_base..luma_end],
-                                luma_bx,
-                                luma_by,
-                                out_buf,
-                            );
-                            encode_plane_packed(
-                                &qblocks_flat[luma_end..cb_end],
-                                chroma_bx,
-                                chroma_by,
-                                out_buf,
-                            );
-                            encode_plane_packed(
-                                &qblocks_flat[cb_end..cr_end],
-                                chroma_bx,
-                                chroma_by,
-                                out_buf,
-                            );
-                            tiles_slice[tidx].fidelity = TileFidelity::FullDct {
-                                q: STAGE1_DCT_QUALITY,
-                                scc: is_scc_dct || is_scc_hint,
-                            };
-                        } else {
-                            let ex_base = (cmd.extract_idx as usize) * 32768;
-                            let cur_tile = &extract_bytes[ex_base..ex_base + 16384];
-                            let mut ref_local = [0u8; 16384];
-                            ref_local
-                                .copy_from_slice(&extract_bytes[ex_base + 16384..ex_base + 32768]);
-                            write_fullres_dct_refinement_tile(
-                                &mut ref_local,
-                                cur_tile,
-                                64,
-                                0,
-                                0,
-                                tw,
-                                th,
-                                is_scc_hint,
-                                &luma_q,
-                                &chroma_q,
-                                out_buf,
-                            );
-                            tiles_slice[tidx].fidelity = TileFidelity::FullDct {
-                                q: STAGE1_DCT_QUALITY,
-                                scc: is_scc_hint,
-                            };
-                            alpha_scatter_rects.push(vram::TileRect { x0, y0, tw, th });
-                            alpha_scatter_pixels.extend_from_slice(&ref_local);
-                        }
+            if !normal_cands.is_empty() {
+                let mut cmds = Vec::with_capacity(normal_cands.len());
+                let mut num_lossy_opaque = 0usize;
+                let mut num_extract = 0usize;
+                let mut next_q_word_offset = 0u32;
+                for &(_tx, _ty, x0, y0, tw, th, tidx) in &normal_cands {
+                    let sflags = vram_state.scan_flags(tidx);
+                    let is_opaque = (sflags & vram::SCAN_FLAG_OPAQUE) != 0;
+                    let is_scc = self.tiles[tidx].fidelity.is_scc_hint()
+                        || (sflags & vram::SCAN_FLAG_SCC) != 0;
+                    let mut cflags = vram::CMD_FLAG_WANTS_LOSSY;
+                    if is_opaque {
+                        cflags |= vram::CMD_FLAG_OPAQUE;
                     }
-                },
-            )?;
+                    if is_scc {
+                        cflags |= vram::CMD_FLAG_SCC;
+                    }
+                    let (batch_idx, extract_idx, q_word_offset) = if is_opaque {
+                        let q_off = next_q_word_offset;
+                        next_q_word_offset += vram::qblocks_words_per_tile(1) as u32;
+                        let b = num_lossy_opaque as u32;
+                        num_lossy_opaque += 1;
+                        (b, u32::MAX, q_off)
+                    } else {
+                        let e = num_extract as u32;
+                        num_extract += 1;
+                        (u32::MAX, e, 0)
+                    };
+                    cmds.push(vram::VramTileCmd {
+                        x0,
+                        y0,
+                        tw,
+                        th,
+                        flags: cflags,
+                        batch_idx,
+                        extract_idx,
+                        q_word_offset,
+                    });
+                }
+
+                let out_buf = &mut self.scratch_packet;
+                let tiles_slice = &mut self.tiles;
+
+                vram_state.execute_encode_pass(
+                    &cmds,
+                    num_lossy_opaque,
+                    num_extract,
+                    1,
+                    false,
+                    None,
+                    false,
+                    &luma_q,
+                    &chroma_q,
+                    |_mv_res, qblocks_flat, extract_bytes| {
+                        for (cmd_idx, &(tx, ty, x0, y0, tw, th, tidx)) in
+                            normal_cands.iter().enumerate()
+                        {
+                            let cmd = cmds[cmd_idx];
+                            let is_opaque = (cmd.flags & vram::CMD_FLAG_OPAQUE) != 0;
+                            let is_scc_hint = (cmd.flags & vram::CMD_FLAG_SCC) != 0;
+                            out_buf.extend_from_slice(&(tx as u16).to_le_bytes());
+                            out_buf.extend_from_slice(&(ty as u16).to_le_bytes());
+
+                            if is_opaque {
+                                let q_tile_base = cmd.q_word_offset as usize;
+                                let q_hdr = qblocks_flat[q_tile_base] as u32;
+                                let use_inter = (q_hdr & 1) != 0;
+                                let is_scc_dct = (q_hdr & 2) != 0;
+                                let alpha_cb = ((q_hdr >> 8) & 0xFF) as u8;
+                                let alpha_cr = ((q_hdr >> 16) & 0xFF) as u8;
+                                let q_blocks_base = q_tile_base + 1;
+
+                                let luma_bx = (tw as usize).div_ceil(8);
+                                let luma_by = (th as usize).div_ceil(8);
+                                let chroma_bx = ((tw as usize).div_ceil(2)).div_ceil(8);
+                                let chroma_by = ((th as usize).div_ceil(2)).div_ceil(8);
+                                let num_luma = luma_bx * luma_by;
+                                let num_chroma = chroma_bx * chroma_by;
+
+                                if use_inter {
+                                    out_buf.push(if is_scc_dct {
+                                        MODE_DCT_SCC_INTER
+                                    } else {
+                                        MODE_DCT_INTER
+                                    });
+                                } else {
+                                    out_buf.push(if is_scc_dct {
+                                        MODE_DCT_SCC_INTRA
+                                    } else {
+                                        MODE_DCT_INTRA
+                                    });
+                                }
+                                if is_scc_dct {
+                                    out_buf.push(alpha_cb);
+                                    out_buf.push(alpha_cr);
+                                }
+
+                                let luma_end = q_blocks_base + num_luma * 32;
+                                let cb_end = luma_end + num_chroma * 32;
+                                let cr_end = cb_end + num_chroma * 32;
+                                encode_plane_packed(
+                                    &qblocks_flat[q_blocks_base..luma_end],
+                                    luma_bx,
+                                    luma_by,
+                                    out_buf,
+                                );
+                                encode_plane_packed(
+                                    &qblocks_flat[luma_end..cb_end],
+                                    chroma_bx,
+                                    chroma_by,
+                                    out_buf,
+                                );
+                                encode_plane_packed(
+                                    &qblocks_flat[cb_end..cr_end],
+                                    chroma_bx,
+                                    chroma_by,
+                                    out_buf,
+                                );
+                                tiles_slice[tidx].fidelity = TileFidelity::FullDct {
+                                    q: STAGE1_DCT_QUALITY,
+                                    scc: is_scc_dct || is_scc_hint,
+                                };
+                            } else {
+                                let ex_base = (cmd.extract_idx as usize) * 32768;
+                                let cur_tile = &extract_bytes[ex_base..ex_base + 16384];
+                                let mut ref_local = [0u8; 16384];
+                                ref_local.copy_from_slice(
+                                    &extract_bytes[ex_base + 16384..ex_base + 32768],
+                                );
+                                write_fullres_dct_refinement_tile(
+                                    &mut ref_local,
+                                    cur_tile,
+                                    64,
+                                    0,
+                                    0,
+                                    tw,
+                                    th,
+                                    is_scc_hint,
+                                    &luma_q,
+                                    &chroma_q,
+                                    out_buf,
+                                );
+                                tiles_slice[tidx].fidelity = TileFidelity::FullDct {
+                                    q: STAGE1_DCT_QUALITY,
+                                    scc: is_scc_hint,
+                                };
+                                alpha_scatter_rects.push(vram::TileRect { x0, y0, tw, th });
+                                alpha_scatter_pixels.extend_from_slice(&ref_local);
+                            }
+                        }
+                    },
+                )?;
+            }
 
             if !alpha_scatter_rects.is_empty() {
                 vram_state.scatter_recon_tiles(&alpha_scatter_rects, &alpha_scatter_pixels);
@@ -4885,28 +5700,45 @@ impl SmartTileEncoder {
         let mut ready_payload: Option<Vec<u8>> = None;
 
         for &(tx, ty, x0, y0, tw, th, tidx) in &candidates {
-            let is_scc = self.tiles[tidx].fidelity.is_scc_hint();
             self.scratch_packet
                 .extend_from_slice(&(tx as u16).to_le_bytes());
             self.scratch_packet
                 .extend_from_slice(&(ty as u16).to_le_bytes());
-            write_fullres_dct_refinement_tile(
-                &mut self.ref_bgra,
-                &self.source_bgra,
-                self.width,
-                x0,
-                y0,
-                tw,
-                th,
-                is_scc,
-                &luma_q,
-                &chroma_q,
-                &mut self.scratch_packet,
-            );
-            self.tiles[tidx].fidelity = TileFidelity::FullDct {
-                q: STAGE1_DCT_QUALITY,
-                scc: is_scc,
-            };
+            if let Some(spec) = self.spectral_pending.remove(&tidx) {
+                emit_and_reconstruct_spectral_hf_tile(
+                    &spec,
+                    tw,
+                    th,
+                    &mut self.ref_bgra,
+                    self.width,
+                    x0,
+                    y0,
+                    &mut self.scratch_packet,
+                );
+                self.tiles[tidx].fidelity = TileFidelity::FullDct {
+                    q: spec.quality.max(74),
+                    scc: spec.is_scc,
+                };
+            } else {
+                let is_scc = self.tiles[tidx].fidelity.is_scc_hint();
+                write_fullres_dct_refinement_tile(
+                    &mut self.ref_bgra,
+                    &self.source_bgra,
+                    self.width,
+                    x0,
+                    y0,
+                    tw,
+                    th,
+                    is_scc,
+                    &luma_q,
+                    &chroma_q,
+                    &mut self.scratch_packet,
+                );
+                self.tiles[tidx].fidelity = TileFidelity::FullDct {
+                    q: STAGE1_DCT_QUALITY,
+                    scc: is_scc,
+                };
+            }
             refresh_count += 1;
 
             if self.scratch_packet.len() >= next_check_raw_len {
@@ -5804,6 +6636,7 @@ fn encode_tiles_with_gpu(
                         let start = (y_offset as usize) * stride;
                         &s[start..start + cur_chunk.len()]
                     });
+                    let mut spectral_unused = Vec::new();
                     encode_tile_batch(
                         ref_chunk,
                         prev_ref_full,
@@ -5823,6 +6656,7 @@ fn encode_tiles_with_gpu(
                         false,
                         false,
                         false,
+                        false,
                         frame_mv,
                         luma_q,
                         chroma_q,
@@ -5831,6 +6665,7 @@ fn encode_tiles_with_gpu(
                         out_buf,
                         local_lossy,
                         local_mv_used,
+                        &mut spectral_unused,
                     );
                 }
             }
@@ -5986,6 +6821,7 @@ fn encode_tile_batch(
     resizing: bool,
     quality: u8,
     massive_motion: bool,
+    allow_spectral: bool,
     prefer_half_res: bool,
     prefer_quarter_res: bool,
     allow_single_frame_scaled: bool,
@@ -5997,6 +6833,7 @@ fn encode_tile_batch(
     out: &mut Vec<u8>,
     used_lossy: &mut bool,
     used_local_mv: &mut bool,
+    spectral_out: &mut Vec<(usize, EncoderSpectralTile)>,
 ) {
     let mut cur_y = [0i32; 64 * 64];
     let mut cur_cb = [0i32; 32 * 32];
@@ -6689,6 +7526,112 @@ fn encode_tile_batch(
                         out,
                     );
                 }
+            } else if allow_spectral && !has_alpha {
+                let m = if is_scc {
+                    MODE_DCT_SCC_INTRA
+                } else {
+                    MODE_DCT_INTRA
+                };
+                let num_luma = luma_bx * luma_by;
+                let num_chroma = chroma_bx * chroma_by;
+                let total_blocks = num_luma + 2 * num_chroma;
+                let mut packed_q = Vec::with_capacity(total_blocks * 32);
+                encode_intra_plane_spectral_pass1(
+                    &cur_y,
+                    &mut recon_y,
+                    64,
+                    luma_bx,
+                    luma_by,
+                    luma_q,
+                    apply_loop_filter,
+                    &mut packed_q,
+                );
+                encode_intra_plane_spectral_pass1(
+                    &cur_cb,
+                    &mut recon_cb,
+                    32,
+                    chroma_bx,
+                    chroma_by,
+                    chroma_q,
+                    apply_loop_filter,
+                    &mut packed_q,
+                );
+                encode_intra_plane_spectral_pass1(
+                    &cur_cr,
+                    &mut recon_cr,
+                    32,
+                    chroma_bx,
+                    chroma_by,
+                    chroma_q,
+                    apply_loop_filter,
+                    &mut packed_q,
+                );
+                let (alpha_cb, alpha_cr) = if is_scc {
+                    let (acb, acr) = fit_cfl_alphas_cpu(
+                        cur_bgra, fb_w, x0, local_y0, tw, th, &recon_y, &recon_cb, &recon_cr,
+                    );
+                    ycbcr420_cfl_to_bgra_tile(
+                        &recon_y, &recon_cb, &recon_cr, None, acb, acr, ref_bgra, fb_w, x0,
+                        local_y0, tw, th,
+                    );
+                    (acb, acr)
+                } else {
+                    ycbcr420_to_bgra_tile(
+                        &recon_y, &recon_cb, &recon_cr, None, ref_bgra, fb_w, x0, local_y0, tw, th,
+                    );
+                    (0, 0)
+                };
+                let luma_end = num_luma * 32;
+                let cb_end = luma_end + num_chroma * 32;
+                let cr_end = cb_end + num_chroma * 32;
+                if packed_blocks_have_hf(&packed_q, total_blocks) {
+                    out.push(m | MODE_FLAG_SPECTRAL_BASE);
+                    if is_scc {
+                        out.push(alpha_cb as u8);
+                        out.push(alpha_cr as u8);
+                    }
+                    encode_plane_packed_spectral_base(&packed_q[..luma_end], luma_bx, luma_by, out);
+                    encode_plane_packed_spectral_base(
+                        &packed_q[luma_end..cb_end],
+                        chroma_bx,
+                        chroma_by,
+                        out,
+                    );
+                    encode_plane_packed_spectral_base(
+                        &packed_q[cb_end..cr_end],
+                        chroma_bx,
+                        chroma_by,
+                        out,
+                    );
+                    spectral_out.push((
+                        tidx,
+                        EncoderSpectralTile {
+                            quality,
+                            is_scc,
+                            alpha_cb,
+                            alpha_cr,
+                            q_words: packed_q,
+                        },
+                    ));
+                    tiles[local_tidx].fidelity = TileFidelity::SpectralBase {
+                        q: quality,
+                        scc: is_scc,
+                    };
+                } else {
+                    out.push(m);
+                    if is_scc {
+                        out.push(alpha_cb as u8);
+                        out.push(alpha_cr as u8);
+                    }
+                    encode_plane_packed(&packed_q[..luma_end], luma_bx, luma_by, out);
+                    encode_plane_packed(&packed_q[luma_end..cb_end], chroma_bx, chroma_by, out);
+                    encode_plane_packed(&packed_q[cb_end..cr_end], chroma_bx, chroma_by, out);
+                    tiles[local_tidx].fidelity = TileFidelity::FullDct {
+                        q: quality,
+                        scc: is_scc,
+                    };
+                }
+                continue;
             } else {
                 let m = if is_scc {
                     MODE_DCT_SCC_INTRA
@@ -9655,6 +10598,17 @@ impl Default for DctDecodeScratch {
     }
 }
 
+/// Cached Pass-1 quantized spectral base coefficients (`zi = 0..SPECTRAL_SPLIT`) for an Intra
+/// tile awaiting Spectral Pass 2 (`MODE_FLAG_SPECTRAL_HF`).
+struct DecoderSpectralTile {
+    quality: u8,
+    is_scc: bool,
+    alpha_cb: i8,
+    alpha_cr: i8,
+    /// Quantized Pass-1 coefficients (`(num_luma + 2 * num_chroma) * SPECTRAL_SPLIT` `i16`s).
+    q_base: Vec<i16>,
+}
+
 /// Per-window `SmartTile` decoder.
 #[derive(Default)]
 pub struct SmartTileDecoder {
@@ -9674,6 +10628,8 @@ pub struct SmartTileDecoder {
     prev_bgra: Vec<u8>,
     /// Lazily allocated DCT plane scratch buffers so lossless frames avoid zeroing ~104 KiB on the stack.
     dct_scratch: Option<Box<DctDecodeScratch>>,
+    /// Sparse cache of Pass-1 spectral base coefficients for tiles awaiting Pass-2 HF refinement.
+    spectral_cache: HashMap<usize, DecoderSpectralTile>,
 }
 
 impl SmartTileDecoder {
@@ -9768,6 +10724,7 @@ impl SmartTileDecoder {
                 self.tile_video_scale.clear();
                 self.tile_video_scale.resize(max_tiles, 0);
             }
+            self.spectral_cache.clear();
             self.width = width;
             self.height = height;
         }
@@ -9801,7 +10758,9 @@ impl SmartTileDecoder {
                     .min(rows - 1);
                 for ty in ty0..=ty1 {
                     for tx in tx0..=tx1 {
-                        self.tile_video_scale[ty * cols + tx] = 0;
+                        let idx = ty * cols + tx;
+                        self.tile_video_scale[idx] = 0;
+                        self.spectral_cache.remove(&idx);
                     }
                 }
             }
@@ -9840,6 +10799,7 @@ impl SmartTileDecoder {
 
         let luma_q = build_quant_table(&BASE_LUMA_QUANT, quality);
         let chroma_q = build_quant_table(&BASE_CHROMA_QUANT, quality);
+        let mut spectral_q_cache: Option<(u8, [i32; 64], [i32; 64])> = None;
         let stride = width as usize * 4;
         let dct_scratch = &mut self.dct_scratch;
         let mut row_cache = RowColorCache::new();
@@ -9865,15 +10825,30 @@ impl SmartTileDecoder {
 
             let has_alpha = (mode & MODE_FLAG_ALPHA) != 0;
             let use_mv = (mode & MODE_FLAG_MV) != 0;
-            let use_local_mv = (mode & MODE_FLAG_LOCAL_MV) != 0;
-            let has_subblock_mask = (mode & MODE_FLAG_SUBBLOCK_MASK) != 0;
+            let bit5 = (mode & MODE_FLAG_LOCAL_MV) != 0;
+            let bit4 = (mode & MODE_FLAG_SUBBLOCK_MASK) != 0;
+            let base_mode = mode & 0x0F;
+            let is_intra_spectral_capable =
+                matches!(base_mode, MODE_DCT_INTRA | MODE_DCT_SCC_INTRA);
+            let is_spectral_base = is_intra_spectral_capable && bit4;
+            let is_spectral_hf = is_intra_spectral_capable && bit5;
+            let has_subblock_mask = !is_intra_spectral_capable && bit4;
+            let use_local_mv = !is_intra_spectral_capable && bit5;
+            if is_spectral_base && is_spectral_hf {
+                bail!("invalid SmartTile mode with both SPECTRAL_BASE and SPECTRAL_HF: {mode:#x}");
+            }
+            if (is_spectral_base || is_spectral_hf) && (use_mv || has_alpha) {
+                bail!("invalid SmartTile spectral mode flags: {mode:#x}");
+            }
             if use_mv && use_local_mv {
                 bail!("invalid SmartTile mode with both MV and LOCAL_MV flags: {mode}");
             }
-            let base_mode = mode
-                & !(MODE_FLAG_ALPHA | MODE_FLAG_MV | MODE_FLAG_LOCAL_MV | MODE_FLAG_SUBBLOCK_MASK);
             if has_subblock_mask && (base_mode != MODE_DCT_INTER || use_mv || use_local_mv) {
                 bail!("invalid MODE_FLAG_SUBBLOCK_MASK on SmartTile mode: {mode:#x}");
+            }
+            let tidx = (ty as usize) * cols + (tx as usize);
+            if !is_spectral_base && !is_spectral_hf {
+                self.spectral_cache.remove(&tidx);
             }
             let mv_src = |x0: u32, y0: u32, tw: u32, th: u32| -> Result<(u32, u32)> {
                 let (dx, dy) = frame_mv.context("tile uses MV without FLAG_FRAME_MV")?;
@@ -9997,6 +10972,157 @@ impl SmartTileDecoder {
                         tw,
                         th,
                     )?;
+                }
+                MODE_DCT_SCC_INTRA if is_spectral_base => {
+                    if pos + 2 > raw.len() {
+                        bail!("unexpected EOF reading MODE_DCT_SCC_INTRA spectral CfL weights");
+                    }
+                    let alpha_cb = raw[pos] as i8;
+                    let alpha_cr = raw[pos + 1] as i8;
+                    pos += 2;
+                    let sc =
+                        dct_scratch.get_or_insert_with(|| Box::new(DctDecodeScratch::default()));
+                    let luma_bx = (tw as usize).div_ceil(8);
+                    let luma_by = (th as usize).div_ceil(8);
+                    let chroma_bx = ((tw as usize).div_ceil(2)).div_ceil(8);
+                    let chroma_by = ((th as usize).div_ceil(2)).div_ceil(8);
+                    let total_blocks = luma_bx * luma_by + 2 * chroma_bx * chroma_by;
+                    let mut q_base = Vec::with_capacity(total_blocks * SPECTRAL_SPLIT);
+                    decode_plane_spectral_base(
+                        &raw,
+                        &mut pos,
+                        &mut sc.recon_y,
+                        64,
+                        luma_bx,
+                        luma_by,
+                        &luma_q,
+                        false,
+                        &mut q_base,
+                    )?;
+                    decode_plane_spectral_base(
+                        &raw,
+                        &mut pos,
+                        &mut sc.recon_cb,
+                        32,
+                        chroma_bx,
+                        chroma_by,
+                        &chroma_q,
+                        false,
+                        &mut q_base,
+                    )?;
+                    decode_plane_spectral_base(
+                        &raw,
+                        &mut pos,
+                        &mut sc.recon_cr,
+                        32,
+                        chroma_bx,
+                        chroma_by,
+                        &chroma_q,
+                        false,
+                        &mut q_base,
+                    )?;
+                    ycbcr420_cfl_to_bgra_tile(
+                        &sc.recon_y,
+                        &sc.recon_cb,
+                        &sc.recon_cr,
+                        None,
+                        alpha_cb,
+                        alpha_cr,
+                        bgra_mut,
+                        width,
+                        x0,
+                        y0,
+                        tw,
+                        th,
+                    );
+                    self.spectral_cache.insert(
+                        tidx,
+                        DecoderSpectralTile {
+                            quality,
+                            is_scc: true,
+                            alpha_cb,
+                            alpha_cr,
+                            q_base,
+                        },
+                    );
+                }
+                MODE_DCT_SCC_INTRA if is_spectral_hf => {
+                    let state = self.spectral_cache.remove(&tidx).with_context(|| {
+                        format!("spectral HF SCC tile ({tx}, {ty}) has no cached base state")
+                    })?;
+                    if !state.is_scc {
+                        bail!("spectral HF SCC tile ({tx}, {ty}) mismatched non-SCC base state");
+                    }
+                    let (tile_lq, tile_cq) = match spectral_q_cache {
+                        Some((q, ref lq, ref cq)) if q == state.quality => (lq, cq),
+                        _ => {
+                            spectral_q_cache = Some((
+                                state.quality,
+                                build_quant_table(&BASE_LUMA_QUANT, state.quality),
+                                build_quant_table(&BASE_CHROMA_QUANT, state.quality),
+                            ));
+                            let (_, ref lq, ref cq) = spectral_q_cache.as_ref().unwrap();
+                            (lq, cq)
+                        }
+                    };
+                    let sc =
+                        dct_scratch.get_or_insert_with(|| Box::new(DctDecodeScratch::default()));
+                    let luma_bx = (tw as usize).div_ceil(8);
+                    let luma_by = (th as usize).div_ceil(8);
+                    let chroma_bx = ((tw as usize).div_ceil(2)).div_ceil(8);
+                    let chroma_by = ((th as usize).div_ceil(2)).div_ceil(8);
+                    let luma_len = luma_bx * luma_by * SPECTRAL_SPLIT;
+                    let chroma_len = chroma_bx * chroma_by * SPECTRAL_SPLIT;
+                    if state.q_base.len() != luma_len + 2 * chroma_len {
+                        bail!("spectral HF SCC tile ({tx}, {ty}) cache length mismatch");
+                    }
+                    decode_plane_spectral_hf(
+                        &raw,
+                        &mut pos,
+                        &state.q_base[..luma_len],
+                        &mut sc.recon_y,
+                        64,
+                        luma_bx,
+                        luma_by,
+                        tile_lq,
+                        false,
+                    )?;
+                    decode_plane_spectral_hf(
+                        &raw,
+                        &mut pos,
+                        &state.q_base[luma_len..luma_len + chroma_len],
+                        &mut sc.recon_cb,
+                        32,
+                        chroma_bx,
+                        chroma_by,
+                        tile_cq,
+                        false,
+                    )?;
+                    decode_plane_spectral_hf(
+                        &raw,
+                        &mut pos,
+                        &state.q_base[luma_len + chroma_len..],
+                        &mut sc.recon_cr,
+                        32,
+                        chroma_bx,
+                        chroma_by,
+                        tile_cq,
+                        false,
+                    )?;
+                    ycbcr420_cfl_to_bgra_tile(
+                        &sc.recon_y,
+                        &sc.recon_cb,
+                        &sc.recon_cr,
+                        None,
+                        state.alpha_cb,
+                        state.alpha_cr,
+                        bgra_mut,
+                        width,
+                        x0,
+                        y0,
+                        tw,
+                        th,
+                    );
                 }
                 MODE_DCT_SCC_INTRA if !use_mv && !use_local_mv => {
                     if pos + 2 > raw.len() {
@@ -10169,6 +11295,147 @@ impl SmartTileDecoder {
                         if has_alpha { Some(&sc.recon_a) } else { None },
                         alpha_cb,
                         alpha_cr,
+                        bgra_mut,
+                        width,
+                        x0,
+                        y0,
+                        tw,
+                        th,
+                    );
+                }
+                MODE_DCT_INTRA if is_spectral_base => {
+                    let sc =
+                        dct_scratch.get_or_insert_with(|| Box::new(DctDecodeScratch::default()));
+                    let luma_bx = (tw as usize).div_ceil(8);
+                    let luma_by = (th as usize).div_ceil(8);
+                    let chroma_bx = ((tw as usize).div_ceil(2)).div_ceil(8);
+                    let chroma_by = ((th as usize).div_ceil(2)).div_ceil(8);
+                    let total_blocks = luma_bx * luma_by + 2 * chroma_bx * chroma_by;
+                    let mut q_base = Vec::with_capacity(total_blocks * SPECTRAL_SPLIT);
+                    decode_plane_spectral_base(
+                        &raw,
+                        &mut pos,
+                        &mut sc.recon_y,
+                        64,
+                        luma_bx,
+                        luma_by,
+                        &luma_q,
+                        true,
+                        &mut q_base,
+                    )?;
+                    decode_plane_spectral_base(
+                        &raw,
+                        &mut pos,
+                        &mut sc.recon_cb,
+                        32,
+                        chroma_bx,
+                        chroma_by,
+                        &chroma_q,
+                        true,
+                        &mut q_base,
+                    )?;
+                    decode_plane_spectral_base(
+                        &raw,
+                        &mut pos,
+                        &mut sc.recon_cr,
+                        32,
+                        chroma_bx,
+                        chroma_by,
+                        &chroma_q,
+                        true,
+                        &mut q_base,
+                    )?;
+                    ycbcr420_to_bgra_tile(
+                        &sc.recon_y,
+                        &sc.recon_cb,
+                        &sc.recon_cr,
+                        None,
+                        bgra_mut,
+                        width,
+                        x0,
+                        y0,
+                        tw,
+                        th,
+                    );
+                    self.spectral_cache.insert(
+                        tidx,
+                        DecoderSpectralTile {
+                            quality,
+                            is_scc: false,
+                            alpha_cb: 0,
+                            alpha_cr: 0,
+                            q_base,
+                        },
+                    );
+                }
+                MODE_DCT_INTRA if is_spectral_hf => {
+                    let state = self.spectral_cache.remove(&tidx).with_context(|| {
+                        format!("spectral HF tile ({tx}, {ty}) has no cached base state")
+                    })?;
+                    if state.is_scc {
+                        bail!("spectral HF tile ({tx}, {ty}) mismatched SCC base state");
+                    }
+                    let (tile_lq, tile_cq) = match spectral_q_cache {
+                        Some((q, ref lq, ref cq)) if q == state.quality => (lq, cq),
+                        _ => {
+                            spectral_q_cache = Some((
+                                state.quality,
+                                build_quant_table(&BASE_LUMA_QUANT, state.quality),
+                                build_quant_table(&BASE_CHROMA_QUANT, state.quality),
+                            ));
+                            let (_, ref lq, ref cq) = spectral_q_cache.as_ref().unwrap();
+                            (lq, cq)
+                        }
+                    };
+                    let sc =
+                        dct_scratch.get_or_insert_with(|| Box::new(DctDecodeScratch::default()));
+                    let luma_bx = (tw as usize).div_ceil(8);
+                    let luma_by = (th as usize).div_ceil(8);
+                    let chroma_bx = ((tw as usize).div_ceil(2)).div_ceil(8);
+                    let chroma_by = ((th as usize).div_ceil(2)).div_ceil(8);
+                    let luma_len = luma_bx * luma_by * SPECTRAL_SPLIT;
+                    let chroma_len = chroma_bx * chroma_by * SPECTRAL_SPLIT;
+                    if state.q_base.len() != luma_len + 2 * chroma_len {
+                        bail!("spectral HF tile ({tx}, {ty}) cache length mismatch");
+                    }
+                    decode_plane_spectral_hf(
+                        &raw,
+                        &mut pos,
+                        &state.q_base[..luma_len],
+                        &mut sc.recon_y,
+                        64,
+                        luma_bx,
+                        luma_by,
+                        tile_lq,
+                        true,
+                    )?;
+                    decode_plane_spectral_hf(
+                        &raw,
+                        &mut pos,
+                        &state.q_base[luma_len..luma_len + chroma_len],
+                        &mut sc.recon_cb,
+                        32,
+                        chroma_bx,
+                        chroma_by,
+                        tile_cq,
+                        true,
+                    )?;
+                    decode_plane_spectral_hf(
+                        &raw,
+                        &mut pos,
+                        &state.q_base[luma_len + chroma_len..],
+                        &mut sc.recon_cr,
+                        32,
+                        chroma_bx,
+                        chroma_by,
+                        tile_cq,
+                        true,
+                    )?;
+                    ycbcr420_to_bgra_tile(
+                        &sc.recon_y,
+                        &sc.recon_cb,
+                        &sc.recon_cr,
+                        None,
                         bgra_mut,
                         width,
                         x0,
@@ -10749,7 +12016,6 @@ impl SmartTileDecoder {
                 }
                 _ => bail!("unknown SmartTile mode: {mode}"),
             }
-            let tidx = (ty as usize) * cols + (tx as usize);
             let new_video_scale = if has_subblock_mask {
                 0
             } else {
@@ -15610,5 +16876,359 @@ mod tests {
                 }),
             );
         }
+    }
+
+    #[test]
+    fn spectral_progressive_dct_is_bit_exact_saves_pass1_bandwidth_and_matches_cpu_and_vram() {
+        // 960x576 = 15x9 = 135 tiles (>= SPECTRAL_BURST_MIN_TILES = 65):
+        // Left half: rich high-frequency photographic texture.
+        // Right half: crisp high-contrast black-on-white & colored code text (tests Gibbs ringing + CfL).
+        let (w, h) = (960u32, 576u32);
+        let make_page = |seed: u32| -> Vec<u8> {
+            let mut fb = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = ((y * w + x) * 4) as usize;
+                    if x < w / 2 {
+                        let a = ((x.wrapping_mul(17) ^ y.wrapping_mul(29))
+                            .wrapping_add(seed * 41))
+                            & 0xFF;
+                        let r = (((x * 3 + y * 5 + seed * 19) & 0xFF) as i32
+                            + ((a as i32) >> 1)
+                            - 64)
+                            .clamp(0, 255) as u8;
+                        let g = (((x * 7 + y * 2 + seed * 37) & 0xFF) as i32
+                            + (((a * 3) as i32) & 0x7F)
+                            - 64)
+                            .clamp(0, 255) as u8;
+                        let b = (((x * 5 + y * 9 + seed * 53) & 0xFF) as i32
+                            + ((a as i32) & 0x3F)
+                            - 32)
+                            .clamp(0, 255) as u8;
+                        fb[i] = b;
+                        fb[i + 1] = g;
+                        fb[i + 2] = r;
+                        fb[i + 3] = 255;
+                    } else {
+                        // Crisp 1-2px glyphs on pure white (top) and dark IDE background (bottom)
+                        let is_dark = y >= h / 2;
+                        let bg = if is_dark {
+                            [0x1e, 0x1e, 0x1e, 255]
+                        } else {
+                            [0xff, 0xff, 0xff, 255]
+                        };
+                        let gx = x.wrapping_add(seed * 7);
+                        let gy = y.wrapping_add(seed * 5);
+                        if (gy % 12 >= 2 && gy % 12 <= 9)
+                            && (gx % 8 == 2 || (gy % 12 == 5 && (gx % 8) >= 2 && (gx % 8) <= 5))
+                        {
+                            let fg = if is_dark {
+                                [0x38, 0x55, 0xf2, 255] // vivid red syntax text
+                            } else {
+                                [0x00, 0x00, 0x00, 255] // pure black on pure white
+                            };
+                            fb[i..i + 4].copy_from_slice(&fg);
+                        } else {
+                            fb[i..i + 4].copy_from_slice(&bg);
+                        }
+                    }
+                }
+            }
+            fb
+        };
+
+        let page0 = vec![0x20u8; (w * h * 4) as usize];
+        let page1 = make_page(1);
+        let mut page2 = make_page(17);
+        for px in page2.as_chunks_mut::<4>().0 {
+            px[0] = 255 - px[0];
+            px[1] = 255 - px[1];
+            px[2] = 255 - px[2];
+        }
+        let page3 = make_page(31);
+
+        // 1. Direct single-tile check: Spectral Pass 1 + Pass 2 MUST be 100% bit-identical to
+        //    single-pass Full-Res `MODE_DCT_INTRA` (non-SCC) and `MODE_DCT_SCC_INTRA` (SCC).
+        for &(is_scc, tile_x, tile_y) in &[(false, 0u32, 0u32), (true, w / 2, 0u32), (true, w / 2, h / 2)] {
+            let q = 75u8;
+            let lq = build_quant_table(&BASE_LUMA_QUANT, q);
+            let cq = build_quant_table(&BASE_CHROMA_QUANT, q);
+
+            let mut cur_y = [0i32; 64 * 64];
+            let mut cur_cb = [0i32; 32 * 32];
+            let mut cur_cr = [0i32; 32 * 32];
+            bgra_tile_to_ycbcr420(&page1, w, tile_x, tile_y, 64, 64, &mut cur_y, &mut cur_cb, &mut cur_cr);
+
+            // Single-pass reference
+            let mut single_y = [0i32; 64 * 64];
+            let mut single_cb = [0i32; 32 * 32];
+            let mut single_cr = [0i32; 32 * 32];
+            let mut single_out = Vec::new();
+            encode_and_reconstruct_plane_ext(&cur_y, None, &mut single_y, 64, 8, 8, &lq, !is_scc, &mut single_out);
+            encode_and_reconstruct_plane_ext(&cur_cb, None, &mut single_cb, 32, 4, 4, &cq, !is_scc, &mut single_out);
+            encode_and_reconstruct_plane_ext(&cur_cr, None, &mut single_cr, 32, 4, 4, &cq, !is_scc, &mut single_out);
+
+            // Spectral Pass 1 -> Pass 2
+            let mut base_y = [0i32; 64 * 64];
+            let mut base_cb = [0i32; 32 * 32];
+            let mut base_cr = [0i32; 32 * 32];
+            let mut packed = Vec::new();
+            encode_intra_plane_spectral_pass1(&cur_y, &mut base_y, 64, 8, 8, &lq, !is_scc, &mut packed);
+            encode_intra_plane_spectral_pass1(&cur_cb, &mut base_cb, 32, 4, 4, &cq, !is_scc, &mut packed);
+            encode_intra_plane_spectral_pass1(&cur_cr, &mut base_cr, 32, 4, 4, &cq, !is_scc, &mut packed);
+
+            let luma_end = 64 * 32;
+            let cb_end = luma_end + 16 * 32;
+            let cr_end = cb_end + 16 * 32;
+            assert!(packed_blocks_have_hf(&packed, 96), "expected non-zero HF on test tile");
+
+            let mut base_wire = Vec::new();
+            encode_plane_packed_spectral_base(&packed[..luma_end], 8, 8, &mut base_wire);
+            encode_plane_packed_spectral_base(&packed[luma_end..cb_end], 4, 4, &mut base_wire);
+            encode_plane_packed_spectral_base(&packed[cb_end..cr_end], 4, 4, &mut base_wire);
+
+            let mut hf_wire = Vec::new();
+            encode_plane_packed_spectral_hf(&packed[..luma_end], 8, 8, &mut hf_wire);
+            encode_plane_packed_spectral_hf(&packed[luma_end..cb_end], 4, 4, &mut hf_wire);
+            encode_plane_packed_spectral_hf(&packed[cb_end..cr_end], 4, 4, &mut hf_wire);
+
+            assert!(
+                base_wire.len() < single_out.len() * 60 / 100,
+                "Pass 1 spectral base ({} B) should be <60% of single-pass full DCT ({} B)",
+                base_wire.len(),
+                single_out.len(),
+            );
+
+            // Decode Pass 1 -> verify bit-exact match with encoder Pass 1
+            let mut dec_base_y = [0i32; 64 * 64];
+            let mut dec_base_cb = [0i32; 32 * 32];
+            let mut dec_base_cr = [0i32; 32 * 32];
+            let mut q_base = Vec::new();
+            let mut bpos = 0usize;
+            decode_plane_spectral_base(&base_wire, &mut bpos, &mut dec_base_y, 64, 8, 8, &lq, !is_scc, &mut q_base).unwrap();
+            decode_plane_spectral_base(&base_wire, &mut bpos, &mut dec_base_cb, 32, 4, 4, &cq, !is_scc, &mut q_base).unwrap();
+            decode_plane_spectral_base(&base_wire, &mut bpos, &mut dec_base_cr, 32, 4, 4, &cq, !is_scc, &mut q_base).unwrap();
+            assert_eq!(bpos, base_wire.len());
+            assert_eq!(dec_base_y, base_y);
+            assert_eq!(dec_base_cb, base_cb);
+            assert_eq!(dec_base_cr, base_cr);
+
+            // Decode Pass 2 -> verify 100% bit-exact match with single-pass Full-Res DCT!
+            let mut dec_full_y = [0i32; 64 * 64];
+            let mut dec_full_cb = [0i32; 32 * 32];
+            let mut dec_full_cr = [0i32; 32 * 32];
+            let mut hpos = 0usize;
+            decode_plane_spectral_hf(&hf_wire, &mut hpos, &q_base[..64 * SPECTRAL_SPLIT], &mut dec_full_y, 64, 8, 8, &lq, !is_scc).unwrap();
+            decode_plane_spectral_hf(&hf_wire, &mut hpos, &q_base[64 * SPECTRAL_SPLIT..80 * SPECTRAL_SPLIT], &mut dec_full_cb, 32, 4, 4, &cq, !is_scc).unwrap();
+            decode_plane_spectral_hf(&hf_wire, &mut hpos, &q_base[80 * SPECTRAL_SPLIT..], &mut dec_full_cr, 32, 4, 4, &cq, !is_scc).unwrap();
+            assert_eq!(hpos, hf_wire.len());
+            assert_eq!(dec_full_y, single_y, "Pass 1+2 Y must be bit-identical to single-pass DCT (is_scc={is_scc})");
+            assert_eq!(dec_full_cb, single_cb, "Pass 1+2 Cb must be bit-identical to single-pass DCT");
+            assert_eq!(dec_full_cr, single_cr, "Pass 1+2 Cr must be bit-identical to single-pass DCT");
+        }
+
+        // 2. Full encoder/decoder lifecycle (Tab switch burst -> SpectralBase -> Stage-1 HF ->
+        //    Stage-2 Lossless + interruption before Pass 2) on BOTH CPU and VRAM GPU!
+        let run_lifecycle = |label: &str, mut enc_fn: Box<dyn FnMut(&mut SmartTileEncoder, &[u8], u8) -> SmartTilePacket>| {
+            let mut enc = SmartTileEncoder::new();
+            let mut dec = SmartTileDecoder::new();
+
+            let p0 = enc_fn(&mut enc, &page0, 75);
+            dec.decode(w, h, &p0.payload).unwrap();
+
+            // Tab switch burst (135 dirty tiles >= SPECTRAL_BURST_MIN_TILES)
+            let p1 = enc_fn(&mut enc, &page1, 75);
+            assert!(p1.used_lossy, "{label}: 135-tile tab switch should use lossy spectral base");
+            let spectral_count = enc
+                .tiles
+                .iter()
+                .filter(|t| matches!(t.fidelity, TileFidelity::SpectralBase { .. }))
+                .count();
+            assert!(
+                spectral_count >= 60,
+                "{label}: expected >= 60 SpectralBase tiles on tab switch, got {spectral_count}"
+            );
+            assert_eq!(
+                enc.pending_refresh_stage(),
+                Some(RefreshStage::FastDct),
+                "{label}: SpectralBase tiles must schedule Stage-1 FastDct"
+            );
+            let d1 = dec.decode(w, h, &p1.payload).unwrap();
+            assert_eq!(
+                dec.spectral_cache.len(),
+                spectral_count,
+                "{label}: decoder spectral cache count must match encoder"
+            );
+            if !enc.vram_resident {
+                assert_eq!(d1, enc.ref_bgra, "{label}: Pass 1 decoder/encoder ref drift");
+            }
+
+            // Stage-1 Pass 2 (Spectral HF): drain all FastDct chunks
+            let mut hf_bytes = 0usize;
+            while enc.pending_refresh_stage() == Some(RefreshStage::FastDct) {
+                let pkt = enc.encode_lossless_refresh(512, 512 * 1024).unwrap();
+                hf_bytes += pkt.payload.len();
+                let d_hf = dec.decode(w, h, &pkt.payload).unwrap();
+                if !enc.vram_resident {
+                    assert_eq!(d_hf, enc.ref_bgra, "{label}: Pass 2 HF decoder/encoder ref drift");
+                }
+            }
+            assert!(
+                enc.spectral_pending.is_empty() && dec.spectral_cache.is_empty(),
+                "{label}: spectral caches must be empty after Stage-1 Pass 2 completes"
+            );
+            assert!(hf_bytes > 0, "{label}: expected non-empty HF refinement bytes");
+
+            // Stage-2 Lossless lock-in
+            let mut final_img = Vec::new();
+            while let Some(pkt) = enc.encode_lossless_refresh(512, 512 * 1024) {
+                final_img = dec.decode(w, h, &pkt.payload).unwrap();
+            }
+            assert_eq!(
+                final_img, page1,
+                "{label}: Stage-2 lossless refresh must restore 100% bit-exact page1"
+            );
+
+            // Interruption safety: switch to page2 (SpectralBase pending), then immediately switch
+            // to page3 BEFORE Pass 2 lands, then drain to lossless!
+            let p2 = enc_fn(&mut enc, &page2, 75);
+            dec.decode(w, h, &p2.payload).unwrap();
+            assert!(!enc.spectral_pending.is_empty(), "{label}: page2 should queue SpectralBase");
+
+            let p3 = enc_fn(&mut enc, &page3, 75);
+            let d3 = dec.decode(w, h, &p3.payload).unwrap();
+            if !enc.vram_resident {
+                assert_eq!(d3, enc.ref_bgra, "{label}: interrupted SpectralBase must stay bit-exact");
+            }
+            let mut final3 = d3;
+            while let Some(pkt) = enc.encode_lossless_refresh(512, 512 * 1024) {
+                final3 = dec.decode(w, h, &pkt.payload).unwrap();
+            }
+            assert_eq!(
+                final3, page3,
+                "{label}: interrupted SpectralBase must converge to bit-exact page3"
+            );
+        };
+
+        run_lifecycle("CPU", Box::new(move |enc, bgra, q| enc.encode(w, h, bgra, q)));
+
+        #[cfg(feature = "gpu-encoder")]
+        if let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) {
+            let tex = engine.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("spectral_vram_tex"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let gframe = vram::GpuTextureFrame {
+                engine: Arc::clone(&engine),
+                texture: tex.clone(),
+                view,
+                width: w,
+                height: h,
+                crop_x: 0,
+                crop_y: 0,
+                rb_swizzle: false,
+                external_memory: false,
+            };
+            run_lifecycle(
+                "VRAM",
+                Box::new(move |enc, bgra, q| {
+                    engine.queue().write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        bgra,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(w * 4),
+                            rows_per_image: Some(h),
+                        },
+                        wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    enc.encode_gpu_texture(&gframe, q).unwrap()
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn spectral_progressive_decoder_rejects_malformed_packets() {
+        let make_pkt = |mode: u8, body: &[u8]| -> Vec<u8> {
+            let mut raw = vec![PACKET_VERSION, 0, 75, 0, 1, 0, 0, 0, 0, 0, 0, 0, mode];
+            raw.extend_from_slice(body);
+            lz4_flex::compress_prepend_size(&raw)
+        };
+
+        let mut dec = SmartTileDecoder::new();
+        // Initialize 64x64 frame with a solid tile.
+        let init = make_pkt(MODE_SOLID, &[10, 20, 30]);
+        dec.decode(64, 64, &init).unwrap();
+
+        // 1. Orphan MODE_FLAG_SPECTRAL_HF without prior base state.
+        assert!(dec
+            .decode(64, 64, &make_pkt(MODE_DCT_INTRA | MODE_FLAG_SPECTRAL_HF, &[0; 96]))
+            .is_err());
+        assert!(dec
+            .decode(64, 64, &make_pkt(MODE_DCT_SCC_INTRA | MODE_FLAG_SPECTRAL_HF, &[0; 96]))
+            .is_err());
+
+        // 2. Both SPECTRAL_BASE and SPECTRAL_HF set simultaneously.
+        assert!(dec
+            .decode(
+                64,
+                64,
+                &make_pkt(
+                    MODE_DCT_INTRA | MODE_FLAG_SPECTRAL_BASE | MODE_FLAG_SPECTRAL_HF,
+                    &[0; 256]
+                )
+            )
+            .is_err());
+
+        // 3. Spectral flags combined with ALPHA or MV.
+        assert!(dec
+            .decode(
+                64,
+                64,
+                &make_pkt(MODE_DCT_INTRA | MODE_FLAG_SPECTRAL_BASE | MODE_FLAG_ALPHA, &[0; 256])
+            )
+            .is_err());
+        assert!(dec
+            .decode(
+                64,
+                64,
+                &make_pkt(MODE_DCT_INTRA | MODE_FLAG_SPECTRAL_BASE | MODE_FLAG_MV, &[0; 256])
+            )
+            .is_err());
+
+        // 4. Valid non-SCC Spectral Base followed by mismatched SCC Spectral HF -> Err!
+        let mut base_body = Vec::new();
+        // 96 blocks (64 Y + 16 Cb + 16 Cr), each DC=0, EOB=0
+        for _ in 0..96 {
+            base_body.push(0);
+            base_body.push(0);
+        }
+        dec.decode(64, 64, &make_pkt(MODE_DCT_INTRA | MODE_FLAG_SPECTRAL_BASE, &base_body))
+            .unwrap();
+        assert_eq!(dec.spectral_cache.len(), 1);
+        assert!(dec
+            .decode(64, 64, &make_pkt(MODE_DCT_SCC_INTRA | MODE_FLAG_SPECTRAL_HF, &[0; 96]))
+            .is_err());
     }
 }

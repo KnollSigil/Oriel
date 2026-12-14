@@ -1148,6 +1148,7 @@ fn encode_vram_tiles_batch(
     let qout_tile_base = desc.pred_from_prev >> 1u;
     let fb_w = vtb_params.fb_w;
     let raw_scale = vtb_params.scale & 0xFFu;
+    let allow_spectral = (vtb_params.scale & 0x100u) != 0u;
     let is_scc_dct = (raw_scale <= 2u) && ((desc.use_inter & 2u) != 0u);
     let force_fullres = (desc.use_inter & 4u) != 0u;
     let scale = select(raw_scale, 1u, is_scc_dct || force_fullres);
@@ -1391,6 +1392,7 @@ fn encode_vram_tiles_batch(
         vtb_qblocks[qout_tile_base] = select(0, 1, is_inter);
     }
     let qout_blocks_base = qout_tile_base + 1u;
+    let do_spectral = allow_spectral && (scale == 1u) && !is_inter;
 
     let num_batches = (total_active_blocks + 7u) >> 3u;
     for (var b_batch = 0u; b_batch < num_batches; b_batch = b_batch + 1u) {
@@ -1503,8 +1505,12 @@ fn encode_vram_tiles_batch(
                 let q1 = quantize_div(vwg_multi_blk[e1], q1_step);
                 let packed = (u32(q0) & 0xFFFFu) | ((u32(q1) & 0xFFFFu) << 16u);
                 vtb_qblocks[qout_blocks_base + seq_blk * 32u + p_k] = bitcast<i32>(packed);
-                vwg_multi_blk[e0] = clamp(q0 * q0_step, -32768, 32768);
-                vwg_multi_blk[e1] = clamp(q1 * q1_step, -32768, 32768);
+                let deq0 = clamp(q0 * q0_step, -32768, 32768);
+                let deq1 = clamp(q1 * q1_step, -32768, 32768);
+                let base0 = ((k0 >> 3u) + (k0 & 7u)) <= 3u;
+                let base1 = ((k1 >> 3u) + (k1 & 7u)) <= 3u;
+                vwg_multi_blk[e0] = select(deq0, 0, do_spectral && !base0);
+                vwg_multi_blk[e1] = select(deq1, 0, do_spectral && !base1);
             }
         }
         workgroupBarrier();
@@ -3330,6 +3336,7 @@ impl VramWindowState {
         num_lossy_opaque: usize,
         num_extract: usize,
         scale: u32,
+        allow_spectral: bool,
         frame_mv: Option<(i16, i16)>,
         enable_local_mv: bool,
         luma_q: &[i32; 64],
@@ -3447,7 +3454,7 @@ impl VramWindowState {
                 fb_w: self.width,
                 fb_h: self.height,
                 num_tiles: num_lossy_opaque as u32,
-                scale,
+                scale: scale | (u32::from(allow_spectral) << 8),
                 luma_q: *luma_q,
                 chroma_q: *chroma_q,
             };
