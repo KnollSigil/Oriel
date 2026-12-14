@@ -25,6 +25,209 @@ pub const RANS_MAGIC_BIT: u32 = 0x8000_0000;
 const PROB_BITS: u32 = 12;
 const PROB_SCALE: usize = 1 << PROB_BITS; // 4096
 const RANS_L: u32 = 1 << 16; // 65536 (16-bit word renormalization -> 32-bit state `[2^16, 2^28)`)
+const NUM_CTX: usize = 4;
+
+/// Maps previous byte -> 4-context class for split-context rANS (`header_mode = 3`):
+/// - `0`: after `0` (EOB / zero runs)
+/// - `1`: after `1..=63` (RLE run-length tokens -> next byte is usually a signed DCT coeff)
+/// - `2`: after `192..=255` (negative signed DCT coeffs -> next byte is usually an RLE token/EOB)
+/// - `3`: after `64..=191` (headers / literals / escape tags)
+#[inline]
+const fn byte_ctx(b: u8) -> usize {
+    if b == 0 {
+        0
+    } else if b < 64 {
+        1
+    } else if b >= 192 {
+        2
+    } else {
+        3
+    }
+}
+
+fn build_sym_enc_table(freqs: &[u16; 256]) -> [SymEnc; 256] {
+    let mut enc = [SymEnc {
+        x_max: 0,
+        rcp: 0,
+        cmpl_freq: 0,
+        cum: 0,
+    }; 256];
+    let mut cum = 0u32;
+    for s in 0..256 {
+        let f = freqs[s] as u32;
+        if f > 0 {
+            let x_max = ((RANS_L >> PROB_BITS) << 16) * f;
+            let rcp = if f == 1 {
+                0
+            } else {
+                (1u128 << 63).div_ceil(f as u128) as u64
+            };
+            enc[s] = SymEnc {
+                x_max,
+                rcp,
+                cmpl_freq: (PROB_SCALE as u32) - f,
+                cum,
+            };
+            cum += f;
+        }
+    }
+    enc
+}
+
+fn write_freq_table(freqs: &[u16; 256], active: usize, out: &mut Vec<u8>) {
+    if active > 0 && active < 128 {
+        out.push(0);
+        out.push(active as u8);
+        for (s, &f) in freqs.iter().enumerate() {
+            if f > 0 {
+                out.push(s as u8);
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+    } else {
+        out.push(1);
+        for pair in 0..128 {
+            let f0 = freqs[pair * 2] as u32;
+            let f1 = freqs[pair * 2 + 1] as u32;
+            let packed = f0 | (f1 << 12);
+            out.push((packed & 0xFF) as u8);
+            out.push(((packed >> 8) & 0xFF) as u8);
+            out.push(((packed >> 16) & 0xFF) as u8);
+        }
+    }
+}
+
+fn read_freq_table(payload: &[u8], pos: &mut usize) -> Result<[u16; 256]> {
+    if *pos >= payload.len() {
+        bail!("unexpected EOF reading rANS table mode");
+    }
+    let sub_mode = payload[*pos];
+    *pos += 1;
+    let mut freqs = [0u16; 256];
+    match sub_mode {
+        0 => {
+            if *pos >= payload.len() {
+                bail!("unexpected EOF reading rANS sparse count");
+            }
+            let active = payload[*pos] as usize;
+            *pos += 1;
+            if active == 0 || *pos + active * 3 > payload.len() {
+                bail!("invalid rANS sparse frequency table");
+            }
+            let mut prev_sym: Option<u8> = None;
+            for _ in 0..active {
+                let s = payload[*pos];
+                if let Some(ps) = prev_sym {
+                    if s <= ps {
+                        bail!("non-monotonic symbol in rANS sparse table");
+                    }
+                }
+                prev_sym = Some(s);
+                let f = u16::from_le_bytes([payload[*pos + 1], payload[*pos + 2]]);
+                if f == 0 || f > PROB_SCALE as u16 {
+                    bail!("invalid rANS symbol frequency {f}");
+                }
+                freqs[s as usize] = f;
+                *pos += 3;
+            }
+        }
+        1 => {
+            if *pos + 384 > payload.len() {
+                bail!("unexpected EOF reading rANS dense frequency table");
+            }
+            for pair in 0..128 {
+                let b0 = payload[*pos] as u32;
+                let b1 = payload[*pos + 1] as u32;
+                let b2 = payload[*pos + 2] as u32;
+                *pos += 3;
+                let packed = b0 | (b1 << 8) | (b2 << 16);
+                freqs[pair * 2] = (packed & 0xFFF) as u16;
+                freqs[pair * 2 + 1] = ((packed >> 12) & 0xFFF) as u16;
+            }
+        }
+        _ => bail!("unknown rANS sub-table mode: {sub_mode}"),
+    }
+    let sum: usize = freqs.iter().map(|&f| f as usize).sum();
+    if sum != PROB_SCALE {
+        bail!("invalid rANS frequency sum {sum} (expected {PROB_SCALE})");
+    }
+    Ok(freqs)
+}
+
+fn encode_rans_ctx4_core(stage_input: &[u8], raw_len: usize, lz4_stage_len: u32) -> Vec<u8> {
+    let n = stage_input.len();
+    assert!(raw_len < (RANS_MAGIC_BIT as usize));
+    let header_word = (raw_len as u32) | RANS_MAGIC_BIT;
+
+    let mut counts = [[0u32; 256]; NUM_CTX];
+    let mut totals = [0usize; NUM_CTX];
+    let mut prev = 0u8;
+    for &b in stage_input {
+        let ctx = byte_ctx(prev);
+        counts[ctx][b as usize] += 1;
+        totals[ctx] += 1;
+        prev = b;
+    }
+
+    let mut freqs = [[0u16; 256]; NUM_CTX];
+    let mut actives = [0usize; NUM_CTX];
+    let mut encs = [[SymEnc {
+        x_max: 0,
+        rcp: 0,
+        cmpl_freq: 0,
+        cum: 0,
+    }; 256]; NUM_CTX];
+    for c in 0..NUM_CTX {
+        if totals[c] == 0 {
+            freqs[c][0] = PROB_SCALE as u16;
+            actives[c] = 1;
+        } else {
+            let (f, a, _) = normalize_frequencies(&counts[c], totals[c]);
+            freqs[c] = f;
+            actives[c] = a;
+        }
+        encs[c] = build_sym_enc_table(&freqs[c]);
+    }
+
+    let mut states = [RANS_L; 4];
+    let mut words_rev: Vec<u16> = Vec::with_capacity(n / 2 + 32);
+
+    for i in (0..n).rev() {
+        let lane = i & 3;
+        let ctx = if i == 0 {
+            0
+        } else {
+            byte_ctx(stage_input[i - 1])
+        };
+        let se = &encs[ctx][stage_input[i] as usize];
+        let mut x = states[lane];
+        if x >= se.x_max {
+            words_rev.push((x & 0xFFFF) as u16);
+            x >>= 16;
+        }
+        let q = if se.rcp == 0 {
+            x
+        } else {
+            (((x as u128) * (se.rcp as u128)) >> 63) as u32
+        };
+        states[lane] = x + se.cum + q * se.cmpl_freq;
+    }
+
+    let mut out = Vec::with_capacity(9 + 16 + words_rev.len() * 2 + 512);
+    out.extend_from_slice(&header_word.to_le_bytes());
+    out.extend_from_slice(&lz4_stage_len.to_le_bytes());
+    out.push(3); // 4-context split rANS
+    for c in 0..NUM_CTX {
+        write_freq_table(&freqs[c], actives[c], &mut out);
+    }
+    for &st in &states {
+        out.extend_from_slice(&st.to_le_bytes());
+    }
+    for &w in words_rev.iter().rev() {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
+}
 
 #[derive(Clone, Copy)]
 struct SymEnc {
@@ -233,16 +436,23 @@ pub fn compress_rans_prepend_size(input: &[u8]) -> Vec<u8> {
     encode_rans_core(input, input.len(), 0)
 }
 
-/// Compress an already-LZ4-compressed body (`lz4_with_4byte_prefix[4..]`) with 4-way interleaved 12-bit rANS,
-/// returning `Some(rans_packet)` only when it strictly beats `lz4_with_4byte_prefix.len()`.
+/// Compress an already-LZ4-compressed body (`lz4_with_4byte_prefix[4..]`) with 4-way interleaved 12-bit rANS
+/// (selecting the smaller of single-context or 4-context split rANS), returning `Some(rans_packet)` only
+/// when it strictly beats `lz4_with_4byte_prefix.len()`.
 pub fn compress_lz4_body_with_rans(raw_len: usize, lz4_with_prefix: &[u8]) -> Option<Vec<u8>> {
     if lz4_with_prefix.len() < 64 || raw_len >= (RANS_MAGIC_BIT as usize) {
         return None;
     }
     let lz4_body = &lz4_with_prefix[4..];
-    let rans_pkt = encode_rans_core(lz4_body, raw_len, lz4_body.len() as u32);
-    if rans_pkt.len() < lz4_with_prefix.len() {
-        Some(rans_pkt)
+    let mut best = encode_rans_core(lz4_body, raw_len, lz4_body.len() as u32);
+    if lz4_body.len() >= 1536 {
+        let ctx4 = encode_rans_ctx4_core(lz4_body, raw_len, lz4_body.len() as u32);
+        if ctx4.len() < best.len() {
+            best = ctx4;
+        }
+    }
+    if best.len() < lz4_with_prefix.len() {
+        Some(best)
     } else {
         None
     }
@@ -285,6 +495,72 @@ pub fn decompress_rans_bounded(payload: &[u8], max_uncompressed: usize) -> Resul
         return if lz4_stage_len > 0 {
             lz4_flex::decompress(&stage_vec, raw_out_len)
                 .map_err(|e| anyhow::anyhow!("failed to decompress LZ4 stage after rANS: {e}"))
+        } else {
+            Ok(stage_vec)
+        };
+    }
+
+    if mode == 3 {
+        let mut pos = 9usize;
+        let mut sym_tables = [[0u8; PROB_SCALE]; NUM_CTX];
+        let mut freq_tables = [[0u16; 256]; NUM_CTX];
+        let mut cum_tables = [[0u16; 256]; NUM_CTX];
+        for c in 0..NUM_CTX {
+            let freqs = read_freq_table(payload, &mut pos)?;
+            let mut cum = 0usize;
+            for (s, &f) in freqs.iter().enumerate() {
+                if f > 0 {
+                    cum_tables[c][s] = cum as u16;
+                    freq_tables[c][s] = f;
+                    sym_tables[c][cum..cum + f as usize].fill(s as u8);
+                    cum += f as usize;
+                }
+            }
+        }
+        if pos + 16 > payload.len() {
+            bail!("unexpected EOF reading ctx4 rANS initial states");
+        }
+        let mut states = [0u32; 4];
+        for st in &mut states {
+            *st = u32::from_le_bytes([
+                payload[pos],
+                payload[pos + 1],
+                payload[pos + 2],
+                payload[pos + 3],
+            ]);
+            pos += 4;
+        }
+        let word_bytes = &payload[pos..];
+        let mut wpos = 0usize;
+        let mut stage_vec = vec![0u8; out_len];
+        let mut prev = 0u8;
+        const MASK: usize = PROB_SCALE - 1;
+
+        for (i, dst) in stage_vec.iter_mut().enumerate() {
+            let lane = i & 3;
+            let ctx = byte_ctx(prev);
+            let mut x = states[lane];
+            let slot = (x as usize) & MASK;
+            let sym = sym_tables[ctx][slot];
+            let f = freq_tables[ctx][sym as usize] as u32;
+            let cum = cum_tables[ctx][sym as usize] as u32;
+            x = f * (x >> PROB_BITS) + (slot as u32) - cum;
+            if x < RANS_L {
+                if wpos + 2 > word_bytes.len() {
+                    bail!("unexpected EOF renormalizing ctx4 rANS state {lane}");
+                }
+                let w = u16::from_le_bytes([word_bytes[wpos], word_bytes[wpos + 1]]) as u32;
+                wpos += 2;
+                x = (x << 16) | w;
+            }
+            states[lane] = x;
+            *dst = sym;
+            prev = sym;
+        }
+
+        return if lz4_stage_len > 0 {
+            lz4_flex::decompress(&stage_vec, raw_out_len)
+                .map_err(|e| anyhow::anyhow!("failed to decompress LZ4 stage after ctx4 rANS: {e}"))
         } else {
             Ok(stage_vec)
         };

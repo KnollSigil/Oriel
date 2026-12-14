@@ -1130,6 +1130,33 @@ fn vsample_pred_rgb_hpel(
     );
 }
 
+const BASE_LUMA_Q: array<u32, 64> = array<u32, 64>(
+    16u, 11u, 10u, 16u, 24u, 40u, 51u, 61u,
+    12u, 12u, 14u, 19u, 26u, 58u, 60u, 55u,
+    14u, 13u, 16u, 24u, 40u, 57u, 69u, 56u,
+    14u, 17u, 22u, 29u, 51u, 87u, 80u, 62u,
+    18u, 22u, 37u, 56u, 68u, 109u, 103u, 77u,
+    24u, 35u, 55u, 64u, 81u, 104u, 113u, 92u,
+    49u, 64u, 78u, 87u, 103u, 121u, 120u, 101u,
+    72u, 92u, 95u, 98u, 112u, 100u, 103u, 99u,
+);
+
+const BASE_CHROMA_Q: array<u32, 64> = array<u32, 64>(
+    17u, 18u, 24u, 47u, 99u, 99u, 99u, 99u,
+    18u, 21u, 26u, 66u, 99u, 99u, 99u, 99u,
+    24u, 26u, 56u, 99u, 99u, 99u, 99u, 99u,
+    47u, 66u, 99u, 99u, 99u, 99u, 99u, 99u,
+    99u, 99u, 99u, 99u, 99u, 99u, 99u, 99u,
+    99u, 99u, 99u, 99u, 99u, 99u, 99u, 99u,
+    99u, 99u, 99u, 99u, 99u, 99u, 99u, 99u,
+    99u, 99u, 99u, 99u, 99u, 99u, 99u, 99u,
+);
+
+fn aq_quant_step(is_y: bool, k: u32, q_scale: u32) -> i32 {
+    let base = select(BASE_CHROMA_Q[k], BASE_LUMA_Q[k], is_y);
+    return i32(clamp((base * q_scale + 50u) / 100u, 1u, 255u));
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn encode_vram_tiles_batch(
     @builtin(workgroup_id) wid: vec3<u32>,
@@ -1149,6 +1176,8 @@ fn encode_vram_tiles_batch(
     let fb_w = vtb_params.fb_w;
     let raw_scale = vtb_params.scale & 0xFFu;
     let allow_spectral = (vtb_params.scale & 0x100u) != 0u;
+    let allow_aq = (vtb_params.scale & 0x200u) != 0u;
+    let frame_q = i32((vtb_params.scale >> 16u) & 0xFFu);
     let is_scc_dct = (raw_scale <= 2u) && ((desc.use_inter & 2u) != 0u);
     let force_fullres = (desc.use_inter & 4u) != 0u;
     let scale = select(raw_scale, 1u, is_scc_dct || force_fullres);
@@ -1161,6 +1190,7 @@ fn encode_vram_tiles_batch(
 
     var my_sum_y = 0;
     var my_inter_sad = 0;
+    var my_grad = 0;
     var sample_count = 1024;
 
     if (scale == 1u) {
@@ -1191,6 +1221,7 @@ fn encode_vram_tiles_batch(
             let y01 = rgb_to_y(r01, g01, b01);
             let y10 = rgb_to_y(r10, g10, b10);
             let y11 = rgb_to_y(r11, g11, b11);
+            my_grad = my_grad + abs(y01 - y00) + abs(y10 - y00);
 
             let cb_cur = (rgb_to_cb(r00, g00, b00) + rgb_to_cb(r01, g01, b01) + rgb_to_cb(r10, g10, b10) + rgb_to_cb(r11, g11, b11) + 2) >> 2u;
             let cr_cur = (rgb_to_cr(r00, g00, b00) + rgb_to_cr(r01, g01, b01) + rgb_to_cr(r10, g10, b10) + rgb_to_cr(r11, g11, b11) + 2) >> 2u;
@@ -1374,6 +1405,28 @@ fn encode_vram_tiles_batch(
     workgroupBarrier();
 
     let is_inter = vwg_use_inter != 0u;
+    let do_aq = allow_aq && (scale == 1u) && !is_scc_dct && (frame_q >= 20) && (frame_q < 82);
+    vwg_inter_sum[lane] = my_grad;
+    workgroupBarrier();
+    for (var sr_aq = 32u; sr_aq > 0u; sr_aq = sr_aq >> 1u) {
+        if (do_aq && lane < sr_aq) {
+            vwg_inter_sum[lane] = vwg_inter_sum[lane] + vwg_inter_sum[lane + sr_aq];
+        }
+        workgroupBarrier();
+    }
+    var aq_delta = 0;
+    if (do_aq) {
+        let avg_grad = vwg_inter_sum[0] >> 11u;
+        if (avg_grad <= 3) {
+            aq_delta = 4;
+        } else if (avg_grad > 24 && frame_q < 76) {
+            aq_delta = -4;
+        }
+    }
+    let eff_q = u32(clamp(frame_q + aq_delta, 20, 95));
+    let aq_q_scale = select(200u - 2u * eff_q, 5000u / eff_q, eff_q < 50u);
+    let use_aq_table = do_aq && (aq_delta != 0);
+
     let y_stride = 64u / scale;
     let c_stride = 32u / scale;
     let scaled_w = (desc.tw + scale - 1u) / scale;
@@ -1389,7 +1442,8 @@ fn encode_vram_tiles_batch(
     let total_active_blocks = num_luma + 2u * num_chroma;
 
     if (lane == 0u) {
-        vtb_qblocks[qout_tile_base] = select(0, 1, is_inter);
+        let hdr_u = select(0u, 1u, is_inter) | ((u32(aq_delta) & 0xFFu) << 24u);
+        vtb_qblocks[qout_tile_base] = bitcast<i32>(hdr_u);
     }
     let qout_blocks_base = qout_tile_base + 1u;
     let do_spectral = allow_spectral && (scale == 1u) && !is_inter;
@@ -1499,8 +1553,16 @@ fn encode_vram_tiles_batch(
                 let k1 = k0 + 1u;
                 let e0 = p_blk * 64u + k0;
                 let e1 = e0 + 1u;
-                let q0_step = select(vget_chroma_q(k0), vget_luma_q(k0), is_y);
-                let q1_step = select(vget_chroma_q(k1), vget_luma_q(k1), is_y);
+                let q0_step = select(
+                    select(vget_chroma_q(k0), vget_luma_q(k0), is_y),
+                    aq_quant_step(is_y, k0, aq_q_scale),
+                    use_aq_table,
+                );
+                let q1_step = select(
+                    select(vget_chroma_q(k1), vget_luma_q(k1), is_y),
+                    aq_quant_step(is_y, k1, aq_q_scale),
+                    use_aq_table,
+                );
                 let q0 = quantize_div(vwg_multi_blk[e0], q0_step);
                 let q1 = quantize_div(vwg_multi_blk[e1], q1_step);
                 let packed = (u32(q0) & 0xFFFFu) | ((u32(q1) & 0xFFFFu) << 16u);
@@ -1610,10 +1672,10 @@ fn encode_vram_tiles_batch(
 
     // In-loop 4-tap 8x8 deblocking + 1D SAO anti-ringing across active plane stride
     // (Gated OFF on screen-content DCT tiles `is_scc_dct` to keep 1px UI/glyph edges sharp).
-    let luma_q0 = vget_luma_q(0u);
+    let luma_q0 = select(vget_luma_q(0u), aq_quant_step(true, 0u, aq_q_scale), use_aq_table);
     let beta_y = clamp(luma_q0 + 4, 6, 36);
     let tc_y = clamp((luma_q0 + 3) >> 2u, 1, 10);
-    let chroma_q0 = vget_chroma_q(0u);
+    let chroma_q0 = select(vget_chroma_q(0u), aq_quant_step(false, 0u, aq_q_scale), use_aq_table);
     let beta_c = clamp(chroma_q0 + 4, 6, 36);
     let tc_c = clamp((chroma_q0 + 3) >> 2u, 1, 10);
 
@@ -3337,6 +3399,8 @@ impl VramWindowState {
         num_extract: usize,
         scale: u32,
         allow_spectral: bool,
+        allow_aq: bool,
+        frame_quality: u8,
         frame_mv: Option<(i16, i16)>,
         enable_local_mv: bool,
         luma_q: &[i32; 64],
@@ -3454,7 +3518,10 @@ impl VramWindowState {
                 fb_w: self.width,
                 fb_h: self.height,
                 num_tiles: num_lossy_opaque as u32,
-                scale: scale | (u32::from(allow_spectral) << 8),
+                scale: scale
+                    | (u32::from(allow_spectral) << 8)
+                    | (u32::from(allow_aq) << 9)
+                    | (u32::from(frame_quality) << 16),
                 luma_q: *luma_q,
                 chroma_q: *chroma_q,
             };
