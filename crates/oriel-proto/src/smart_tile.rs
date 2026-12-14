@@ -5648,11 +5648,35 @@ pub struct SmartTileEncoder {
     spectral_pending: HashMap<usize, EncoderSpectralTile>,
     /// Deterministic 512-slot Persistent Tile Cache kept in lockstep with `SmartTileDecoder`.
     tile_cache: Box<TileRingCache>,
+    /// Optional deterministic clock for unit tests so unoptimized debug runs never expire
+    /// `MOTION_WINDOW` / `FULL_SCREEN_VIDEO_WINDOW` / `SETTLED_REFINE_DELAY` under CPU load.
+    #[cfg(test)]
+    test_clock: Option<Instant>,
 }
 
 impl SmartTileEncoder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[inline]
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(t) = self.test_clock {
+            return t;
+        }
+        Instant::now()
+    }
+
+    #[cfg(test)]
+    fn enable_test_clock(&mut self) {
+        self.test_clock = Some(Instant::now());
+    }
+
+    #[cfg(test)]
+    fn advance_test_clock(&mut self, delta: Duration) {
+        let base = self.test_clock.unwrap_or_else(Instant::now);
+        self.test_clock = Some(base + delta);
     }
 
     /// Update whether the client is actively performing an interactive resize drag.
@@ -5785,7 +5809,7 @@ impl SmartTileEncoder {
         let cols = width.div_ceil(TILE_SIZE) as usize;
         let rows = height.div_ceil(TILE_SIZE) as usize;
         let total_tiles = cols * rows;
-        let now = Instant::now();
+        let now = self.now();
 
         #[cfg(feature = "gpu-encoder")]
         if self.vram_resident && width == self.width && height == self.height {
@@ -6585,7 +6609,7 @@ impl SmartTileEncoder {
         let cols = width.div_ceil(TILE_SIZE) as usize;
         let rows = height.div_ceil(TILE_SIZE) as usize;
         let total_tiles = cols * rows;
-        let now = Instant::now();
+        let now = self.now();
 
         let old_w = self.width;
         let old_h = self.height;
@@ -16335,6 +16359,7 @@ mod tests {
         let w = 1920u32;
         let h = 1080u32;
         let mut enc = SmartTileEncoder::new();
+        enc.enable_test_clock();
         let mut dec = SmartTileDecoder::new();
         let cols = w.div_ceil(TILE_SIZE) as usize;
         let ui_tidx = cols + 1; // tile (1, 1): outside the video region
@@ -16380,12 +16405,14 @@ mod tests {
         let p0 = enc.encode(w, h, &f, 50);
         decode_and_check(&enc, &p0);
         for i in 1..3 {
+            enc.advance_test_clock(Duration::from_millis(16));
             let pkt = enc.encode(w, h, &make_frame(i, 0), 50);
             decode_and_check(&enc, &pkt);
         }
 
         // 1. Single-frame UI update mid-playback must stay immediately lossless (never caught
         //    in the playing video's `massive_motion` lossy mode).
+        enc.advance_test_clock(Duration::from_millis(16));
         let p = enc.encode(w, h, &make_frame(3, 1), 50);
         decode_and_check(&enc, &p);
         assert!(
@@ -16395,6 +16422,7 @@ mod tests {
 
         // 2. A second consecutive change on that UI tile (e.g. a brief UI animation) enters
         //    lossy mode and then settles back to lossless without waiting for video idle.
+        enc.advance_test_clock(Duration::from_millis(16));
         let p_anim = enc.encode(w, h, &make_frame(4, 2), 50);
         decode_and_check(&enc, &p_anim);
         assert!(enc.tiles[ui_tidx].is_lossy());
@@ -16402,6 +16430,7 @@ mod tests {
 
         // Video keeps playing; the unchanged UI tile must not be re-encoded every frame.
         for i in 5..8 {
+            enc.advance_test_clock(Duration::from_millis(16));
             let pkt = enc.encode(w, h, &make_frame(i, 2), 50);
             decode_and_check(&enc, &pkt);
             assert_eq!(
@@ -16411,7 +16440,7 @@ mod tests {
         }
 
         // Once settled, it is refined losslessly inside a regular video frame.
-        std::thread::sleep(SETTLED_REFINE_DELAY + Duration::from_millis(20));
+        enc.advance_test_clock(SETTLED_REFINE_DELAY + Duration::from_millis(20));
         let src = make_frame(8, 2);
         let pkt = enc.encode(w, h, &src, 50);
         let out = decode_and_check(&enc, &pkt);
@@ -18056,9 +18085,11 @@ mod tests {
         let cols = w.div_ceil(TILE_SIZE) as usize;
         let ui_tidx = cols + 1;
         let mut enc = SmartTileEncoder::new();
+        enc.enable_test_clock();
         let mut dec = SmartTileDecoder::new();
         let mut step = |enc: &mut SmartTileEncoder, src: &[u8]| -> Vec<u8> {
             upload(src);
+            enc.advance_test_clock(Duration::from_millis(16));
             let pkt = enc.encode_gpu_texture(&frame, 50).unwrap();
             dec.decode(w, h, &pkt.payload).unwrap().to_vec()
         };
@@ -18084,7 +18115,7 @@ mod tests {
                 "unchanged lossy UI tile was treated as dirty (VRAM)"
             );
         }
-        std::thread::sleep(SETTLED_REFINE_DELAY + Duration::from_millis(20));
+        enc.advance_test_clock(SETTLED_REFINE_DELAY + Duration::from_millis(20));
         let src = make_frame(8, 2);
         let out = step(&mut enc, &src);
         assert!(
@@ -19187,13 +19218,16 @@ mod tests {
             let _r = Reset;
             apply_test_overrides((false, true)); // SIMD on, GPU off
             let mut enc = SmartTileEncoder::new();
+            enc.enable_test_clock();
             let mut dec = SmartTileDecoder::new();
             let _ = dec
                 .decode(w, h, &enc.encode(w, h, &f0, 68).payload)
                 .unwrap();
+            enc.advance_test_clock(Duration::from_millis(16));
             let _ = dec
                 .decode(w, h, &enc.encode(w, h, &f1, 68).payload)
                 .unwrap();
+            enc.advance_test_clock(Duration::from_millis(16));
             let p2 = enc.encode(w, h, &f2, 68);
             assert!(
                 p2.used_lossy,
@@ -19201,6 +19235,7 @@ mod tests {
             );
             let d2 = dec.decode(w, h, &p2.payload).unwrap();
             assert_eq!(d2, enc.ref_bgra);
+            enc.advance_test_clock(Duration::from_millis(16));
             let p3 = enc.encode(w, h, &f3, 52); // Q=52 tests SCC staying Full-Res while in_half_res!
             let d3 = dec.decode(w, h, &p3.payload).unwrap();
             assert_eq!(d3, enc.ref_bgra);
@@ -19217,14 +19252,18 @@ mod tests {
             let _r = Reset;
             apply_test_overrides((true, true)); // Scalar only
             let mut enc_sc = SmartTileEncoder::new();
+            enc_sc.enable_test_clock();
             let mut dec_sc = SmartTileDecoder::new();
             let _ = dec_sc
                 .decode(w, h, &enc_sc.encode(w, h, &f0, 68).payload)
                 .unwrap();
+            enc_sc.advance_test_clock(Duration::from_millis(16));
             let _ = dec_sc
                 .decode(w, h, &enc_sc.encode(w, h, &f1, 68).payload)
                 .unwrap();
+            enc_sc.advance_test_clock(Duration::from_millis(16));
             let p2_sc = enc_sc.encode(w, h, &f2, 68);
+            enc_sc.advance_test_clock(Duration::from_millis(16));
             let p3_sc = enc_sc.encode(w, h, &f3, 52);
             assert_eq!(
                 p2_sc.payload, p2_simd.payload,
@@ -19355,12 +19394,15 @@ mod tests {
             // 3a. `encode_tiles_with_gpu` bit-exact packet & ref parity vs CPU `p2_simd`!
             {
                 let mut enc_g = SmartTileEncoder::new();
+                enc_g.enable_test_clock();
                 let _ = enc_g.encode(w, h, &f0, 68);
+                enc_g.advance_test_clock(Duration::from_millis(16));
                 let _ = enc_g.encode(w, h, &f1, 68);
+                enc_g.advance_test_clock(Duration::from_millis(16));
                 let ecols = w.div_ceil(TILE_SIZE) as usize;
                 let erows = h.div_ceil(TILE_SIZE) as usize;
                 let mut dirty = Vec::new();
-                let now = Instant::now();
+                let now = enc_g.now();
                 for ty in 0..erows {
                     let y0 = (ty as u32) * TILE_SIZE;
                     let th = (h - y0).min(TILE_SIZE);
@@ -19442,8 +19484,10 @@ mod tests {
                     external_memory: false,
                 };
                 let mut venc = SmartTileEncoder::new();
+                venc.enable_test_clock();
                 let mut vdec = SmartTileDecoder::new();
                 for (frame, q) in [(&f0, 68u8), (&f1, 68), (&f2, 68), (&f3, 52)] {
+                    venc.advance_test_clock(Duration::from_millis(16));
                     engine.queue().write_texture(
                         wgpu::TexelCopyTextureInfo {
                             texture: &tex,
@@ -20476,6 +20520,7 @@ mod tests {
         >,
                             check_cpu_ref: bool| {
             let mut enc = SmartTileEncoder::new();
+            enc.enable_test_clock();
             let mut dec = SmartTileDecoder::new();
 
             // Keyframe
@@ -20486,6 +20531,7 @@ mod tests {
 
             // Phase 1: Scroll video into view for 3 frames at Half-Res Q=48
             for s in 1..=3u32 {
+                enc.advance_test_clock(Duration::from_millis(16));
                 let f = make_page(s * 36, s, 0, 0);
                 let pkt = encode_step(&mut enc, &f, 48);
                 let _ = dec.decode_with_damage(w, h, &pkt.payload).unwrap();
@@ -20496,11 +20542,12 @@ mod tests {
 
             // Phase 2: Stop scrolling (scroll_y=108), wait past SETTLED_REFINE_DELAY, then
             // play 25 consecutive video frames at Q=48 (no idle!).
-            std::thread::sleep(SETTLED_REFINE_DELAY + Duration::from_millis(20));
+            enc.advance_test_clock(SETTLED_REFINE_DELAY + Duration::from_millis(20));
             let mut top_border_snapshot = Vec::new();
             let mut last_disp = d0;
             let mut last_src = f0;
             for v in 4..=28u32 {
+                enc.advance_test_clock(Duration::from_millis(16));
                 let f = make_page(108, v, 0, 0);
                 let pkt = encode_step(&mut enc, &f, 48);
                 let (disp, _) = dec.decode_with_damage(w, h, &pkt.payload).unwrap();
@@ -20561,6 +20608,7 @@ mod tests {
             );
 
             // Phase 3a: Single-frame static card update at (0, 5) outside video must stay Lossless!
+            enc.advance_test_clock(Duration::from_millis(16));
             let f_card = make_page(108, 29, 1, 0);
             let p_card = encode_step(&mut enc, &f_card, 48);
             let _ = dec.decode_with_damage(w, h, &p_card.payload).unwrap();
@@ -20572,6 +20620,7 @@ mod tests {
             // Phase 3b: Isolated 1-tile animated UI widget at (18, 5) outside video must NEVER
             // drop into Half-Res or Quarter-Res (2D video-cluster gating).
             for sp in 1..=5u32 {
+                enc.advance_test_clock(Duration::from_millis(16));
                 let f_sp = make_page(108, 29 + sp, 1, sp);
                 let p_sp = encode_step(&mut enc, &f_sp, 48);
                 let _ = dec.decode_with_damage(w, h, &p_sp.payload).unwrap();

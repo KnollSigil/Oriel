@@ -165,10 +165,22 @@ impl PtyManager {
         rows: u16,
         command: Option<String>,
     ) -> Result<Arc<ManagedPty>> {
+        self.spawn_pty_with_shell(cols, rows, command, None)
+    }
+
+    fn spawn_pty_with_shell(
+        self: &Arc<Self>,
+        cols: u16,
+        rows: u16,
+        command: Option<String>,
+        shell_override: Option<&str>,
+    ) -> Result<Arc<ManagedPty>> {
         let pty_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (master_fd, slave_fd) = open_pty(cols.max(20), rows.max(5))?;
 
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+        let shell = shell_override
+            .map(str::to_string)
+            .unwrap_or_else(|| std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string()));
         let mut cmd = if let Some(ref c) = command {
             let mut p = Command::new(&shell);
             p.arg("-c").arg(c);
@@ -192,6 +204,23 @@ impl PtyManager {
         // SAFETY: pre_exec runs in the forked child before exec; only async-signal-safe syscalls are used.
         unsafe {
             cmd.pre_exec(move || {
+                // Reset any inherited signal masks or ignored dispositions (e.g. SIGHUP=SIG_IGN
+                // under nohup/daemon harnesses) so interactive shells terminate cleanly on hangup.
+                let mut empty: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut empty);
+                libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+                for sig in [
+                    libc::SIGHUP,
+                    libc::SIGINT,
+                    libc::SIGQUIT,
+                    libc::SIGPIPE,
+                    libc::SIGTERM,
+                    libc::SIGTSTP,
+                    libc::SIGTTIN,
+                    libc::SIGTTOU,
+                ] {
+                    libc::signal(sig, libc::SIG_DFL);
+                }
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -813,7 +842,14 @@ mod tests {
     fn terminate_kills_bash_while_loop_in_pty() {
         let (tx, _rx) = broadcast::channel(16);
         let mgr = PtyManager::new(tx);
-        let pty = mgr.spawn_pty(80, 24, None).expect("spawn_pty failed");
+        let shell = if std::path::Path::new("/bin/bash").exists() {
+            "/bin/bash"
+        } else {
+            "/bin/sh"
+        };
+        let pty = mgr
+            .spawn_pty_with_shell(80, 24, None, Some(shell))
+            .expect("spawn_pty failed");
         let pty_id = pty.pty_id;
 
         // Start an interactive shell loop (with job control putting `sleep 1` in its own pgid).
