@@ -93,6 +93,15 @@ fn quantize_div(val: i32, q: i32) -> i32 {
     }
 }
 
+fn quantize_div_deadzone(val: i32, q: i32) -> i32 {
+    let bias = (q * 3) >> 3u;
+    if (val >= 0) {
+        return (val + bias) / q;
+    } else {
+        return -((-val + bias) / q);
+    }
+}
+
 fn pack_i16x2(v0: i32, v1: i32) -> i32 {
     return bitcast<i32>((u32(v0) & 0xFFFFu) | ((u32(v1) & 0xFFFFu) << 16u));
 }
@@ -1469,7 +1478,13 @@ fn encode_vram_tiles_batch(
                     let cur_y = unpack_i16_lo(yp);
                     let rv = select(128, unpack_i16_hi(yp), is_inter);
                     vwg_multi_ref[elem] = rv;
-                    vwg_multi_blk[elem] = cur_y - rv;
+                    var diff_y = cur_y - rv;
+                    let q0_y = select(vget_luma_q(0u), aq_quant_step(true, 0u, aq_q_scale), use_aq_table);
+                    let ng_y = select(select(0, 1, q0_y >= 10), 2, q0_y >= 18);
+                    if (is_inter && !is_scc_dct && ng_y > 0 && abs(diff_y) <= ng_y) {
+                        diff_y = 0;
+                    }
+                    vwg_multi_blk[elem] = diff_y;
                 } else {
                     let c_seq = select(seq_blk - num_luma - num_chroma, seq_blk - num_luma, is_cb);
                     let by = c_seq / chroma_bx;
@@ -1480,7 +1495,13 @@ fn encode_vram_tiles_batch(
                     let ref_c = i32(select((cp >> 24u) & 0xFFu, (cp >> 16u) & 0xFFu, is_cb));
                     let rv = select(128, ref_c, is_inter);
                     vwg_multi_ref[elem] = rv;
-                    vwg_multi_blk[elem] = cur_c - rv;
+                    var diff_c = cur_c - rv;
+                    let q0_c = select(vget_chroma_q(0u), aq_quant_step(false, 0u, aq_q_scale), use_aq_table);
+                    let ng_c = select(select(0, 1, q0_c >= 10), 2, q0_c >= 18);
+                    if (is_inter && !is_scc_dct && ng_c > 0 && abs(diff_c) <= ng_c) {
+                        diff_c = 0;
+                    }
+                    vwg_multi_blk[elem] = diff_c;
                 }
             }
         }
@@ -1563,8 +1584,9 @@ fn encode_vram_tiles_batch(
                     aq_quant_step(is_y, k1, aq_q_scale),
                     use_aq_table,
                 );
-                let q0 = quantize_div(vwg_multi_blk[e0], q0_step);
-                let q1 = quantize_div(vwg_multi_blk[e1], q1_step);
+                let dz = is_inter && !is_scc_dct;
+                let q0 = select(quantize_div(vwg_multi_blk[e0], q0_step), quantize_div_deadzone(vwg_multi_blk[e0], q0_step), dz && k0 > 0u);
+                let q1 = select(quantize_div(vwg_multi_blk[e1], q1_step), quantize_div_deadzone(vwg_multi_blk[e1], q1_step), dz);
                 let packed = (u32(q0) & 0xFFFFu) | ((u32(q1) & 0xFFFFu) << 16u);
                 vtb_qblocks[qout_blocks_base + seq_blk * 32u + p_k] = bitcast<i32>(packed);
                 let deq0 = clamp(q0 * q0_step, -32768, 32768);

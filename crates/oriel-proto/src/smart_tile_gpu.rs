@@ -88,6 +88,15 @@ fn quantize_div(val: i32, q: i32) -> i32 {
     }
 }
 
+fn quantize_div_deadzone(val: i32, q: i32) -> i32 {
+    let bias = (q * 3) >> 3u;
+    if (val >= 0) {
+        return (val + bias) / q;
+    } else {
+        return -((-val + bias) / q);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Kernel 1: Parallel 64x64 Dirty-Tile & Opacity Scanner
 // Workgroup size: 64 threads per tile. Each thread scans 64 pixels (one row).
@@ -535,7 +544,13 @@ fn encode_fullres_tiles_batch(
                     let cur_y = unpack_i16_lo(yp);
                     let rv = select(128, unpack_i16_hi(yp), is_inter);
                     wg_multi_ref[elem] = rv;
-                    wg_multi_blk[elem] = cur_y - rv;
+                    var diff_y = cur_y - rv;
+                    let q0_y = get_luma_q(0u);
+                    let ng_y = select(select(0, 1, q0_y >= 10), 2, q0_y >= 18);
+                    if (is_inter && !is_scc_dct && ng_y > 0 && abs(diff_y) <= ng_y) {
+                        diff_y = 0;
+                    }
+                    wg_multi_blk[elem] = diff_y;
                 } else {
                     let c_seq = select(seq_blk - num_luma - num_chroma, seq_blk - num_luma, is_cb);
                     let by = c_seq / chroma_bx;
@@ -546,7 +561,13 @@ fn encode_fullres_tiles_batch(
                     let ref_c = i32(select((cp >> 24u) & 0xFFu, (cp >> 16u) & 0xFFu, is_cb));
                     let rv = select(128, ref_c, is_inter);
                     wg_multi_ref[elem] = rv;
-                    wg_multi_blk[elem] = cur_c - rv;
+                    var diff_c = cur_c - rv;
+                    let q0_c = get_chroma_q(0u);
+                    let ng_c = select(select(0, 1, q0_c >= 10), 2, q0_c >= 18);
+                    if (is_inter && !is_scc_dct && ng_c > 0 && abs(diff_c) <= ng_c) {
+                        diff_c = 0;
+                    }
+                    wg_multi_blk[elem] = diff_c;
                 }
             }
         }
@@ -636,8 +657,9 @@ fn encode_fullres_tiles_batch(
                 let e1 = e0 + 1u;
                 let q0_step = select(get_chroma_q(k0), get_luma_q(k0), is_y);
                 let q1_step = select(get_chroma_q(k1), get_luma_q(k1), is_y);
-                let q0 = quantize_div(wg_multi_blk[e0], q0_step);
-                let q1 = quantize_div(wg_multi_blk[e1], q1_step);
+                let dz = is_inter && !is_scc_dct;
+                let q0 = select(quantize_div(wg_multi_blk[e0], q0_step), quantize_div_deadzone(wg_multi_blk[e0], q0_step), dz && k0 > 0u);
+                let q1 = select(quantize_div(wg_multi_blk[e1], q1_step), quantize_div_deadzone(wg_multi_blk[e1], q1_step), dz);
                 let packed = (u32(q0) & 0xFFFFu) | ((u32(q1) & 0xFFFFu) << 16u);
                 tb_qblocks[qout_blocks_base + seq_blk * 32u + p_k] = bitcast<i32>(packed);
                 wg_multi_blk[e0] = clamp(q0 * q0_step, -32768, 32768);
