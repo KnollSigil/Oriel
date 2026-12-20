@@ -2780,8 +2780,9 @@ fn stale_entries(
 }
 
 /// Maximum number of unacknowledged video frames allowed in flight per window.
-/// Allows 60 FPS pipelining over ~10-20ms Wi-Fi RTT while keeping latency bounded.
-const MAX_IN_FLIGHT_FRAMES: usize = 2;
+/// Allows 60 FPS encode/send/decode overlap on heavy panning or rotating frames while keeping
+/// latency bounded.
+const MAX_IN_FLIGHT_FRAMES: usize = 3;
 
 /// Safety timeout for waiting on a `FrameAck` so a stalled ack can never permanently deadlock a stream.
 const FRAME_ACK_TIMEOUT: Duration = Duration::from_millis(400);

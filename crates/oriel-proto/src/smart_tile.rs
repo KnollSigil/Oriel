@@ -5998,7 +5998,7 @@ impl SmartTileEncoder {
         };
         // Large motion/scroll/video updates immediately enter fast progressive lossy mode.
         let massive_motion = !is_keyframe && dirty_tiles.len() >= (total_tiles / 12).clamp(12, 48);
-        let is_single_frame_burst = active_video_count * 2 < dirty_tiles.len();
+        let is_single_frame_burst = active_video_count < 16;
         // Cap single-frame burst DCT quality at Q64 when >= 120 tiles change at once
         // (e.g. scrolling a fully lossless photo page or starting a large video after idle)
         // so Frame 1 is ~2.5x smaller and never starves priority-100 audio; idle refinement
@@ -6790,7 +6790,7 @@ impl SmartTileEncoder {
         };
 
         let massive_motion = !is_keyframe && dirty_tiles.len() >= (total_tiles / 12).clamp(12, 48);
-        let is_single_frame_burst = active_video_count * 2 < dirty_tiles.len();
+        let is_single_frame_burst = active_video_count < 16;
         // Cap single-frame burst DCT quality at Q64 when >= 120 tiles change at once
         // (e.g. scrolling a fully lossless photo page or starting a large video after idle)
         // so Frame 1 is ~2.5x smaller and never starves priority-100 audio; idle refinement
@@ -7034,7 +7034,7 @@ impl SmartTileEncoder {
             // Full-Res SCC, which creates a visible 64x64 Half-Res/Full-Res checkerboard.
             // Require >= 2 cardinal neighbors also at streak >= 4 so stray animated UI tiles
             // completely outside the video (e.g. hover/ambient glow/cursor) keep Full-Res SCC!
-            let inside_video_interior = prefer_half_res && self.tiles[tidx].motion_streak >= 4 && {
+            let inside_video_interior = self.tiles[tidx].motion_streak >= 4 && {
                 let mut n = 0u8;
                 if _tx > 0 && self.tiles[tidx - 1].motion_streak >= 4 {
                     n += 1;
@@ -9396,7 +9396,7 @@ fn encode_tile_batch(
         let (scan_flags, solid_px) = classify_cpu_tile(cur_bgra, fb_w, x0, local_y0, tw, th);
         let is_solid = (scan_flags & CPU_SCAN_SOLID) != 0;
         let is_scc_raw = (scan_flags & CPU_SCAN_SCC) != 0;
-        let inside_video_interior = prefer_half_res && tiles[local_tidx].motion_streak >= 4 && {
+        let inside_video_interior = tiles[local_tidx].motion_streak >= 4 && {
             let cols = fb_w.div_ceil(TILE_SIZE) as usize;
             let mut n = 0u8;
             if tx > 0 && local_tidx > 0 && tiles[local_tidx - 1].motion_streak >= 4 {
@@ -15506,6 +15506,17 @@ impl SmartTileDecoder {
         // Leaves `self.bgra` (the temporal reference buffer) and all lossless/SCC UI untouched.
         let any_video = self.tile_video_scale.iter().any(|&s| s > 0);
         if any_video {
+            let deblock_q = if self.last_video_quality > 0 {
+                self.last_video_quality
+            } else {
+                quality
+            };
+            let run_obmc = deblock_q <= 72 && any_local_mv_decoded && has_prev_snapshot;
+            let run_deblock = has_adjacent_video_seams(&self.tile_video_scale, cols, rows);
+            let run_cdef = deblock_q <= 68;
+            if !run_obmc && !run_deblock && !run_cdef {
+                return Ok((Arc::clone(&self.bgra), damage));
+            }
             let disp = if let Some(existing) = Arc::get_mut(&mut self.display_bgra) {
                 existing.resize(expected_len, 0);
                 existing.copy_from_slice(&self.bgra);
@@ -15514,12 +15525,7 @@ impl SmartTileDecoder {
                 self.display_bgra = Arc::new((*self.bgra).clone());
                 Arc::get_mut(&mut self.display_bgra).expect("fresh Arc is unique")
             };
-            let deblock_q = if self.last_video_quality > 0 {
-                self.last_video_quality
-            } else {
-                quality
-            };
-            if any_local_mv_decoded && has_prev_snapshot {
+            if run_obmc {
                 apply_obmc_video_seams(
                     disp,
                     &self.prev_bgra,
@@ -15531,7 +15537,7 @@ impl SmartTileDecoder {
                     &frame_local_mvs,
                 );
             }
-            if has_adjacent_video_seams(&self.tile_video_scale, cols, rows) {
+            if run_deblock {
                 deblock_cross_tile_video_seams(
                     disp,
                     width as usize,
@@ -15542,7 +15548,7 @@ impl SmartTileDecoder {
                     deblock_q,
                 );
             }
-            if deblock_q <= 68 {
+            if run_cdef {
                 apply_cdef_video_tiles(
                     disp,
                     width as usize,
