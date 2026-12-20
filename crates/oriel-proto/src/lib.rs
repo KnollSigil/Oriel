@@ -1404,6 +1404,40 @@ pub async fn read_audio_packet<R: AsyncRead + Unpin>(
     Ok(Some((header, payload)))
 }
 
+/// Target UDP socket send/receive buffer size for QUIC endpoints (best-effort; kernel may clamp
+/// to `rmem_max`/`wmem_max`). Linux's default ~212 KiB overflows on a single high-quality video
+/// frame burst even when `net_rtt_ms == 0`.
+pub const QUIC_UDP_BUF_BYTES: usize = 4 * 1024 * 1024;
+
+/// Bind a UDP socket suitable for a QUIC endpoint and raise `SO_RCVBUF`/`SO_SNDBUF` best-effort
+/// to [`QUIC_UDP_BUF_BYTES`] so bursty video frames do not overflow the kernel socket buffer.
+pub fn bind_quic_udp_socket(addr: std::net::SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    let socket = std::net::UdpSocket::bind(addr)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = socket.as_raw_fd();
+        let bytes = QUIC_UDP_BUF_BYTES as libc::c_int;
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&bytes as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&bytes as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    Ok(socket)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

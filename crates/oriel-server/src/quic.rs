@@ -274,14 +274,23 @@ impl std::str::FromStr for ListenSpec {
 /// Bind the QUIC endpoint. Without a port range the OS picks any free port; with one, the
 /// first free port in it is used, and binding fails if none is.
 pub fn bind_endpoint(server_config: ServerConfig, listen: ListenSpec) -> Result<Endpoint> {
+    let bind_addr = |cfg: ServerConfig, addr: SocketAddr| -> std::io::Result<Endpoint> {
+        let socket = oriel_proto::bind_quic_udp_socket(addr)?;
+        Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(cfg),
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+    };
     let Some(range) = listen.ports else {
         let addr = SocketAddr::new(listen.ip, 0);
-        return Endpoint::server(server_config, addr)
+        return bind_addr(server_config, addr)
             .with_context(|| format!("failed to bind a UDP port on {}", listen.ip));
     };
     for port in range.ports() {
         let addr = SocketAddr::new(listen.ip, port);
-        match Endpoint::server(server_config.clone(), addr) {
+        match bind_addr(server_config.clone(), addr) {
             Ok(endpoint) => return Ok(endpoint),
             Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => continue,
             Err(err) => {
@@ -3157,6 +3166,8 @@ async fn run_window_video_pipeline(
         let encode_start = Instant::now();
         // Rectangles the frame's damage named; `None` for full damage or an idle refresh.
         let mut damage_rects: Option<usize> = None;
+        let prev_motion_frame_at = last_motion_frame_at;
+        let mut dims_changed = false;
         let (logical_width, logical_height, geometry, input_bounds, frame) = if do_idle_refresh {
             // Re-check mailbox in case a new frame arrived while waiting for credit.
             if latest_frame.lock().unwrap().is_some() {
@@ -3243,6 +3254,9 @@ async fn run_window_video_pipeline(
             let logical_width = raw.logical_width;
             let logical_height = raw.logical_height;
             let (geometry, input_bounds) = (raw.geometry, raw.input_bounds);
+            dims_changed = last_dims.is_none_or(|(_, _, lw, lh, g, ib)| {
+                lw != logical_width || lh != logical_height || g != geometry || ib != input_bounds
+            });
             last_dims = Some((
                 raw.width,
                 raw.height,
@@ -3289,6 +3303,18 @@ async fn run_window_video_pipeline(
             (logical_width, logical_height, geometry, input_bounds, frame)
         };
         let encode_elapsed = encode_start.elapsed();
+
+        // Skip empty no-op delta frames so they never consume an in-flight credit slot, wake the
+        // client decoder, or reset the client frame pacer's interval anchor.
+        if !do_idle_refresh
+            && !frame.is_keyframe
+            && frame.dirty_tiles == 0
+            && !frame.had_copy_rect
+            && !dims_changed
+        {
+            last_motion_frame_at = prev_motion_frame_at;
+            continue;
+        }
 
         // 5. Write encoded frame to the per-window QUIC stream and adapt DCT quality dynamically.
         let Ok(payload_len) = u32::try_from(frame.data.len()) else {

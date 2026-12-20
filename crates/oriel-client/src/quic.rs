@@ -171,13 +171,22 @@ pub async fn connect_raw(
     let mut client_config = ClientConfig::new(Arc::new(quic_crypto));
     let mut transport = TransportConfig::default();
     transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    transport.receive_window(VarInt::from_u32(16 * 1024 * 1024));
+    transport.stream_receive_window(VarInt::from_u32(8 * 1024 * 1024));
+    transport.send_window(4 * 1024 * 1024);
     transport.keep_alive_interval(Some(Duration::from_secs(3)));
     if let Ok(idle) = Duration::from_secs(10).try_into() {
         transport.max_idle_timeout(Some(idle));
     }
     client_config.transport_config(Arc::new(transport));
 
-    let mut endpoint = Endpoint::client("0.0.0.0:0".parse()?)?;
+    let socket = oriel_proto::bind_quic_udp_socket("0.0.0.0:0".parse()?)?;
+    let mut endpoint = Endpoint::new(
+        quinn::EndpointConfig::default(),
+        None,
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )?;
     endpoint.set_default_client_config(client_config);
 
     let conn = endpoint
