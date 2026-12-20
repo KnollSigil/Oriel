@@ -4003,9 +4003,10 @@ fn decode_plane_spectral_hf(
     Ok(())
 }
 
-/// Computes a 16-bit mask of which `16x16` quadrants within a `(tw, th)` tile changed between
-/// `ref_bgra` and `cur_bgra`. Prefers quadrants with real motion (`max_diff >= 4`) so subtle
-/// `+/-1..3` ambient glow on the UI half of a video-border tile does not defeat 16x16 cropping.
+/// Computes an exact 16-bit mask of which `16x16` quadrants within a `(tw, th)` tile changed
+/// between `ref_bgra` and `cur_bgra`. Every changed quadrant (even by `1..3`) is marked so smooth
+/// or dark video regions never freeze into stale `16x16` sub-tile blocks, while genuinely static
+/// UI quadrants (`diff == 0`) remain untouched and bit-exact.
 #[allow(clippy::too_many_arguments)]
 fn compute_dirty_16x16_mask(
     ref_bgra: &[u8],
@@ -4023,7 +4024,6 @@ fn compute_dirty_16x16_mask(
     let sb_cols = tw_u.div_ceil(16);
     let sb_rows = th_u.div_ceil(16);
     let mut exact_mask = 0u16;
-    let mut strong_mask = 0u16;
     for sby in 0..sb_rows {
         let py0 = sby * 16;
         let py1 = (py0 + 16).min(th_u);
@@ -4031,40 +4031,23 @@ fn compute_dirty_16x16_mask(
             let px0 = sbx * 16;
             let px1 = (px0 + 16).min(tw_u);
             let mut changed = false;
-            let mut strong = false;
             for py in py0..py1 {
                 let r_row = (ref_y0 as usize + py) * stride + (x0 as usize) * 4;
                 let c_row = (cur_y0 as usize + py) * stride + (x0 as usize) * 4;
                 let row_bytes = (px1 - px0) * 4;
-                let r_sl = &ref_bgra[r_row + px0 * 4..r_row + px0 * 4 + row_bytes];
-                let c_sl = &cur_bgra[c_row + px0 * 4..c_row + px0 * 4 + row_bytes];
-                if r_sl != c_sl {
+                if ref_bgra[r_row + px0 * 4..r_row + px0 * 4 + row_bytes]
+                    != cur_bgra[c_row + px0 * 4..c_row + px0 * 4 + row_bytes]
+                {
                     changed = true;
-                    for (&a, &b) in r_sl.iter().zip(c_sl.iter()) {
-                        if a.abs_diff(b) >= 4 {
-                            strong = true;
-                            break;
-                        }
-                    }
-                    if strong {
-                        break;
-                    }
+                    break;
                 }
             }
-            let bit = 1u16 << (sby * sb_cols + sbx);
             if changed {
-                exact_mask |= bit;
-            }
-            if strong {
-                strong_mask |= bit;
+                exact_mask |= 1u16 << (sby * sb_cols + sbx);
             }
         }
     }
-    if strong_mask != 0 {
-        strong_mask
-    } else {
-        exact_mask
-    }
+    exact_mask
 }
 
 /// Returns `true` if at least 16 pixels in the tile changed by `>= 6` in any channel
@@ -21157,6 +21140,20 @@ mod tests {
                 }),
             );
         }
+    }
+
+    #[test]
+    fn dirty_16x16_mask_includes_subtle_changes_without_freezing_subblocks() {
+        let (w, h) = (64u32, 64u32);
+        let prev = vec![100u8; (w * h * 4) as usize];
+        let mut cur = prev.clone();
+        // Quadrant (0, 0): strong change (+12)
+        cur[0] = 112;
+        // Quadrant (1, 0): subtle change (+2) that previously got dropped and frozen
+        cur[16 * 4] = 102;
+        // All other 14 quadrants stay bit-identical.
+        let mask = compute_dirty_16x16_mask(&prev, &cur, w, 0, 0, 0, w, h);
+        assert_eq!(mask, (1 << 0) | (1 << 1));
     }
 
     #[test]

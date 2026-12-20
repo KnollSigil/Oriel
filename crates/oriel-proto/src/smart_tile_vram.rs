@@ -158,7 +158,6 @@ struct ScanOutBuffer {
 
 var<workgroup> wg_scan_dirty: atomic<u32>;
 var<workgroup> wg_scan_sb_dirty: atomic<u32>;
-var<workgroup> wg_scan_sb_strong: atomic<u32>;
 var<workgroup> wg_scan_strong_px: atomic<u32>;
 var<workgroup> wg_scan_src_changed: atomic<u32>;
 var<workgroup> wg_scan_non_opaque: atomic<u32>;
@@ -201,7 +200,6 @@ fn ingest_and_scan_vram(
     if (lid.x == 0u) {
         atomicStore(&wg_scan_dirty, 0u);
         atomicStore(&wg_scan_sb_dirty, 0u);
-        atomicStore(&wg_scan_sb_strong, 0u);
         atomicStore(&wg_scan_strong_px, 0u);
         atomicStore(&wg_scan_src_changed, 0u);
         atomicStore(&wg_scan_non_opaque, 0u);
@@ -225,7 +223,6 @@ fn ingest_and_scan_vram(
         let row_base = (y0 + py) * ingest_params.fb_w + x0;
         var row_dirty = select(0u, 1u, force_dirty);
         var row_sb_dirty = 0u;
-        var row_sb_strong = 0u;
         var row_strong_px = 0u;
         let sb_cols = (tw + 15u) >> 4u;
         let sby = py >> 4u;
@@ -268,9 +265,6 @@ fn ingest_and_scan_vram(
                 let sdr = abs(i32((cur_px >> 16u) & 0xFFu) - i32((prev_src_px >> 16u) & 0xFFu));
                 let sda = abs(i32((cur_px >> 24u) & 0xFFu) - i32((prev_src_px >> 24u) & 0xFFu));
                 let smax = max(max(sdb, sdg), max(sdr, sda));
-                if (smax >= 4) {
-                    row_sb_strong = row_sb_strong | sb_bit;
-                }
                 if (smax >= 6) {
                     row_strong_px = row_strong_px + 1u;
                 }
@@ -291,9 +285,6 @@ fn ingest_and_scan_vram(
         }
         if (row_sb_dirty != 0u) {
             atomicOr(&wg_scan_sb_dirty, row_sb_dirty);
-        }
-        if (row_sb_strong != 0u) {
-            atomicOr(&wg_scan_sb_strong, row_sb_strong);
         }
         if (row_strong_px != 0u) {
             atomicAdd(&wg_scan_strong_px, row_strong_px);
@@ -354,8 +345,7 @@ fn ingest_and_scan_vram(
         wg_fast_slot = slot;
         let slot_enc = select(0u, (slot + 1u) << 8u, slot < 8u);
         let strong_motion = select(0u, 32u, atomicLoad(&wg_scan_strong_px) >= 16u);
-        let sb_strong = atomicLoad(&wg_scan_sb_strong) & 0xFFFFu;
-        let sb_dirty = select(atomicLoad(&wg_scan_sb_dirty) & 0xFFFFu, sb_strong, sb_strong != 0u);
+        let sb_dirty = atomicLoad(&wg_scan_sb_dirty) & 0xFFFFu;
         ingest_scan_out.tiles[tidx * 2u] = dirty | opaque | solid | src_changed | scc | strong_motion | slot_enc | (sb_dirty << 16u);
         ingest_scan_out.tiles[tidx * 2u + 1u] = solid_ref;
     }
