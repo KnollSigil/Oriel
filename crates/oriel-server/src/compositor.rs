@@ -7967,7 +7967,7 @@ fn run_compositor_loop(
 
     let _ = ready_tx.send(Ok(socket_name.clone()));
 
-    const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+    const FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
     // Fallback if XWayland or the session never reports ready (portal startup waits up to
     // a few seconds for its D-Bus names).
     let initial_cmd_deadline = Instant::now() + Duration::from_secs(5);
@@ -7985,8 +7985,15 @@ fn run_compositor_loop(
             let cmd = std::mem::take(&mut state.pending_initial_command);
             spawn_gui_command(&state.socket_name, &cmd);
         }
-        if last_frame_tick.elapsed() >= FRAME_INTERVAL {
-            last_frame_tick = Instant::now();
+        let tick_elapsed = last_frame_tick.elapsed();
+        if tick_elapsed >= FRAME_INTERVAL {
+            // Advance by fixed 60 Hz intervals to avoid cumulative drift/beat hitches,
+            // resetting to `now` only if we fell more than one interval behind.
+            last_frame_tick = if tick_elapsed >= FRAME_INTERVAL * 2 {
+                Instant::now()
+            } else {
+                last_frame_tick + FRAME_INTERVAL
+            };
             let elapsed = state.start_time.elapsed();
             for tracked in state.windows.values() {
                 tracked

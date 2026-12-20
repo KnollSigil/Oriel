@@ -165,6 +165,7 @@ var<workgroup> wg_scan_non_solid: atomic<u32>;
 var<workgroup> wg_scan_horiz_eq: atomic<u32>;
 var<workgroup> wg_scan_sharp_step: atomic<u32>;
 var<workgroup> wg_row_first: array<u32, 64>;
+var<workgroup> wg_row_px: array<u32, 128>;
 var<workgroup> wg_top_left_px: u32;
 var<workgroup> wg_fast_slot: u32;
 
@@ -217,93 +218,101 @@ fn ingest_and_scan_vram(
     workgroupBarrier();
 
     let solid_ref = wg_top_left_px;
+    let px = lid.x;
     let py = lid.x;
     let force_dirty = (ingest_params.is_keyframe & 1u) != 0u;
-    if (py < th) {
-        let row_base = (y0 + py) * ingest_params.fb_w + x0;
-        var row_dirty = select(0u, 1u, force_dirty);
-        var row_sb_dirty = 0u;
-        var row_strong_px = 0u;
-        let sb_cols = (tw + 15u) >> 4u;
-        let sby = py >> 4u;
-        var row_src_changed = select(0u, 1u, force_dirty);
-        var row_non_opaque = 0u;
-        var row_non_solid = 0u;
-        var row_horiz_eq = 0u;
-        var row_sharp_step = 0u;
-        var prev_px = 0u;
-        for (var px = 0u; px < tw; px = px + 1u) {
-            let cur_px = load_tex_bgra(
+    let sb_cols = (tw + 15u) >> 4u;
+    var col_dirty = select(0u, 1u, force_dirty && px < tw);
+    var col_sb_dirty = 0u;
+    var col_strong_px = 0u;
+    var col_src_changed = select(0u, 1u, force_dirty && px < tw);
+    var col_non_opaque = 0u;
+    var col_non_solid = 0u;
+    var col_horiz_eq = 0u;
+    var col_sharp_step = 0u;
+    let sbx = px >> 4u;
+
+    // Iterate rows with adjacent lanes reading/writing adjacent pixels `x0 + px` so
+    // texture loads and storage buffer reads/writes are fully coalesced.
+    for (var row = 0u; row < th; row = row + 1u) {
+        let wbase = (row & 1u) * 64u;
+        var cur_px = 0u;
+        if (px < tw) {
+            let idx = (y0 + row) * ingest_params.fb_w + (x0 + px);
+            cur_px = load_tex_bgra(
                 x0 + px,
-                y0 + py,
+                y0 + row,
                 ingest_params.crop_x,
                 ingest_params.crop_y,
                 ingest_params.rb_swizzle,
             );
             if (px == 0u) {
-                wg_row_first[py] = cur_px;
-                prev_px = cur_px;
-            } else if (cur_px == prev_px) {
-                row_horiz_eq = row_horiz_eq + 1u;
-            } else {
-                let db = abs(i32(cur_px & 0xFFu) - i32(prev_px & 0xFFu));
-                let dg = abs(i32((cur_px >> 8u) & 0xFFu) - i32((prev_px >> 8u) & 0xFFu));
-                let dr = abs(i32((cur_px >> 16u) & 0xFFu) - i32((prev_px >> 16u) & 0xFFu));
-                if (max(db, max(dg, dr)) >= 16) {
-                    row_sharp_step = row_sharp_step + 1u;
-                }
-                prev_px = cur_px;
+                wg_row_first[row] = cur_px;
             }
-            let idx = row_base + px;
             let prev_src_px = ingest_cur_bgra[idx];
             if (cur_px != prev_src_px) {
-                let sb_bit = 1u << (sby * sb_cols + (px >> 4u));
-                row_src_changed = 1u;
-                row_sb_dirty = row_sb_dirty | sb_bit;
+                let sb_bit = 1u << ((row >> 4u) * sb_cols + sbx);
+                col_src_changed = 1u;
+                col_sb_dirty = col_sb_dirty | sb_bit;
                 let sdb = abs(i32(cur_px & 0xFFu) - i32(prev_src_px & 0xFFu));
                 let sdg = abs(i32((cur_px >> 8u) & 0xFFu) - i32((prev_src_px >> 8u) & 0xFFu));
                 let sdr = abs(i32((cur_px >> 16u) & 0xFFu) - i32((prev_src_px >> 16u) & 0xFFu));
                 let sda = abs(i32((cur_px >> 24u) & 0xFFu) - i32((prev_src_px >> 24u) & 0xFFu));
                 let smax = max(max(sdb, sdg), max(sdr, sda));
                 if (smax >= 6) {
-                    row_strong_px = row_strong_px + 1u;
+                    col_strong_px = col_strong_px + 1u;
                 }
             }
             ingest_cur_bgra[idx] = cur_px;
-            if (row_dirty == 0u && cur_px != ingest_ref_bgra[idx]) {
-                row_dirty = 1u;
+            if (col_dirty == 0u && cur_px != ingest_ref_bgra[idx]) {
+                col_dirty = 1u;
             }
             if ((cur_px & 0xFF000000u) != 0xFF000000u) {
-                row_non_opaque = 1u;
+                col_non_opaque = 1u;
             }
             if (cur_px != solid_ref) {
-                row_non_solid = 1u;
+                col_non_solid = 1u;
             }
         }
-        if (row_dirty != 0u) {
-            atomicOr(&wg_scan_dirty, 1u);
+        wg_row_px[wbase + px] = cur_px;
+        workgroupBarrier();
+        if (px > 0u && px < tw) {
+            let prev_px = wg_row_px[wbase + px - 1u];
+            if (cur_px == prev_px) {
+                col_horiz_eq = col_horiz_eq + 1u;
+            } else {
+                let db = abs(i32(cur_px & 0xFFu) - i32(prev_px & 0xFFu));
+                let dg = abs(i32((cur_px >> 8u) & 0xFFu) - i32((prev_px >> 8u) & 0xFFu));
+                let dr = abs(i32((cur_px >> 16u) & 0xFFu) - i32((prev_px >> 16u) & 0xFFu));
+                if (max(db, max(dg, dr)) >= 16) {
+                    col_sharp_step = col_sharp_step + 1u;
+                }
+            }
         }
-        if (row_sb_dirty != 0u) {
-            atomicOr(&wg_scan_sb_dirty, row_sb_dirty);
-        }
-        if (row_strong_px != 0u) {
-            atomicAdd(&wg_scan_strong_px, row_strong_px);
-        }
-        if (row_src_changed != 0u) {
-            atomicOr(&wg_scan_src_changed, 1u);
-        }
-        if (row_non_opaque != 0u) {
-            atomicOr(&wg_scan_non_opaque, 1u);
-        }
-        if (row_non_solid != 0u) {
-            atomicOr(&wg_scan_non_solid, 1u);
-        }
-        if (row_horiz_eq != 0u) {
-            atomicAdd(&wg_scan_horiz_eq, row_horiz_eq);
-        }
-        if (row_sharp_step != 0u) {
-            atomicAdd(&wg_scan_sharp_step, row_sharp_step);
-        }
+    }
+    if (col_dirty != 0u) {
+        atomicOr(&wg_scan_dirty, 1u);
+    }
+    if (col_sb_dirty != 0u) {
+        atomicOr(&wg_scan_sb_dirty, col_sb_dirty);
+    }
+    if (col_strong_px != 0u) {
+        atomicAdd(&wg_scan_strong_px, col_strong_px);
+    }
+    if (col_src_changed != 0u) {
+        atomicOr(&wg_scan_src_changed, 1u);
+    }
+    if (col_non_opaque != 0u) {
+        atomicOr(&wg_scan_non_opaque, 1u);
+    }
+    if (col_non_solid != 0u) {
+        atomicOr(&wg_scan_non_solid, 1u);
+    }
+    if (col_horiz_eq != 0u) {
+        atomicAdd(&wg_scan_horiz_eq, col_horiz_eq);
+    }
+    if (col_sharp_step != 0u) {
+        atomicAdd(&wg_scan_sharp_step, col_sharp_step);
     }
     workgroupBarrier();
 
