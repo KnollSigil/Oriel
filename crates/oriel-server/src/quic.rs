@@ -868,11 +868,13 @@ async fn handle_connection(
     )
     .await?;
 
+    let transfer_limiter = Arc::new(oriel_proto::rate_limit::RateLimiter::default());
     let pty_streams = spawn_bidi_stream_acceptor(
         conn.clone(),
         Arc::clone(&shared.pty_mgr),
         Arc::clone(&shared.xfer_owner),
         shared.cmd_tx.clone(),
+        Arc::clone(&transfer_limiter),
     );
     let res = match role {
         ClientRole::PtyOnly => {
@@ -891,6 +893,7 @@ async fn handle_connection(
                 enable_audio_bridge,
                 initial_scale,
                 start_detached,
+                transfer_limiter,
             )
             .await
         }
@@ -1042,11 +1045,13 @@ fn spawn_bidi_stream_acceptor(
     pty_mgr: Arc<crate::pty::PtyManager>,
     xfer_owner: Arc<XferOwner>,
     cmd_tx: calloop::channel::Sender<CompositorCommand>,
+    transfer_limiter: Arc<oriel_proto::rate_limit::RateLimiter>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Ok((mut send_bi, mut recv_bi)) = conn.accept_bi().await {
             let pty = Arc::clone(&pty_mgr);
             let xfer_owner = Arc::clone(&xfer_owner);
+            let transfer_limiter = Arc::clone(&transfer_limiter);
             let cmd_tx = cmd_tx.clone();
             let conn_id = conn.stable_id();
             tokio::spawn(async move {
@@ -1073,7 +1078,14 @@ fn spawn_bidi_stream_acceptor(
                         header @ (BidiStreamHeader::FileList { .. }
                         | BidiStreamHeader::FileRead { .. }),
                     ) => {
-                        xfer::serve_request(&xfer_owner, conn_id, &header, &mut send_bi).await;
+                        xfer::serve_request(
+                            &xfer_owner,
+                            conn_id,
+                            &header,
+                            &mut send_bi,
+                            Some(transfer_limiter.as_ref()),
+                        )
+                        .await;
                     }
                     Ok(BidiStreamHeader::Pty {
                         pty_id,
@@ -1372,6 +1384,7 @@ async fn run_display_session(
     enable_audio_bridge: bool,
     initial_scale: f64,
     start_detached: bool,
+    transfer_limiter: Arc<oriel_proto::rate_limit::RateLimiter>,
 ) -> Result<()> {
     let remote = conn.remote_address();
     let supersede_conn = conn.clone();
@@ -1479,6 +1492,23 @@ async fn run_display_session(
             }
         })
     };
+    let (limits_tx, limits_rx) = watch::channel(oriel_proto::StreamLimits::default());
+    let streaming_limiter = Arc::new(oriel_proto::rate_limit::RateLimiter::default());
+    let resource_task = {
+        let out_tx = out_tx.clone();
+        tokio::spawn(async move {
+            let mut sampler = oriel_proto::resources::ResourceSampler::new();
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let usage = sampler.sample();
+                if out_tx.send(ControlMessage::ResourceUsage(usage)).is_err() {
+                    break;
+                }
+            }
+        })
+    };
     let mut fwd = EventForwarder::new(
         conn.clone(),
         selected_codec,
@@ -1487,6 +1517,8 @@ async fn run_display_session(
         out_tx.clone(),
         Arc::clone(&shared.detached_windows),
         start_detached,
+        limits_rx,
+        Arc::clone(&streaming_limiter),
     );
 
     // Bridge compositor events -> QUIC control/video streams and QUIC control messages -> compositor.
@@ -1591,6 +1623,12 @@ async fn run_display_session(
                     }
                     Some(ControlMessage::ServerDownscale { enabled }) => {
                         let _ = cmd_tx.send(CompositorCommand::SetServerDownscale { enabled });
+                    }
+                    Some(ControlMessage::StreamLimits(raw)) => {
+                        let limits = raw.sanitized();
+                        streaming_limiter.set_rate_bps(limits.streaming_bps);
+                        transfer_limiter.set_rate_bps(limits.transfer_bps);
+                        let _ = limits_tx.send(limits);
                     }
                     Some(ControlMessage::WindowClosed { window_id }) => {
                         let _ = cmd_tx.send(CompositorCommand::CloseWindow { window_id });
@@ -1788,6 +1826,7 @@ async fn run_display_session(
 
     // Stop sending notifications here first: ones posted from now on wait for the next client.
     wallet_status_task.abort();
+    resource_task.abort();
     drop(notification_tx);
     notification_task.abort();
     drop(notifications);
@@ -1983,9 +2022,12 @@ struct EventForwarder {
     live_programs: HashMap<u64, String>,
     /// Clipboard changes, applied in order by [`spawn_clipboard_worker`].
     clipboard_tx: mpsc::UnboundedSender<CompositorEvent>,
+    limits_rx: watch::Receiver<oriel_proto::StreamLimits>,
+    streaming_limiter: Arc<oriel_proto::rate_limit::RateLimiter>,
 }
 
 impl EventForwarder {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         conn: quinn::Connection,
         selected_codec: VideoCodec,
@@ -1994,6 +2036,8 @@ impl EventForwarder {
         out_tx: mpsc::UnboundedSender<ControlMessage>,
         detached_windows: Arc<std::sync::Mutex<HashSet<WindowId>>>,
         detach_initial_snapshot: bool,
+        limits_rx: watch::Receiver<oriel_proto::StreamLimits>,
+        streaming_limiter: Arc<oriel_proto::rate_limit::RateLimiter>,
     ) -> Self {
         Self {
             conn,
@@ -2007,6 +2051,8 @@ impl EventForwarder {
             detached_windows,
             detach_initial_snapshot,
             live_programs: HashMap::new(),
+            limits_rx,
+            streaming_limiter,
         }
     }
 
@@ -2666,6 +2712,8 @@ impl EventForwarder {
                         conn.clone(),
                         selected_codec,
                         session_start,
+                        self.limits_rx.clone(),
+                        Arc::clone(&self.streaming_limiter),
                     )
                 });
                 pipeline.push_frame(RawVideoFrame {
@@ -2799,6 +2847,8 @@ fn spawn_window_video_pipeline(
     conn: quinn::Connection,
     selected_codec: VideoCodec,
     session_start: Instant,
+    limits_rx: watch::Receiver<oriel_proto::StreamLimits>,
+    streaming_limiter: Arc<oriel_proto::rate_limit::RateLimiter>,
 ) -> WindowVideoPipeline {
     let latest_frame = Arc::new(Mutex::new(None));
     let notify = Arc::new(Notify::new());
@@ -2813,6 +2863,8 @@ fn spawn_window_video_pipeline(
         notify.clone(),
         ack_rx,
         resizing.clone(),
+        limits_rx,
+        streaming_limiter,
     ));
     WindowVideoPipeline {
         latest_frame,
@@ -2829,6 +2881,118 @@ fn prune_acked_pts(in_flight_pts: &mut VecDeque<u64>, acked_pts: u64) {
     }
 }
 
+const MIN_VIDEO_QUALITY: u8 = 22;
+/// Start above the AQ/spectral threshold (82) and below CPU-only 4:4:4 (85) so fast links
+/// stay crisp and GPU-batched from the start while real transport congestion backs off.
+const INITIAL_VIDEO_QUALITY: u8 = 84;
+const CONGESTION_COOLDOWN: Duration = Duration::from_millis(500);
+const CEILING_PROBE_STREAK: u32 = 15;
+
+#[derive(Debug, Clone, Copy)]
+struct VideoQualityState {
+    quality: u8,
+    quality_ceiling: u8,
+    clean_lossy_streak: u32,
+    backpressure_streak: u8,
+}
+
+impl VideoQualityState {
+    fn new(max_quality: u8) -> Self {
+        let max_q = max_quality.clamp(MIN_VIDEO_QUALITY, 95);
+        Self {
+            quality: INITIAL_VIDEO_QUALITY.min(max_q),
+            quality_ceiling: max_q,
+            clean_lossy_streak: 0,
+            backpressure_streak: 0,
+        }
+    }
+
+    fn apply_max_quality(&mut self, max_quality: u8) {
+        let max_q = max_quality.clamp(MIN_VIDEO_QUALITY, 95);
+        self.quality_ceiling = self.quality_ceiling.min(max_q);
+        self.quality = self.quality.min(max_q);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VideoQualityInput {
+    max_quality: u8,
+    used_lossy: bool,
+    ack_timed_out: bool,
+    send_elapsed: Duration,
+    net_queue_delay: Duration,
+    delta_lost: u64,
+    delta_ce: u64,
+    congestion_cooled: bool,
+}
+
+/// Link-agnostic adaptive DCT quality controller driven by QUIC transport signals
+/// (`net_queue_delay`, packet loss, ECN/congestion events, and send-stream backpressure)
+/// rather than post-decode `FrameAck` latency, so decode-bound frames on loopback,
+/// 1 Gbps Ethernet, or Wi-Fi 6 pace frame rate via `MAX_IN_FLIGHT_FRAMES` instead of
+/// dropping resolution. Returns `true` when a congestion cut occurred.
+fn step_video_quality(state: &mut VideoQualityState, input: VideoQualityInput) -> bool {
+    let max_q = input.max_quality.clamp(MIN_VIDEO_QUALITY, 95);
+    state.apply_max_quality(max_q);
+    let send_stalled = input.send_elapsed > Duration::from_millis(20);
+    if input.net_queue_delay > Duration::from_millis(15) || send_stalled {
+        state.backpressure_streak = state.backpressure_streak.saturating_add(1);
+    } else {
+        state.backpressure_streak = 0;
+    }
+
+    if input.ack_timed_out
+        || input.send_elapsed > Duration::from_millis(60)
+        || input.net_queue_delay > Duration::from_millis(65)
+        || input.delta_lost >= 3
+    {
+        state.quality_ceiling = state.quality.saturating_sub(6).max(MIN_VIDEO_QUALITY);
+        state.quality = state.quality.saturating_sub(14).max(MIN_VIDEO_QUALITY);
+        state.clean_lossy_streak = 0;
+        state.backpressure_streak = 0;
+        return true;
+    }
+    if input.send_elapsed > Duration::from_millis(30)
+        || input.net_queue_delay > Duration::from_millis(30)
+        || input.delta_lost > 0
+        || input.delta_ce > 0
+    {
+        state.quality_ceiling = state.quality.saturating_sub(3).max(MIN_VIDEO_QUALITY);
+        state.quality = state.quality.saturating_sub(8).max(MIN_VIDEO_QUALITY);
+        state.clean_lossy_streak = 0;
+        state.backpressure_streak = 0;
+        return true;
+    }
+    if input.used_lossy && state.backpressure_streak >= 3 {
+        state.quality_ceiling = state.quality.saturating_sub(2).max(MIN_VIDEO_QUALITY);
+        state.quality = state.quality.saturating_sub(4).max(MIN_VIDEO_QUALITY);
+        state.clean_lossy_streak = 0;
+        state.backpressure_streak = 0;
+        return true;
+    }
+    if input.used_lossy
+        && input.delta_lost == 0
+        && input.delta_ce == 0
+        && !send_stalled
+        && input.net_queue_delay <= Duration::from_millis(12)
+        && input.congestion_cooled
+    {
+        state.clean_lossy_streak = state.clean_lossy_streak.saturating_add(1);
+        if state.quality < state.quality_ceiling {
+            if state.clean_lossy_streak.is_multiple_of(2) {
+                state.quality = (state.quality + 2).min(state.quality_ceiling);
+            }
+        } else if state.clean_lossy_streak >= CEILING_PROBE_STREAK {
+            // Probe above the last congestion point so video recovers out of Half-Res
+            // cleanly when bandwidth headroom returns.
+            state.clean_lossy_streak = 0;
+            state.quality_ceiling = (state.quality_ceiling + 2).min(max_q);
+            state.quality = (state.quality + 2).min(state.quality_ceiling);
+        }
+    }
+    false
+}
+
 async fn run_window_video_pipeline(
     window_id: WindowId,
     conn: quinn::Connection,
@@ -2838,6 +3002,8 @@ async fn run_window_video_pipeline(
     notify: Arc<Notify>,
     mut ack_rx: watch::Receiver<u64>,
     resizing: Arc<AtomicBool>,
+    limits_rx: watch::Receiver<oriel_proto::StreamLimits>,
+    streaming_limiter: Arc<oriel_proto::rate_limit::RateLimiter>,
 ) {
     let mut stream = match conn.open_uni().await {
         Ok(s) => s,
@@ -2863,28 +3029,25 @@ async fn run_window_video_pipeline(
     let mut encoder = Some(WindowVideoEncoder::new(selected_codec));
     let mut in_flight_pts: VecDeque<u64> = VecDeque::new();
     let mut last_pts_ns: u64 = 0;
-    let mut quality: u8 = 80;
-    let mut quality_ceiling: u8 = 86;
-    let mut clean_lossy_streak: u32 = 0;
-    let mut backpressure_streak: u8 = 0;
+    let mut qstate = VideoQualityState::new(limits_rx.borrow().max_video_quality);
     let mut last_congestion: Option<Instant> = None;
     let mut last_dims: Option<(u32, u32, u32, u32, FrameRect, FrameRect)> = None;
     let mut last_motion_frame_at = Instant::now();
-    let mut last_sent_at: Option<Instant> = None;
-    let mut min_rtt = conn
-        .rtt()
-        .clamp(Duration::from_millis(2), Duration::from_millis(120));
+    let initial_stats = conn.stats().path;
+    let mut prev_lost_packets = initial_stats.lost_packets;
+    let mut prev_congestion_events = initial_stats.congestion_events;
+    let initial_rtt = if !initial_stats.min_rtt.is_zero() {
+        initial_stats.min_rtt
+    } else {
+        initial_stats.rtt
+    };
+    let mut net_min_rtt = initial_rtt.clamp(Duration::from_micros(100), Duration::from_millis(120));
     let mut min_rtt_sample_at = Instant::now();
     let mut refining_stage: Option<oriel_proto::smart_tile::RefreshStage> = None;
     // After a failed encode, the next frame's damage no longer describes what the encoder has.
     let mut damage_valid = true;
     const STAGE1_REFRESH_DELAY: Duration = Duration::from_millis(35);
     const IDLE_REFRESH_DELAY: Duration = Duration::from_millis(120);
-    const CONGESTION_COOLDOWN: Duration = Duration::from_millis(500);
-    const CEILING_PROBE_STREAK: u32 = 15;
-    const MIN_QUALITY: u8 = 22;
-    const MAX_QUALITY: u8 = 86;
-    const LOSSY_CLIMB_BYTE_CAP: usize = 240_000;
 
     loop {
         // 1. Wait until a new frame is available in the 1-slot mailbox,
@@ -2957,7 +3120,7 @@ async fn run_window_video_pipeline(
         let ack_wait_start = Instant::now();
         let max_in_flight = if resizing.load(Ordering::Relaxed) {
             1
-        } else if min_rtt > Duration::from_millis(40) {
+        } else if net_min_rtt > Duration::from_millis(40) {
             3
         } else {
             MAX_IN_FLIGHT_FRAMES
@@ -3018,11 +3181,18 @@ async fn run_window_video_pipeline(
             encoder = Some(enc);
             if next_stage.is_none() {
                 refining_stage = None;
-                quality_ceiling = quality_ceiling.saturating_add(12).min(MAX_QUALITY);
+                let max_q = limits_rx
+                    .borrow()
+                    .max_video_quality
+                    .clamp(MIN_VIDEO_QUALITY, 95);
+                qstate.quality_ceiling = qstate.quality_ceiling.saturating_add(12).min(max_q);
                 if !experienced_backpressure
                     && last_congestion.is_none_or(|t| t.elapsed() >= CONGESTION_COOLDOWN)
                 {
-                    quality = quality.saturating_add(20).min(quality_ceiling);
+                    qstate.quality = qstate
+                        .quality
+                        .saturating_add(20)
+                        .min(qstate.quality_ceiling);
                 }
             } else if next_stage != refining_stage {
                 // Stage 1 finished; wait until `IDLE_REFRESH_DELAY` before Stage 2 lossless lock-in.
@@ -3046,11 +3216,23 @@ async fn run_window_video_pipeline(
             if last_motion_frame_at.elapsed() >= IDLE_QUALITY_RESET
                 && last_congestion.is_none_or(|t| t.elapsed() >= IDLE_QUALITY_RESET)
             {
-                quality_ceiling = MAX_QUALITY;
-                quality = quality.max(76).min(quality_ceiling);
-                clean_lossy_streak = 0;
-                backpressure_streak = 0;
+                let max_q = limits_rx
+                    .borrow()
+                    .max_video_quality
+                    .clamp(MIN_VIDEO_QUALITY, 95);
+                qstate.quality_ceiling = max_q;
+                qstate.quality = qstate
+                    .quality
+                    .max(INITIAL_VIDEO_QUALITY.min(max_q))
+                    .min(qstate.quality_ceiling);
+                qstate.clean_lossy_streak = 0;
+                qstate.backpressure_streak = 0;
             }
+            let max_q = limits_rx
+                .borrow()
+                .max_video_quality
+                .clamp(MIN_VIDEO_QUALITY, 95);
+            qstate.apply_max_quality(max_q);
             last_motion_frame_at = Instant::now();
             last_pts_ns = pts_ns;
             let logical_width = raw.logical_width;
@@ -3068,7 +3250,7 @@ async fn run_window_video_pipeline(
             // 4. Encode off the async runtime thread so control/input latency stays unaffected.
             let mut enc = encoder.take().unwrap();
             enc.set_resizing(resizing.load(Ordering::Relaxed));
-            let q = quality;
+            let q = qstate.quality;
             let damage = if damage_valid {
                 raw.damage
             } else {
@@ -3132,12 +3314,31 @@ async fn run_window_video_pipeline(
             is_keyframe: frame.is_keyframe,
             payload_len,
         };
+        let limit_wait = streaming_limiter.acquire(frame.data.len()).await;
         let send_start = Instant::now();
         if let Err(err) = write_video_frame(&mut stream, &hdr, &frame.data).await {
             warn!(window_id, error = %err, "failed to write video frame");
             return;
         }
-        let send_elapsed = send_start.elapsed();
+        let send_elapsed = limit_wait + send_start.elapsed();
+        let path_stats = conn.stats().path;
+        let now = Instant::now();
+        let sample_rtt = if !path_stats.min_rtt.is_zero() {
+            path_stats.min_rtt
+        } else {
+            path_stats.rtt
+        };
+        if sample_rtt < net_min_rtt || min_rtt_sample_at.elapsed() >= Duration::from_secs(30) {
+            net_min_rtt = sample_rtt.clamp(Duration::from_micros(100), Duration::from_millis(120));
+            min_rtt_sample_at = now;
+        }
+        let net_queue_delay = path_stats.rtt.saturating_sub(net_min_rtt);
+        let delta_lost = path_stats.lost_packets.saturating_sub(prev_lost_packets);
+        let delta_ce = path_stats
+            .congestion_events
+            .saturating_sub(prev_congestion_events);
+        prev_lost_packets = path_stats.lost_packets;
+        prev_congestion_events = path_stats.congestion_events;
         tracing::debug!(
             window_id,
             w = frame.width,
@@ -3147,82 +3348,34 @@ async fn run_window_video_pipeline(
             ?damage_rects,
             refresh = do_idle_refresh,
             lossy = frame.used_lossy,
-            quality,
+            quality = qstate.quality,
             bytes = frame.data.len(),
+            net_rtt_ms = path_stats.rtt.as_millis() as u64,
+            net_q_ms = net_queue_delay.as_millis() as u64,
+            lost = delta_lost,
+            ce = delta_ce,
             ack_wait_ms = ack_wait_elapsed.as_millis() as u64,
             encode_ms = encode_elapsed.as_millis() as u64,
             send_ms = send_elapsed.as_millis() as u64,
             "sent video frame"
         );
         if !do_idle_refresh {
-            // Track unloaded `min_rtt` (not inflated SRTT) and actual backpressured inter-frame
-            // period (`frame_period = 1 / FPS`) so ~1 MB/s links stay at 25-30 FPS (~25-35 KB/frame)
-            // instead of locking into 7-10 FPS × 100 KB/frame when SRTT rises under load.
-            let now = Instant::now();
-            let frame_period = last_sent_at
-                .map(|prev| now.saturating_duration_since(prev))
-                .unwrap_or(Duration::ZERO);
-            last_sent_at = Some(now);
-
-            let cur_rtt = conn.rtt();
-            if cur_rtt < min_rtt || min_rtt_sample_at.elapsed() >= Duration::from_secs(30) {
-                min_rtt = cur_rtt.clamp(Duration::from_millis(2), Duration::from_millis(120));
-                min_rtt_sample_at = now;
-            }
-            let queue_delay = ack_wait_elapsed.saturating_sub(min_rtt);
-
-            if queue_delay > Duration::from_millis(15)
-                || (experienced_backpressure && frame_period > Duration::from_millis(38))
-            {
-                backpressure_streak = backpressure_streak.saturating_add(1);
-            } else {
-                backpressure_streak = 0;
-            }
-
-            if ack_timed_out
-                || queue_delay > Duration::from_millis(65)
-                || (experienced_backpressure && frame_period > Duration::from_millis(65))
-            {
-                quality_ceiling = quality.saturating_sub(6).max(MIN_QUALITY);
-                quality = quality.saturating_sub(14).max(MIN_QUALITY);
-                clean_lossy_streak = 0;
-                backpressure_streak = 0;
+            let congestion_cooled =
+                last_congestion.is_none_or(|t| t.elapsed() >= CONGESTION_COOLDOWN);
+            if step_video_quality(
+                &mut qstate,
+                VideoQualityInput {
+                    max_quality: limits_rx.borrow().max_video_quality,
+                    used_lossy: frame.used_lossy,
+                    ack_timed_out,
+                    send_elapsed,
+                    net_queue_delay,
+                    delta_lost,
+                    delta_ce,
+                    congestion_cooled,
+                },
+            ) {
                 last_congestion = Some(now);
-            } else if queue_delay > Duration::from_millis(30)
-                || (experienced_backpressure && frame_period > Duration::from_millis(45))
-            {
-                quality_ceiling = quality.saturating_sub(3).max(MIN_QUALITY);
-                quality = quality.saturating_sub(8).max(MIN_QUALITY);
-                clean_lossy_streak = 0;
-                backpressure_streak = 0;
-                last_congestion = Some(now);
-            } else if frame.used_lossy
-                && ((experienced_backpressure && frame_period > Duration::from_millis(38))
-                    || backpressure_streak >= 3)
-            {
-                quality_ceiling = quality.saturating_sub(2).max(MIN_QUALITY);
-                quality = quality.saturating_sub(4).max(MIN_QUALITY);
-                clean_lossy_streak = 0;
-                backpressure_streak = 0;
-                last_congestion = Some(now);
-            } else if frame.used_lossy
-                && frame.data.len() < LOSSY_CLIMB_BYTE_CAP
-                && queue_delay <= Duration::from_millis(12)
-                && (!experienced_backpressure || frame_period <= Duration::from_millis(36))
-                && last_congestion.is_none_or(|t| t.elapsed() >= CONGESTION_COOLDOWN)
-            {
-                clean_lossy_streak = clean_lossy_streak.saturating_add(1);
-                if quality < quality_ceiling {
-                    if clean_lossy_streak.is_multiple_of(2) {
-                        quality = (quality + 2).min(quality_ceiling);
-                    }
-                } else if clean_lossy_streak >= CEILING_PROBE_STREAK {
-                    // Probe above the last congestion point so video recovers out of Half-Res
-                    // cleanly when bandwidth headroom returns.
-                    clean_lossy_streak = 0;
-                    quality_ceiling = (quality_ceiling + 2).min(MAX_QUALITY);
-                    quality = (quality + 2).min(quality_ceiling);
-                }
             }
         }
 
@@ -3255,6 +3408,59 @@ mod tests {
         assert_eq!(src("[::ffff:192.0.2.1]:1"), src("192.0.2.1:1"));
         assert_eq!(src("[2001:db8:1:2::1]:1"), src("[2001:db8:1:2:ffff::9]:1"));
         assert_ne!(src("[2001:db8:1:2::1]:1"), src("[2001:db8:1:3::1]:1"));
+    }
+
+    #[test]
+    fn video_quality_uses_transport_congestion_and_ignores_decode_only_latency() {
+        let default_max = oriel_proto::StreamLimits::default().max_video_quality;
+        let mut st = VideoQualityState::new(default_max);
+        let uncongested = VideoQualityInput {
+            max_quality: default_max,
+            used_lossy: true,
+            ack_timed_out: false,
+            send_elapsed: Duration::from_millis(1),
+            net_queue_delay: Duration::from_millis(1),
+            delta_lost: 0,
+            delta_ce: 0,
+            congestion_cooled: true,
+        };
+        assert!(!step_video_quality(&mut st, uncongested));
+        assert_eq!(st.quality, INITIAL_VIDEO_QUALITY);
+
+        // Mild sustained network queueing cuts quality after 3 frames.
+        let mild = VideoQualityInput {
+            net_queue_delay: Duration::from_millis(18),
+            ..uncongested
+        };
+        assert!(!step_video_quality(&mut st, mild));
+        assert!(!step_video_quality(&mut st, mild));
+        assert!(step_video_quality(&mut st, mild));
+        let after_mild = st.quality;
+        assert!(after_mild < INITIAL_VIDEO_QUALITY);
+
+        // Packet loss cuts immediately.
+        let loss = VideoQualityInput {
+            delta_lost: 1,
+            ..uncongested
+        };
+        assert!(step_video_quality(&mut st, loss));
+        assert!(st.quality < after_mild);
+
+        // Uncongested transport climbs back toward configured max quality without a byte cap.
+        for _ in 0..160 {
+            assert!(!step_video_quality(&mut st, uncongested));
+        }
+        assert_eq!(st.quality, default_max);
+        assert_eq!(st.quality_ceiling, default_max);
+
+        // Lowering max_quality clamps both quality and ceiling immediately.
+        let capped = VideoQualityInput {
+            max_quality: 72,
+            ..uncongested
+        };
+        assert!(!step_video_quality(&mut st, capped));
+        assert_eq!(st.quality, 72);
+        assert_eq!(st.quality_ceiling, 72);
     }
 
     fn grant(expires: Instant, client_fp: Option<&str>) -> TokenGrant {
