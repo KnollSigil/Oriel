@@ -12,7 +12,11 @@ use oriel_proto::selection::{ReceivedClipboard, Serve};
 use oriel_proto::xfer::{
     parse_file_uri_list, FileOffer, OfferSlot, PORTAL_FILE_TRANSFER_MIME, URI_LIST_MIME,
 };
-use oriel_proto::{ControlMessage, FrameRect, WindowId, MAX_CURSOR_DIM, SUPPORTED_TEXT_MIMES};
+use oriel_proto::{
+    ControlMessage, FrameRect, TabletToolFrame, TabletToolType, WindowId, MAX_CURSOR_DIM,
+    SUPPORTED_TEXT_MIMES, TABLET_CAP_DISTANCE, TABLET_CAP_PRESSURE, TABLET_CAP_ROTATION,
+    TABLET_CAP_SLIDER, TABLET_CAP_TILT, TABLET_CAP_WHEEL,
+};
 use smithay_client_toolkit::reexports::calloop::channel::{self, Channel, Sender as CalloopSender};
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle, RegistrationToken};
@@ -39,8 +43,8 @@ use smithay_client_toolkit::{
     seat::{
         keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers, RepeatInfo},
         pointer::{
-            CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer,
-            BTN_LEFT,
+            cursor_shape::CursorShapeManager, CursorIcon, PointerEvent, PointerEventKind,
+            PointerHandler, ThemeSpec, ThemedPointer, BTN_LEFT,
         },
         Capability, SeatHandler, SeatState,
     },
@@ -60,6 +64,7 @@ use smithay_client_toolkit::{
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use wayland_client::{
+    event_created_child,
     globals::registry_queue_init,
     protocol::{
         wl_data_device::WlDataDevice, wl_data_device_manager::DndAction,
@@ -67,6 +72,19 @@ use wayland_client::{
         wl_pointer, wl_seat, wl_shm, wl_surface,
     },
     Connection, Proxy, QueueHandle, WEnum,
+};
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
+    Shape as CursorShape, WpCursorShapeDeviceV1,
+};
+use wayland_protocols::wp::tablet::zv2::client::{
+    zwp_tablet_manager_v2::{self, ZwpTabletManagerV2},
+    zwp_tablet_pad_group_v2::{self, ZwpTabletPadGroupV2},
+    zwp_tablet_pad_ring_v2::{self, ZwpTabletPadRingV2},
+    zwp_tablet_pad_strip_v2::{self, ZwpTabletPadStripV2},
+    zwp_tablet_pad_v2::{self, ZwpTabletPadV2},
+    zwp_tablet_seat_v2::{self, ZwpTabletSeatV2},
+    zwp_tablet_tool_v2::{self, ZwpTabletToolV2},
+    zwp_tablet_v2::{self, ZwpTabletV2},
 };
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1::{self, WpFractionalScaleManagerV1},
@@ -184,6 +202,21 @@ pub enum ClientUiEvent {
     },
     CursorBitmap {
         window_id: WindowId,
+        width: u32,
+        height: u32,
+        logical_width: u32,
+        logical_height: u32,
+        hotspot_x: i32,
+        hotspot_y: i32,
+        bgra: Vec<u8>,
+    },
+    TabletToolCursorUpdate {
+        tool_id: u32,
+        visible: bool,
+        shape_name: String,
+    },
+    TabletToolCursorBitmap {
+        tool_id: u32,
         width: u32,
         height: u32,
         logical_width: u32,
@@ -523,6 +556,76 @@ impl Drop for RemotePopup {
     }
 }
 
+struct ClientTablet {
+    proxy: ZwpTabletV2,
+    name: String,
+    usb_id: Option<(u32, u32)>,
+    path: Option<String>,
+    announced: bool,
+}
+
+struct ClientTabletTool {
+    proxy: ZwpTabletToolV2,
+    tool_type: TabletToolType,
+    hardware_serial: u64,
+    hardware_id_wacom: u64,
+    capabilities: u32,
+    announced: bool,
+    current_window_id: Option<WindowId>,
+    last_pos: Option<(f64, f64)>,
+    last_proximity_in_serial: u32,
+    tip_down: bool,
+    pressed_buttons: HashSet<u32>,
+    border_resize_active: bool,
+    last_cursor: ActiveCursor,
+    cursor_shape_device: Option<WpCursorShapeDeviceV1>,
+    cursor_surface: Option<wl_surface::WlSurface>,
+    cursor_viewport: Option<WpViewport>,
+    pending: TabletToolFrame,
+}
+
+fn cursor_icon_to_wp_shape(icon: CursorIcon, version: u32) -> CursorShape {
+    match icon {
+        CursorIcon::Default => CursorShape::Default,
+        CursorIcon::ContextMenu => CursorShape::ContextMenu,
+        CursorIcon::Help => CursorShape::Help,
+        CursorIcon::Pointer => CursorShape::Pointer,
+        CursorIcon::Progress => CursorShape::Progress,
+        CursorIcon::Wait => CursorShape::Wait,
+        CursorIcon::Cell => CursorShape::Cell,
+        CursorIcon::Crosshair => CursorShape::Crosshair,
+        CursorIcon::Text => CursorShape::Text,
+        CursorIcon::VerticalText => CursorShape::VerticalText,
+        CursorIcon::Alias => CursorShape::Alias,
+        CursorIcon::Copy => CursorShape::Copy,
+        CursorIcon::Move => CursorShape::Move,
+        CursorIcon::NoDrop => CursorShape::NoDrop,
+        CursorIcon::NotAllowed => CursorShape::NotAllowed,
+        CursorIcon::Grab => CursorShape::Grab,
+        CursorIcon::Grabbing => CursorShape::Grabbing,
+        CursorIcon::EResize => CursorShape::EResize,
+        CursorIcon::NResize => CursorShape::NResize,
+        CursorIcon::NeResize => CursorShape::NeResize,
+        CursorIcon::NwResize => CursorShape::NwResize,
+        CursorIcon::SResize => CursorShape::SResize,
+        CursorIcon::SeResize => CursorShape::SeResize,
+        CursorIcon::SwResize => CursorShape::SwResize,
+        CursorIcon::WResize => CursorShape::WResize,
+        CursorIcon::EwResize => CursorShape::EwResize,
+        CursorIcon::NsResize => CursorShape::NsResize,
+        CursorIcon::NeswResize => CursorShape::NeswResize,
+        CursorIcon::NwseResize => CursorShape::NwseResize,
+        CursorIcon::ColResize => CursorShape::ColResize,
+        CursorIcon::RowResize => CursorShape::RowResize,
+        CursorIcon::AllScroll => CursorShape::AllScroll,
+        CursorIcon::ZoomIn => CursorShape::ZoomIn,
+        CursorIcon::ZoomOut => CursorShape::ZoomOut,
+        CursorIcon::DndAsk if version >= 2 => CursorShape::DndAsk,
+        CursorIcon::AllResize if version >= 2 => CursorShape::AllResize,
+        _ => CursorShape::Default,
+    }
+}
+
 struct ClientApp {
     registry_state: RegistryState,
     seat_state: SeatState,
@@ -538,6 +641,15 @@ struct ClientApp {
     dialog_manager: Option<XdgWmDialogV1>,
     fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     viewporter: Option<WpViewporter>,
+    tablet_manager: Option<ZwpTabletManagerV2>,
+    cursor_shape_manager: Option<CursorShapeManager>,
+    tablet_seat: Option<ZwpTabletSeatV2>,
+    next_tablet_id: u32,
+    next_tool_id: u32,
+    tablets: HashMap<u32, ClientTablet>,
+    tablet_proxy_to_id: HashMap<u32, u32>,
+    tablet_tools: HashMap<u32, ClientTabletTool>,
+    tool_proxy_to_id: HashMap<u32, u32>,
     max_scale: RenderScaleCap,
     last_sent_display_scale: f64,
     pool: SlotPool,
@@ -614,6 +726,29 @@ impl Drop for ClientApp {
         }
         if let Some(surf) = self.custom_cursor_surface.take() {
             surf.destroy();
+        }
+        for (_, mut tool) in self.tablet_tools.drain() {
+            if let Some(dev) = tool.cursor_shape_device.take() {
+                dev.destroy();
+            }
+            if let Some(vp) = tool.cursor_viewport.take() {
+                vp.destroy();
+            }
+            if let Some(surf) = tool.cursor_surface.take() {
+                surf.destroy();
+            }
+            tool.proxy.destroy();
+        }
+        self.tool_proxy_to_id.clear();
+        for (_, tablet) in self.tablets.drain() {
+            tablet.proxy.destroy();
+        }
+        self.tablet_proxy_to_id.clear();
+        if let Some(ts) = self.tablet_seat.take() {
+            ts.destroy();
+        }
+        if let Some(mgr) = self.tablet_manager.take() {
+            mgr.destroy();
         }
         let _ = self.conn.flush();
         crate::xfer::unregister_live_sources(&self.conn);
@@ -707,6 +842,110 @@ impl ClientApp {
                 button,
                 pressed: false,
             });
+        }
+    }
+
+    fn apply_tablet_tool_cursor(&mut self, tool_id: u32) {
+        let Some(tool) = self.tablet_tools.get(&tool_id) else {
+            return;
+        };
+        let serial = tool.last_proximity_in_serial;
+        let proxy = tool.proxy.clone();
+        let cursor_shape_dev = tool.cursor_shape_device.clone();
+        let cursor = match &tool.last_cursor {
+            ActiveCursor::Hidden => {
+                proxy.set_cursor(serial, None, 0, 0);
+                return;
+            }
+            ActiveCursor::Named(icon) => {
+                if let Some(dev) = cursor_shape_dev {
+                    dev.set_shape(serial, cursor_icon_to_wp_shape(*icon, dev.version()));
+                }
+                return;
+            }
+            ActiveCursor::Bitmap {
+                width,
+                height,
+                logical_width,
+                logical_height,
+                hotspot_x,
+                hotspot_y,
+                bgra,
+            } => (
+                *width,
+                *height,
+                (*logical_width).max(1),
+                (*logical_height).max(1),
+                *hotspot_x,
+                *hotspot_y,
+                bgra.clone(),
+            ),
+        };
+        let (w, h, lw, lh, hotspot_x, hotspot_y, bgra) = cursor;
+        let Some(byte_len) = w
+            .checked_mul(h)
+            .and_then(|px| px.checked_mul(4))
+            .map(|n| n as usize)
+        else {
+            return;
+        };
+        if w == 0 || h == 0 || w > MAX_CURSOR_DIM || h > MAX_CURSOR_DIM || bgra.len() < byte_len {
+            return;
+        }
+        let compositor_state = &self.compositor_state;
+        let qh = &self.qh;
+        let viewporter = &self.viewporter;
+        let Some(tool) = self.tablet_tools.get_mut(&tool_id) else {
+            return;
+        };
+        let surf = tool
+            .cursor_surface
+            .get_or_insert_with(|| compositor_state.create_surface(qh))
+            .clone();
+        if tool.cursor_viewport.is_none() {
+            if let Some(vp_mgr) = viewporter {
+                tool.cursor_viewport = Some(vp_mgr.get_viewport(&surf, qh, ()));
+            }
+        }
+        let stride = (w * 4) as i32;
+        if let Ok((buffer, canvas)) =
+            self.pool
+                .create_buffer(w as i32, h as i32, stride, wl_shm::Format::Argb8888)
+        {
+            canvas[..byte_len].copy_from_slice(&bgra[..byte_len]);
+            if let Some(vp) = &tool.cursor_viewport {
+                surf.set_buffer_scale(1);
+                vp.set_destination(lw as i32, lh as i32);
+            } else if w % lw == 0 && h % lh == 0 && (w / lw) == (h / lh) {
+                surf.set_buffer_scale((w / lw).max(1) as i32);
+            } else {
+                surf.set_buffer_scale(1);
+            }
+            proxy.set_cursor(serial, Some(&surf), hotspot_x, hotspot_y);
+            if buffer.attach_to(&surf).is_ok() {
+                surf.damage_buffer(0, 0, w as i32, h as i32);
+                surf.commit();
+            }
+        }
+    }
+
+    fn set_tablet_tool_named_cursor(&mut self, tool_id: u32, icon: CursorIcon) {
+        let Some(tool) = self.tablet_tools.get(&tool_id) else {
+            return;
+        };
+        if let Some(dev) = &tool.cursor_shape_device {
+            dev.set_shape(
+                tool.last_proximity_in_serial,
+                cursor_icon_to_wp_shape(icon, dev.version()),
+            );
+        }
+    }
+
+    fn ensure_tablet_seat(&mut self, qh: &QueueHandle<Self>, seat: &wl_seat::WlSeat) {
+        if self.tablet_seat.is_none() {
+            if let Some(mgr) = &self.tablet_manager {
+                self.tablet_seat = Some(mgr.get_tablet_seat(seat, qh, ()));
+            }
         }
     }
 
@@ -1338,6 +1577,56 @@ impl ClientApp {
                     if !self.border_resize_active {
                         self.apply_active_cursor();
                     }
+                }
+            }
+            ClientUiEvent::TabletToolCursorUpdate {
+                tool_id,
+                visible,
+                shape_name,
+            } => {
+                let border_active = if let Some(tool) = self.tablet_tools.get_mut(&tool_id) {
+                    let icon = shape_name
+                        .parse::<CursorIcon>()
+                        .unwrap_or(CursorIcon::Default);
+                    tool.last_cursor = if visible {
+                        ActiveCursor::Named(icon)
+                    } else {
+                        ActiveCursor::Hidden
+                    };
+                    Some(tool.border_resize_active)
+                } else {
+                    None
+                };
+                if border_active == Some(false) {
+                    self.apply_tablet_tool_cursor(tool_id);
+                }
+            }
+            ClientUiEvent::TabletToolCursorBitmap {
+                tool_id,
+                width,
+                height,
+                logical_width,
+                logical_height,
+                hotspot_x,
+                hotspot_y,
+                bgra,
+            } => {
+                let border_active = if let Some(tool) = self.tablet_tools.get_mut(&tool_id) {
+                    tool.last_cursor = ActiveCursor::Bitmap {
+                        width,
+                        height,
+                        logical_width,
+                        logical_height,
+                        hotspot_x,
+                        hotspot_y,
+                        bgra,
+                    };
+                    Some(tool.border_resize_active)
+                } else {
+                    None
+                };
+                if border_active == Some(false) {
+                    self.apply_tablet_tool_cursor(tool_id);
                 }
             }
             ClientUiEvent::ClipboardOffer { clip, fetch } => {
@@ -1982,10 +2271,11 @@ impl SeatHandler for ClientApp {
         &mut self.seat_state
     }
 
-    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+    fn new_seat(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
         if self.seat.is_none() {
-            self.seat = Some(seat);
+            self.seat = Some(seat.clone());
         }
+        self.ensure_tablet_seat(qh, &seat);
     }
 
     fn new_capability(
@@ -1998,6 +2288,7 @@ impl SeatHandler for ClientApp {
         if self.seat.is_none() {
             self.seat = Some(seat.clone());
         }
+        self.ensure_tablet_seat(qh, &seat);
         if self.data_device.is_none() {
             if let Some(mgr) = &self.data_device_manager_state {
                 self.data_device = Some(mgr.get_data_device(qh, &seat));
@@ -3301,6 +3592,495 @@ impl Dispatch2<WpViewport, ClientApp> for () {
     }
 }
 
+impl Dispatch2<ZwpTabletManagerV2, ClientApp> for () {
+    fn event(
+        &self,
+        _state: &mut ClientApp,
+        _proxy: &ZwpTabletManagerV2,
+        _event: zwp_tablet_manager_v2::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<ClientApp>,
+    ) {
+    }
+}
+
+impl Dispatch2<ZwpTabletSeatV2, ClientApp> for () {
+    fn event(
+        &self,
+        state: &mut ClientApp,
+        _proxy: &ZwpTabletSeatV2,
+        event: zwp_tablet_seat_v2::Event,
+        _conn: &Connection,
+        qh: &QueueHandle<ClientApp>,
+    ) {
+        match event {
+            zwp_tablet_seat_v2::Event::TabletAdded { id } => {
+                let tablet_id = state.next_tablet_id;
+                state.next_tablet_id = state.next_tablet_id.wrapping_add(1).max(1);
+                let proxy_id = id.id().protocol_id();
+                state.tablet_proxy_to_id.insert(proxy_id, tablet_id);
+                state.tablets.insert(
+                    tablet_id,
+                    ClientTablet {
+                        proxy: id,
+                        name: String::new(),
+                        usb_id: None,
+                        path: None,
+                        announced: false,
+                    },
+                );
+            }
+            zwp_tablet_seat_v2::Event::ToolAdded { id } => {
+                let tool_id = state.next_tool_id;
+                state.next_tool_id = state.next_tool_id.wrapping_add(1).max(1);
+                let proxy_id = id.id().protocol_id();
+                let cursor_shape_device = state
+                    .cursor_shape_manager
+                    .as_ref()
+                    .map(|mgr| mgr.inner().get_tablet_tool_v2(&id, qh, smithay_client_toolkit::globals::GlobalData));
+                state.tool_proxy_to_id.insert(proxy_id, tool_id);
+                state.tablet_tools.insert(
+                    tool_id,
+                    ClientTabletTool {
+                        proxy: id,
+                        tool_type: TabletToolType::Pen,
+                        hardware_serial: 0,
+                        hardware_id_wacom: 0,
+                        capabilities: 0,
+                        announced: false,
+                        current_window_id: None,
+                        last_pos: None,
+                        last_proximity_in_serial: 0,
+                        tip_down: false,
+                        pressed_buttons: HashSet::new(),
+                        border_resize_active: false,
+                        last_cursor: ActiveCursor::Named(CursorIcon::Default),
+                        cursor_shape_device,
+                        cursor_surface: None,
+                        cursor_viewport: None,
+                        pending: TabletToolFrame {
+                            tool_id,
+                            ..Default::default()
+                        },
+                    },
+                );
+            }
+            zwp_tablet_seat_v2::Event::PadAdded { id } => {
+                id.destroy();
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(ClientApp, ZwpTabletSeatV2, [
+        zwp_tablet_seat_v2::EVT_TABLET_ADDED_OPCODE => (ZwpTabletV2, ()),
+        zwp_tablet_seat_v2::EVT_TOOL_ADDED_OPCODE => (ZwpTabletToolV2, ()),
+        zwp_tablet_seat_v2::EVT_PAD_ADDED_OPCODE => (ZwpTabletPadV2, ()),
+    ]);
+}
+
+impl Dispatch2<ZwpTabletPadV2, ClientApp> for () {
+    fn event(
+        &self,
+        _state: &mut ClientApp,
+        _proxy: &ZwpTabletPadV2,
+        event: zwp_tablet_pad_v2::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<ClientApp>,
+    ) {
+        if let zwp_tablet_pad_v2::Event::Group { pad_group } = event {
+            pad_group.destroy();
+        }
+    }
+
+    event_created_child!(ClientApp, ZwpTabletPadV2, [
+        zwp_tablet_pad_v2::EVT_GROUP_OPCODE => (ZwpTabletPadGroupV2, ()),
+    ]);
+}
+
+impl Dispatch2<ZwpTabletPadGroupV2, ClientApp> for () {
+    fn event(
+        &self,
+        _state: &mut ClientApp,
+        _proxy: &ZwpTabletPadGroupV2,
+        event: zwp_tablet_pad_group_v2::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<ClientApp>,
+    ) {
+        match event {
+            zwp_tablet_pad_group_v2::Event::Ring { ring } => ring.destroy(),
+            zwp_tablet_pad_group_v2::Event::Strip { strip } => strip.destroy(),
+            _ => {}
+        }
+    }
+
+    event_created_child!(ClientApp, ZwpTabletPadGroupV2, [
+        zwp_tablet_pad_group_v2::EVT_RING_OPCODE => (ZwpTabletPadRingV2, ()),
+        zwp_tablet_pad_group_v2::EVT_STRIP_OPCODE => (ZwpTabletPadStripV2, ()),
+    ]);
+}
+
+impl Dispatch2<ZwpTabletPadRingV2, ClientApp> for () {
+    fn event(
+        &self,
+        _state: &mut ClientApp,
+        _proxy: &ZwpTabletPadRingV2,
+        _event: zwp_tablet_pad_ring_v2::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<ClientApp>,
+    ) {
+    }
+}
+
+impl Dispatch2<ZwpTabletPadStripV2, ClientApp> for () {
+    fn event(
+        &self,
+        _state: &mut ClientApp,
+        _proxy: &ZwpTabletPadStripV2,
+        _event: zwp_tablet_pad_strip_v2::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<ClientApp>,
+    ) {
+    }
+}
+
+impl Dispatch2<ZwpTabletV2, ClientApp> for () {
+    fn event(
+        &self,
+        state: &mut ClientApp,
+        proxy: &ZwpTabletV2,
+        event: zwp_tablet_v2::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<ClientApp>,
+    ) {
+        let proxy_id = proxy.id().protocol_id();
+        let Some(&tablet_id) = state.tablet_proxy_to_id.get(&proxy_id) else {
+            return;
+        };
+        match event {
+            zwp_tablet_v2::Event::Name { name } => {
+                if let Some(t) = state.tablets.get_mut(&tablet_id) {
+                    t.name = name;
+                }
+            }
+            zwp_tablet_v2::Event::Id { vid, pid } => {
+                if let Some(t) = state.tablets.get_mut(&tablet_id) {
+                    t.usb_id = Some((vid, pid));
+                }
+            }
+            zwp_tablet_v2::Event::Path { path } => {
+                if let Some(t) = state.tablets.get_mut(&tablet_id) {
+                    if t.path.is_none() {
+                        t.path = Some(path);
+                    }
+                }
+            }
+            zwp_tablet_v2::Event::Done => {
+                if let Some(t) = state.tablets.get_mut(&tablet_id) {
+                    t.announced = true;
+                    let _ = state.ctrl_tx.send(ControlMessage::TabletAdded {
+                        tablet_id,
+                        name: t.name.clone(),
+                        usb_id: t.usb_id,
+                        path: t.path.clone(),
+                    });
+                }
+            }
+            zwp_tablet_v2::Event::Removed => {
+                state.tablet_proxy_to_id.remove(&proxy_id);
+                if let Some(t) = state.tablets.remove(&tablet_id) {
+                    if t.announced {
+                        let _ = state
+                            .ctrl_tx
+                            .send(ControlMessage::TabletRemoved { tablet_id });
+                    }
+                    t.proxy.destroy();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch2<ZwpTabletToolV2, ClientApp> for () {
+    fn event(
+        &self,
+        state: &mut ClientApp,
+        proxy: &ZwpTabletToolV2,
+        event: zwp_tablet_tool_v2::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<ClientApp>,
+    ) {
+        let proxy_id = proxy.id().protocol_id();
+        let Some(&tool_id) = state.tool_proxy_to_id.get(&proxy_id) else {
+            return;
+        };
+        match event {
+            zwp_tablet_tool_v2::Event::Type {
+                tool_type: WEnum::Value(ty),
+            } => {
+                let mapped = match ty {
+                    zwp_tablet_tool_v2::Type::Pen => TabletToolType::Pen,
+                    zwp_tablet_tool_v2::Type::Eraser => TabletToolType::Eraser,
+                    zwp_tablet_tool_v2::Type::Brush => TabletToolType::Brush,
+                    zwp_tablet_tool_v2::Type::Pencil => TabletToolType::Pencil,
+                    zwp_tablet_tool_v2::Type::Airbrush => TabletToolType::Airbrush,
+                    zwp_tablet_tool_v2::Type::Finger => TabletToolType::Finger,
+                    zwp_tablet_tool_v2::Type::Mouse => TabletToolType::Mouse,
+                    zwp_tablet_tool_v2::Type::Lens => TabletToolType::Lens,
+                    _ => TabletToolType::Pen,
+                };
+                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                    tool.tool_type = mapped;
+                }
+            }
+            zwp_tablet_tool_v2::Event::HardwareSerial {
+                hardware_serial_hi,
+                hardware_serial_lo,
+            } => {
+                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                    tool.hardware_serial =
+                        ((hardware_serial_hi as u64) << 32) | (hardware_serial_lo as u64);
+                }
+            }
+            zwp_tablet_tool_v2::Event::HardwareIdWacom {
+                hardware_id_hi,
+                hardware_id_lo,
+            } => {
+                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                    tool.hardware_id_wacom =
+                        ((hardware_id_hi as u64) << 32) | (hardware_id_lo as u64);
+                }
+            }
+            zwp_tablet_tool_v2::Event::Capability {
+                capability: WEnum::Value(cap),
+            } => {
+                let bit = match cap {
+                    zwp_tablet_tool_v2::Capability::Tilt => TABLET_CAP_TILT,
+                    zwp_tablet_tool_v2::Capability::Pressure => TABLET_CAP_PRESSURE,
+                    zwp_tablet_tool_v2::Capability::Distance => TABLET_CAP_DISTANCE,
+                    zwp_tablet_tool_v2::Capability::Rotation => TABLET_CAP_ROTATION,
+                    zwp_tablet_tool_v2::Capability::Slider => TABLET_CAP_SLIDER,
+                    zwp_tablet_tool_v2::Capability::Wheel => TABLET_CAP_WHEEL,
+                    _ => 0,
+                };
+                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                    tool.capabilities |= bit;
+                }
+            }
+            zwp_tablet_tool_v2::Event::Done => {
+                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                    tool.announced = true;
+                    let _ = state.ctrl_tx.send(ControlMessage::TabletToolAdded {
+                        tool_id,
+                        tool_type: tool.tool_type,
+                        hardware_serial: tool.hardware_serial,
+                        hardware_id_wacom: tool.hardware_id_wacom,
+                        capabilities: tool.capabilities,
+                    });
+                }
+            }
+            zwp_tablet_tool_v2::Event::Removed => {
+                state.tool_proxy_to_id.remove(&proxy_id);
+                if let Some(mut tool) = state.tablet_tools.remove(&tool_id) {
+                    if let Some(dev) = tool.cursor_shape_device.take() {
+                        dev.destroy();
+                    }
+                    if let Some(vp) = tool.cursor_viewport.take() {
+                        vp.destroy();
+                    }
+                    if let Some(surf) = tool.cursor_surface.take() {
+                        surf.destroy();
+                    }
+                    if tool.announced {
+                        let _ = state
+                            .ctrl_tx
+                            .send(ControlMessage::TabletToolRemoved { tool_id });
+                    }
+                    tool.proxy.destroy();
+                }
+            }
+            zwp_tablet_tool_v2::Event::ProximityIn {
+                serial,
+                tablet,
+                surface,
+            } => {
+                state.last_input_serial = serial;
+                let surf_id = surface.id().protocol_id();
+                let Some(&window_id) = state.surface_to_remote.get(&surf_id) else {
+                    return;
+                };
+                let tablet_proxy_id = tablet.id().protocol_id();
+                let Some(&tablet_id) = state.tablet_proxy_to_id.get(&tablet_proxy_id) else {
+                    return;
+                };
+                let mut flush_out = None;
+                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                    if tool.pending.proximity_out && tool.announced {
+                        flush_out = Some(std::mem::replace(
+                            &mut tool.pending,
+                            TabletToolFrame {
+                                tool_id,
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    tool.last_proximity_in_serial = serial;
+                    tool.current_window_id = Some(window_id);
+                    tool.last_cursor = ActiveCursor::Named(CursorIcon::Default);
+                    tool.border_resize_active = false;
+                    tool.pending.proximity_in = Some((tablet_id, window_id));
+                    tool.pending.window_id = Some(window_id);
+                }
+                if let Some(out_frame) = flush_out {
+                    if !out_frame.is_empty() {
+                        let _ = state
+                            .ctrl_tx
+                            .send(ControlMessage::TabletToolFrame(out_frame));
+                    }
+                }
+                state.apply_tablet_tool_cursor(tool_id);
+            }
+            zwp_tablet_tool_v2::Event::ProximityOut => {
+                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                    tool.border_resize_active = false;
+                    tool.last_cursor = ActiveCursor::Named(CursorIcon::Default);
+                    tool.tip_down = false;
+                    tool.pressed_buttons.clear();
+                    tool.current_window_id = None;
+                    tool.last_pos = None;
+                    tool.pending.proximity_out = true;
+                }
+            }
+            zwp_tablet_tool_v2::Event::Motion { x, y } => {
+                let mut cursor_action = None;
+                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                    tool.last_pos = Some((x, y));
+                    tool.pending.motion = Some((x, y));
+                    if let Some(window_id) = tool.current_window_id {
+                        let resize_icon = state
+                            .windows
+                            .get(&window_id)
+                            .filter(|_| !tool.tip_down && tool.pressed_buttons.is_empty())
+                            .and_then(|win| win.border_resize_edge(x, y).map(|(_, icon)| icon));
+                        if let Some(icon) = resize_icon {
+                            tool.border_resize_active = true;
+                            cursor_action = Some(Some(icon));
+                        } else if tool.border_resize_active {
+                            tool.border_resize_active = false;
+                            cursor_action = Some(None);
+                        }
+                    }
+                }
+                match cursor_action {
+                    Some(Some(icon)) => state.set_tablet_tool_named_cursor(tool_id, icon),
+                    Some(None) => state.apply_tablet_tool_cursor(tool_id),
+                    None => {}
+                }
+            }
+            zwp_tablet_tool_v2::Event::Down { serial } => {
+                state.last_button_serial = serial;
+                state.last_input_serial = serial;
+                let Some(tool) = state.tablet_tools.get_mut(&tool_id) else {
+                    return;
+                };
+                if let Some(window_id) = tool.current_window_id {
+                    state.focused_window_id = window_id;
+                    if !tool.tip_down {
+                        if let (Some(seat), Some(win), Some((x, y))) =
+                            (&state.seat, state.windows.get(&window_id), tool.last_pos)
+                        {
+                            if let Some((edge, _)) = win.border_resize_edge(x, y) {
+                                win.window.resize(seat, serial, edge);
+                                return;
+                            }
+                        }
+                    }
+                }
+                tool.tip_down = true;
+                tool.pending.tip_events.push(true);
+            }
+            zwp_tablet_tool_v2::Event::Up => {
+                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                    if tool.tip_down {
+                        tool.tip_down = false;
+                        tool.pending.tip_events.push(false);
+                    }
+                }
+            }
+            zwp_tablet_tool_v2::Event::Pressure { pressure } => {
+                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                    tool.pending.pressure = Some(pressure);
+                }
+            }
+            zwp_tablet_tool_v2::Event::Distance { distance } => {
+                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                    tool.pending.distance = Some(distance);
+                }
+            }
+            zwp_tablet_tool_v2::Event::Tilt { tilt_x, tilt_y } => {
+                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                    tool.pending.tilt = Some((tilt_x, tilt_y));
+                }
+            }
+            zwp_tablet_tool_v2::Event::Rotation { degrees } => {
+                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                    tool.pending.rotation = Some(degrees);
+                }
+            }
+            zwp_tablet_tool_v2::Event::Slider { position } => {
+                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                    tool.pending.slider = Some(position);
+                }
+            }
+            zwp_tablet_tool_v2::Event::Wheel { degrees, clicks } => {
+                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                    tool.pending.wheel = Some((degrees, clicks));
+                }
+            }
+            zwp_tablet_tool_v2::Event::Button {
+                serial,
+                button,
+                state: WEnum::Value(btn_state),
+            } => {
+                state.last_button_serial = serial;
+                state.last_input_serial = serial;
+                let pressed = btn_state == zwp_tablet_tool_v2::ButtonState::Pressed;
+                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                    if let Some(window_id) = tool.current_window_id {
+                        state.focused_window_id = window_id;
+                    }
+                    if pressed {
+                        tool.pressed_buttons.insert(button);
+                    } else {
+                        tool.pressed_buttons.remove(&button);
+                    }
+                    tool.pending.buttons.push((button, pressed));
+                }
+            }
+            zwp_tablet_tool_v2::Event::Frame { time } => {
+                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                    let mut frame = std::mem::replace(
+                        &mut tool.pending,
+                        TabletToolFrame {
+                            tool_id,
+                            ..Default::default()
+                        },
+                    );
+                    frame.time_ms = time;
+                    frame.window_id = frame.window_id.or(tool.current_window_id);
+                    if tool.announced && !frame.is_empty() {
+                        let _ = state
+                            .ctrl_tx
+                            .send(ControlMessage::TabletToolFrame(frame));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl ProvidesRegistryState for ClientApp {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry_state
@@ -3420,6 +4200,8 @@ pub fn run_event_loop(
     let fractional_scale_manager: Option<WpFractionalScaleManagerV1> =
         globals.bind(&qh, 1..=1, ()).ok();
     let viewporter: Option<WpViewporter> = globals.bind(&qh, 1..=1, ()).ok();
+    let tablet_manager: Option<ZwpTabletManagerV2> = globals.bind(&qh, 1..=1, ()).ok();
+    let cursor_shape_manager = CursorShapeManager::bind(&globals, &qh).ok();
     let pool = SlotPool::new(1920 * 1080 * 4, &shm).context("failed to create SlotPool")?;
     let icon_pool =
         SlotPool::new(128 * 128 * 4 * 4, &shm).context("failed to create icon SlotPool")?;
@@ -3438,6 +4220,15 @@ pub fn run_event_loop(
         dialog_manager,
         fractional_scale_manager,
         viewporter,
+        tablet_manager,
+        cursor_shape_manager,
+        tablet_seat: None,
+        next_tablet_id: 1,
+        next_tool_id: 1,
+        tablets: HashMap::new(),
+        tablet_proxy_to_id: HashMap::new(),
+        tablet_tools: HashMap::new(),
+        tool_proxy_to_id: HashMap::new(),
         max_scale,
         last_sent_display_scale: 0.0,
         pool,

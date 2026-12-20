@@ -1442,6 +1442,43 @@ async fn run_display_session(
                     Some(ControlMessage::PointerAxis { window_id, dx, dy }) => {
                         let _ = cmd_tx.send(CompositorCommand::PointerAxis { window_id, dx, dy });
                     }
+                    Some(ControlMessage::TabletAdded {
+                        tablet_id,
+                        name,
+                        usb_id,
+                        path,
+                    }) => {
+                        let _ = cmd_tx.send(CompositorCommand::TabletAdded {
+                            tablet_id,
+                            name,
+                            usb_id,
+                            path,
+                        });
+                    }
+                    Some(ControlMessage::TabletRemoved { tablet_id }) => {
+                        let _ = cmd_tx.send(CompositorCommand::TabletRemoved { tablet_id });
+                    }
+                    Some(ControlMessage::TabletToolAdded {
+                        tool_id,
+                        tool_type,
+                        hardware_serial,
+                        hardware_id_wacom,
+                        capabilities,
+                    }) => {
+                        let _ = cmd_tx.send(CompositorCommand::TabletToolAdded {
+                            tool_id,
+                            tool_type,
+                            hardware_serial,
+                            hardware_id_wacom,
+                            capabilities,
+                        });
+                    }
+                    Some(ControlMessage::TabletToolRemoved { tool_id }) => {
+                        let _ = cmd_tx.send(CompositorCommand::TabletToolRemoved { tool_id });
+                    }
+                    Some(ControlMessage::TabletToolFrame(frame)) => {
+                        let _ = cmd_tx.send(CompositorCommand::TabletToolFrame(frame));
+                    }
                     Some(ControlMessage::KeyEvent { window_id, keycode, pressed }) => {
                         let _ = cmd_tx.send(CompositorCommand::KeyEvent { window_id, keycode, pressed });
                     }
@@ -2298,6 +2335,46 @@ impl EventForwarder {
                     send,
                     &ControlMessage::CursorBitmap {
                         window_id,
+                        width,
+                        height,
+                        logical_width,
+                        logical_height,
+                        hotspot_x,
+                        hotspot_y,
+                        bgra,
+                    },
+                )
+                .await?;
+            }
+            CompositorEvent::TabletToolCursorUpdate {
+                tool_id,
+                visible,
+                shape_name,
+            } => {
+                write_control_message(
+                    send,
+                    &ControlMessage::TabletToolCursorUpdate {
+                        tool_id,
+                        visible,
+                        shape_name,
+                    },
+                )
+                .await?;
+            }
+            CompositorEvent::TabletToolCursorBitmap {
+                tool_id,
+                width,
+                height,
+                logical_width,
+                logical_height,
+                hotspot_x,
+                hotspot_y,
+                bgra,
+            } => {
+                write_control_message(
+                    send,
+                    &ControlMessage::TabletToolCursorBitmap {
+                        tool_id,
                         width,
                         height,
                         logical_width,

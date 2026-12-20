@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Current protocol version, sent in the control-stream preamble.
-pub const PROTOCOL_VERSION: u32 = 35;
+pub const PROTOCOL_VERSION: u32 = 36;
 
 /// Whether `layout` is a plausible GNOME `button-layout` (e.g. `appmenu:minimize,maximize,close`,
 /// or `close,minimize` with no `:` for left-side buttons only) for
@@ -219,6 +219,112 @@ pub fn read_selection_fd_max(
 
 /// Maximum allowed cursor bitmap width/height in pixels.
 pub const MAX_CURSOR_DIM: u32 = 512;
+
+/// Maximum number of graphics tablets tracked per session.
+pub const MAX_TABLETS: usize = 32;
+
+/// Maximum number of graphics tablet tools tracked per session.
+pub const MAX_TABLET_TOOLS: usize = 64;
+
+/// Tablet tool capability bitmask matching `zwp_tablet_tool_v2::Capability`.
+pub const TABLET_CAP_TILT: u32 = 1 << 0;
+pub const TABLET_CAP_PRESSURE: u32 = 1 << 1;
+pub const TABLET_CAP_DISTANCE: u32 = 1 << 2;
+pub const TABLET_CAP_ROTATION: u32 = 1 << 3;
+pub const TABLET_CAP_SLIDER: u32 = 1 << 4;
+pub const TABLET_CAP_WHEEL: u32 = 1 << 5;
+
+/// Physical tool type matching `zwp_tablet_tool_v2::Type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TabletToolType {
+    Pen,
+    Eraser,
+    Brush,
+    Pencil,
+    Airbrush,
+    Finger,
+    Mouse,
+    Lens,
+}
+
+/// Batched per-frame update for a graphics tablet tool (`zwp_tablet_tool_v2.frame`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct TabletToolFrame {
+    pub tool_id: u32,
+    /// `(tablet_id, window_id)` when the tool entered proximity in this frame.
+    pub proximity_in: Option<(u32, WindowId)>,
+    pub proximity_out: bool,
+    pub window_id: Option<WindowId>,
+    /// Surface-local logical coordinates `(x, y)`.
+    pub motion: Option<(f64, f64)>,
+    /// Ordered tip contact transitions (`true` = down, `false` = up).
+    pub tip_events: Vec<bool>,
+    /// Ordered barrel/tool button transitions `(evdev_button, pressed)`.
+    pub buttons: Vec<(u32, bool)>,
+    /// Normalized pressure in `0..=65535`.
+    pub pressure: Option<u32>,
+    /// Normalized hover distance in `0..=65535`.
+    pub distance: Option<u32>,
+    /// Tilt along `(x, y)` in degrees.
+    pub tilt: Option<(f64, f64)>,
+    /// Z-rotation in degrees clockwise.
+    pub rotation: Option<f64>,
+    /// Normalized slider position in `-65535..=65535`.
+    pub slider: Option<i32>,
+    /// Wheel delta `(degrees, discrete_clicks)`.
+    pub wheel: Option<(f64, i32)>,
+    pub time_ms: u32,
+}
+
+impl TabletToolFrame {
+    /// Whether this frame contains no state changes worth transmitting.
+    pub fn is_empty(&self) -> bool {
+        self.proximity_in.is_none()
+            && !self.proximity_out
+            && self.motion.is_none()
+            && self.tip_events.is_empty()
+            && self.buttons.is_empty()
+            && self.pressure.is_none()
+            && self.distance.is_none()
+            && self.tilt.is_none()
+            && self.rotation.is_none()
+            && self.slider.is_none()
+            && self.wheel.is_none()
+    }
+}
+
+/// Map a Linux evdev stylus/tablet tool button code to a fallback pointer button code.
+pub fn map_stylus_button_to_pointer(button: u32) -> Option<u32> {
+    match button {
+        0x14b => Some(0x111),          // BTN_STYLUS -> BTN_RIGHT
+        0x14c => Some(0x112),          // BTN_STYLUS2 -> BTN_MIDDLE
+        0x149 => Some(0x113),          // BTN_STYLUS3 -> BTN_SIDE
+        0x110..=0x117 => Some(button), // BTN_LEFT..=BTN_TASK
+        _ => None,
+    }
+}
+
+/// Convert a normalized `0..=65535` tablet axis value to `[0.0, 1.0]`, adding a half-step
+/// offset for interior values so `(v * 65535.0) as u32` round-trips identically in Smithay.
+pub fn tablet_u16_to_unit_f64(raw: u32) -> f64 {
+    match raw.min(65535) {
+        0 => 0.0,
+        65535 => 1.0,
+        v => (v as f64 + 0.5) / 65535.0,
+    }
+}
+
+/// Convert a signed normalized `-65535..=65535` tablet axis value to `[-1.0, 1.0]`, adding a
+/// half-step offset away from zero so `(v * 65535.0) as i32` round-trips identically in Smithay.
+pub fn tablet_i16_to_signed_unit_f64(raw: i32) -> f64 {
+    match raw.clamp(-65535, 65535) {
+        0 => 0.0,
+        65535 => 1.0,
+        -65535 => -1.0,
+        v if v > 0 => (v as f64 + 0.5) / 65535.0,
+        v => (v as f64 - 0.5) / 65535.0,
+    }
+}
 
 /// Ordered preference list of text MIME types for clipboard and primary selection sync.
 pub const SUPPORTED_TEXT_MIMES: &[&str] = &[
@@ -682,6 +788,45 @@ pub enum ControlMessage {
     Contrast { contrast: u32 },
     /// Client -> Server: the local pointer left a remote window (mirrors `wl_pointer::leave`).
     PointerLeave { window_id: WindowId },
+    /// Client -> Server: a graphics tablet device was added (`zwp_tablet_v2`).
+    /// `usb_id` is `(vid, pid)`.
+    TabletAdded {
+        tablet_id: u32,
+        name: String,
+        usb_id: Option<(u32, u32)>,
+        path: Option<String>,
+    },
+    /// Client -> Server: a graphics tablet device was removed (`zwp_tablet_v2.removed`).
+    TabletRemoved { tablet_id: u32 },
+    /// Client -> Server: a graphics tablet tool was added (`zwp_tablet_tool_v2`).
+    TabletToolAdded {
+        tool_id: u32,
+        tool_type: TabletToolType,
+        hardware_serial: u64,
+        hardware_id_wacom: u64,
+        capabilities: u32,
+    },
+    /// Client -> Server: a graphics tablet tool was removed (`zwp_tablet_tool_v2.removed`).
+    TabletToolRemoved { tool_id: u32 },
+    /// Client -> Server: batched per-frame event sequence for a graphics tablet tool.
+    TabletToolFrame(TabletToolFrame),
+    /// Server -> Client: tablet tool cursor visibility or named cursor shape update.
+    TabletToolCursorUpdate {
+        tool_id: u32,
+        visible: bool,
+        shape_name: String,
+    },
+    /// Server -> Client: tablet tool surface-based cursor bitmap (`Argb8888` BGRA + hotspot).
+    TabletToolCursorBitmap {
+        tool_id: u32,
+        width: u32,
+        height: u32,
+        logical_width: u32,
+        logical_height: u32,
+        hotspot_x: i32,
+        hotspot_y: i32,
+        bgra: Vec<u8>,
+    },
     /// Client -> Server: whether the server downscales frames an app renders above its
     /// window's display scale (an integer-scale app on a fractional-scale display) to that
     /// scale before streaming them. Applies to the session from then on; enabled by default.
@@ -1526,5 +1671,96 @@ mod tests {
             );
         }
         assert!(read_control_message(&mut rx).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn tablet_messages_roundtrip() {
+        let (mut tx, mut rx) = tokio::io::duplex(4096);
+        let msgs = [
+            ControlMessage::TabletAdded {
+                tablet_id: 1,
+                name: "Wacom Intuos Pro".into(),
+                usb_id: Some((0x056a, 0x0357)),
+                path: Some("/dev/input/event12".into()),
+            },
+            ControlMessage::TabletRemoved { tablet_id: 1 },
+            ControlMessage::TabletToolAdded {
+                tool_id: 2,
+                tool_type: TabletToolType::Pen,
+                hardware_serial: 0x1234_5678_9abc_def0,
+                hardware_id_wacom: 0x802,
+                capabilities: TABLET_CAP_TILT | TABLET_CAP_PRESSURE | TABLET_CAP_DISTANCE,
+            },
+            ControlMessage::TabletToolRemoved { tool_id: 2 },
+            ControlMessage::TabletToolFrame(TabletToolFrame {
+                tool_id: 2,
+                proximity_in: Some((1, 7)),
+                proximity_out: false,
+                window_id: Some(7),
+                motion: Some((123.5, 456.25)),
+                tip_events: vec![true, false],
+                buttons: vec![(0x14b, true), (0x14b, false)],
+                pressure: Some(32768),
+                distance: Some(1234),
+                tilt: Some((-12.5, 24.0)),
+                rotation: Some(90.0),
+                slider: Some(-4096),
+                wheel: Some((15.0, 1)),
+                time_ms: 4242,
+            }),
+            ControlMessage::TabletToolCursorUpdate {
+                tool_id: 2,
+                visible: true,
+                shape_name: "crosshair".into(),
+            },
+            ControlMessage::TabletToolCursorBitmap {
+                tool_id: 2,
+                width: 2,
+                height: 2,
+                logical_width: 2,
+                logical_height: 2,
+                hotspot_x: 1,
+                hotspot_y: 1,
+                bgra: vec![0; 16],
+            },
+        ];
+        for msg in &msgs {
+            write_control_message(&mut tx, msg).await.unwrap();
+        }
+        drop(tx);
+        for expected in msgs {
+            assert_eq!(
+                read_control_message(&mut rx).await.unwrap().unwrap(),
+                expected
+            );
+        }
+        assert!(read_control_message(&mut rx).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn tablet_helpers_roundtrip_exactly() {
+        assert_eq!(map_stylus_button_to_pointer(0x14b), Some(0x111));
+        assert_eq!(map_stylus_button_to_pointer(0x14c), Some(0x112));
+        assert_eq!(map_stylus_button_to_pointer(0x149), Some(0x113));
+        assert_eq!(map_stylus_button_to_pointer(0x110), Some(0x110));
+        assert_eq!(map_stylus_button_to_pointer(0x117), Some(0x117));
+        assert_eq!(map_stylus_button_to_pointer(0x140), None);
+
+        for v in 0u32..=65535 {
+            assert_eq!((tablet_u16_to_unit_f64(v) * 65535.0) as u32, v);
+        }
+        assert_eq!((tablet_u16_to_unit_f64(70000) * 65535.0) as u32, 65535);
+
+        for v in -65535i32..=65535 {
+            assert_eq!((tablet_i16_to_signed_unit_f64(v) * 65535.0) as i32, v);
+        }
+        assert_eq!(
+            (tablet_i16_to_signed_unit_f64(70000) * 65535.0) as i32,
+            65535
+        );
+        assert_eq!(
+            (tablet_i16_to_signed_unit_f64(-70000) * 65535.0) as i32,
+            -65535
+        );
     }
 }

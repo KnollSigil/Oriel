@@ -22,7 +22,7 @@ pub mod eis;
 pub mod pipewire_capture;
 pub mod wayland;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::fd::BorrowedFd;
 use std::os::unix::fs::FileTypeExt;
@@ -202,6 +202,13 @@ struct LaunchedApp {
     claimed_window: Option<WindowId>,
 }
 
+#[derive(Default)]
+struct KwinTabletToolState {
+    window_id: Option<WindowId>,
+    tip_down: bool,
+    buttons: HashSet<u32>,
+}
+
 struct AttachState {
     config: KwinAttachConfig,
     wl: KwinWaylandClient,
@@ -215,6 +222,7 @@ struct AttachState {
     windows_by_uuid: HashMap<String, AttachedWindow>,
     uuid_by_id: HashMap<WindowId, String>,
     last_pointer_local: HashMap<WindowId, (f64, f64)>,
+    tablet_tools: HashMap<u32, KwinTabletToolState>,
     launched_apps: HashMap<u64, LaunchedApp>,
     initial_launched: bool,
     should_quit: bool,
@@ -421,6 +429,7 @@ fn run_attach_loop(
         windows_by_uuid: HashMap::new(),
         uuid_by_id: HashMap::new(),
         last_pointer_local: HashMap::new(),
+        tablet_tools: HashMap::new(),
         launched_apps: HashMap::new(),
         initial_launched: false,
         should_quit: false,
@@ -829,6 +838,97 @@ impl AttachState {
                 self.ensure_window_active(window_id);
                 self.eis.pointer_scroll(dx, dy);
             }
+            CompositorCommand::TabletAdded { .. }
+            | CompositorCommand::TabletRemoved { .. }
+            | CompositorCommand::TabletToolAdded { .. } => {}
+            CompositorCommand::TabletToolRemoved { tool_id } => {
+                if let Some(tool) = self.tablet_tools.remove(&tool_id) {
+                    for button in tool.buttons {
+                        self.eis.pointer_button(button, false);
+                    }
+                    if tool.tip_down {
+                        self.eis.pointer_button(0x110, false);
+                    }
+                }
+            }
+            CompositorCommand::TabletToolFrame(frame) => {
+                const BTN_LEFT: u32 = 0x110;
+                let tool = self.tablet_tools.entry(frame.tool_id).or_default();
+                let window_id = frame
+                    .proximity_in
+                    .map(|(_, wid)| wid)
+                    .or(frame.window_id)
+                    .or(tool.window_id);
+                tool.window_id = window_id;
+
+                if let Some((x, y)) = frame.motion.filter(|(x, y)| x.is_finite() && y.is_finite()) {
+                    if let Some(wid) = window_id {
+                        self.last_pointer_local.insert(wid, (x, y));
+                        if let Some((gx, gy)) = self.to_screen_coords(wid, x, y) {
+                            self.eis.pointer_motion_abs(gx, gy);
+                        }
+                    }
+                }
+                for tip_down in frame.tip_events {
+                    let prev_down = self
+                        .tablet_tools
+                        .get(&frame.tool_id)
+                        .is_some_and(|t| t.tip_down);
+                    if tip_down == prev_down {
+                        continue;
+                    }
+                    if tip_down {
+                        if let Some(wid) = window_id {
+                            self.ensure_window_active(wid);
+                            if let Some(&(lx, ly)) = self.last_pointer_local.get(&wid) {
+                                if let Some((gx, gy)) = self.to_screen_coords(wid, lx, ly) {
+                                    self.eis.pointer_motion_abs(gx, gy);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(t) = self.tablet_tools.get_mut(&frame.tool_id) {
+                        t.tip_down = tip_down;
+                    }
+                    self.eis.pointer_button(BTN_LEFT, tip_down);
+                }
+                for (button, pressed) in frame.buttons {
+                    if let Some(ptr_btn) = oriel_proto::map_stylus_button_to_pointer(button) {
+                        if pressed {
+                            if let Some(wid) = window_id {
+                                self.ensure_window_active(wid);
+                            }
+                            if let Some(t) = self.tablet_tools.get_mut(&frame.tool_id) {
+                                t.buttons.insert(ptr_btn);
+                            }
+                        } else if let Some(t) = self.tablet_tools.get_mut(&frame.tool_id) {
+                            t.buttons.remove(&ptr_btn);
+                        }
+                        self.eis.pointer_button(ptr_btn, pressed);
+                    }
+                }
+                if let Some((degrees, _clicks)) = frame.wheel {
+                    if degrees.is_finite() && degrees != 0.0 {
+                        if let Some(wid) = window_id {
+                            self.ensure_window_active(wid);
+                        }
+                        self.eis.pointer_scroll(0.0, degrees);
+                    }
+                }
+                if frame.proximity_out {
+                    if let Some(tool) = self.tablet_tools.get_mut(&frame.tool_id) {
+                        let held: Vec<u32> = tool.buttons.drain().collect();
+                        let was_tip_down = std::mem::take(&mut tool.tip_down);
+                        tool.window_id = None;
+                        for button in held {
+                            self.eis.pointer_button(button, false);
+                        }
+                        if was_tip_down {
+                            self.eis.pointer_button(BTN_LEFT, false);
+                        }
+                    }
+                }
+            }
             CompositorCommand::KeyEvent {
                 window_id,
                 keycode,
@@ -848,6 +948,7 @@ impl AttachState {
                 self.ensure_window_active(window_id);
             }
             CompositorCommand::ReleaseInput => {
+                self.tablet_tools.clear();
                 self.eis.release_all();
             }
             CompositorCommand::LaunchApp {

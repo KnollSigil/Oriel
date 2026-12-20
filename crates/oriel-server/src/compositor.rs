@@ -21,19 +21,23 @@ use calloop::channel::{self, Channel, Sender as CalloopSender};
 use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
 use oriel_proto::{
-    LaunchState, FrameRect, WindowId, MAX_CURSOR_DIM, WINDOW_LAUNCH_ID_BASE,
-    SUPPORTED_TEXT_MIMES,
+    FrameRect, LaunchState, TabletToolFrame, TabletToolType, WindowId, MAX_CURSOR_DIM,
+    MAX_TABLETS, MAX_TABLET_TOOLS, SUPPORTED_TEXT_MIMES, TABLET_CAP_DISTANCE, TABLET_CAP_PRESSURE,
+    TABLET_CAP_ROTATION, TABLET_CAP_SLIDER, TABLET_CAP_TILT, TABLET_CAP_WHEEL,
+    WINDOW_LAUNCH_ID_BASE,
 };
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::Buffer as _;
-use smithay::backend::input::{Axis, AxisSource, KeyState};
+use smithay::backend::input::{
+    Axis, AxisSource, ButtonState, InputTime, KeyState, TabletToolCapabilities,
+    TabletToolDescriptor, TabletToolType as SmithayTabletToolType,
+};
 use smithay::desktop::utils::send_frames_surface_tree;
 use smithay::desktop::{PopupKind, PopupManager, Space, Window};
 use smithay::input::keyboard::{
     FilterResult, KeyboardHandle, KeyboardTarget, Keycode, KeysymHandle, ModifiersState, XkbConfig,
 };
 use oriel_proto::selection::{ReceivedClipboard, Serve};
-use smithay::backend::input::{ButtonState, InputTime};
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorImageStatus, CursorImageSurfaceData, GrabStartData as PointerGrabStartData,
     MotionEvent,
@@ -107,7 +111,13 @@ use smithay::wayland::shell::xdg::{
 };
 use smithay::wayland::shm::{with_buffer_contents, ShmHandler, ShmState};
 use smithay::wayland::socket::ListeningSocketSource;
-use smithay::input::tablet::TabletSeatHandler;
+use smithay::input::tablet::tool::{
+    AxisFrame as TabletAxisFrame, ButtonEvent as TabletButtonEvent, DownEvent as TabletDownEvent,
+    MotionEvent as TabletMotionEvent, ProximityInEvent, ProximityOutEvent, TabletToolHandle,
+    TabletToolTarget, UpEvent as TabletUpEvent,
+};
+use smithay::input::tablet::{Tablet, TabletDescriptor, TabletSeatHandler, TabletSeatTrait};
+use smithay::wayland::tablet_manager::TabletManagerState;
 use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
 use smithay::wayland::shell::xdg::dialog::{ToplevelDialogHint, XdgDialogHandler, XdgDialogState};
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
@@ -235,6 +245,21 @@ pub enum CompositorEvent {
         hotspot_y: i32,
         bgra: Vec<u8>,
     },
+    TabletToolCursorUpdate {
+        tool_id: u32,
+        visible: bool,
+        shape_name: String,
+    },
+    TabletToolCursorBitmap {
+        tool_id: u32,
+        width: u32,
+        height: u32,
+        logical_width: u32,
+        logical_height: u32,
+        hotspot_x: i32,
+        hotspot_y: i32,
+        bgra: Vec<u8>,
+    },
     /// A session app's clipboard selection changed (see `oriel_proto::selection`): the
     /// types it offers, its text when small, and its files (local paths from its
     /// `text/uri-list`).
@@ -329,6 +354,26 @@ pub enum CompositorCommand {
     PointerLeave {
         window_id: WindowId,
     },
+    TabletAdded {
+        tablet_id: u32,
+        name: String,
+        usb_id: Option<(u32, u32)>,
+        path: Option<String>,
+    },
+    TabletRemoved {
+        tablet_id: u32,
+    },
+    TabletToolAdded {
+        tool_id: u32,
+        tool_type: TabletToolType,
+        hardware_serial: u64,
+        hardware_id_wacom: u64,
+        capabilities: u32,
+    },
+    TabletToolRemoved {
+        tool_id: u32,
+    },
+    TabletToolFrame(TabletToolFrame),
     PointerButton {
         window_id: WindowId,
         button: u32,
@@ -848,6 +893,116 @@ impl PointerTarget<AppState> for PointerFocusTarget {
     }
 }
 
+impl TabletToolTarget<AppState> for PointerFocusTarget {
+    fn proximity_in(
+        &self,
+        seat: &Seat<AppState>,
+        data: &mut AppState,
+        tool_descriptor: &TabletToolDescriptor,
+        tablet: &Tablet,
+        serial: Serial,
+    ) {
+        match self {
+            Self::Wayland(s) => {
+                TabletToolTarget::proximity_in(s, seat, data, tool_descriptor, tablet, serial)
+            }
+            Self::X11(s) => {
+                TabletToolTarget::proximity_in(s, seat, data, tool_descriptor, tablet, serial)
+            }
+        }
+    }
+
+    fn proximity_out(
+        &self,
+        seat: &Seat<AppState>,
+        data: &mut AppState,
+        tool_descriptor: &TabletToolDescriptor,
+    ) {
+        match self {
+            Self::Wayland(s) => TabletToolTarget::proximity_out(s, seat, data, tool_descriptor),
+            Self::X11(s) => TabletToolTarget::proximity_out(s, seat, data, tool_descriptor),
+        }
+    }
+
+    fn down(
+        &self,
+        seat: &Seat<AppState>,
+        data: &mut AppState,
+        tool_descriptor: &TabletToolDescriptor,
+        event: &TabletDownEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => TabletToolTarget::down(s, seat, data, tool_descriptor, event),
+            Self::X11(s) => TabletToolTarget::down(s, seat, data, tool_descriptor, event),
+        }
+    }
+
+    fn up(
+        &self,
+        seat: &Seat<AppState>,
+        data: &mut AppState,
+        tool_descriptor: &TabletToolDescriptor,
+        event: &TabletUpEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => TabletToolTarget::up(s, seat, data, tool_descriptor, event),
+            Self::X11(s) => TabletToolTarget::up(s, seat, data, tool_descriptor, event),
+        }
+    }
+
+    fn motion(
+        &self,
+        seat: &Seat<AppState>,
+        data: &mut AppState,
+        tool_descriptor: &TabletToolDescriptor,
+        event: &TabletMotionEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => TabletToolTarget::motion(s, seat, data, tool_descriptor, event),
+            Self::X11(s) => TabletToolTarget::motion(s, seat, data, tool_descriptor, event),
+        }
+    }
+
+    fn axis(
+        &self,
+        seat: &Seat<AppState>,
+        data: &mut AppState,
+        tool_descriptor: &TabletToolDescriptor,
+        frame: TabletAxisFrame,
+    ) {
+        match self {
+            Self::Wayland(s) => TabletToolTarget::axis(s, seat, data, tool_descriptor, frame),
+            Self::X11(s) => TabletToolTarget::axis(s, seat, data, tool_descriptor, frame),
+        }
+    }
+
+    fn button(
+        &self,
+        seat: &Seat<AppState>,
+        data: &mut AppState,
+        tool_descriptor: &TabletToolDescriptor,
+        event: &TabletButtonEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => TabletToolTarget::button(s, seat, data, tool_descriptor, event),
+            Self::X11(s) => TabletToolTarget::button(s, seat, data, tool_descriptor, event),
+        }
+    }
+
+    fn frame(
+        &self,
+        seat: &Seat<AppState>,
+        data: &mut AppState,
+        tool_descriptor: &TabletToolDescriptor,
+        time: InputTime,
+    ) {
+        match self {
+            Self::Wayland(s) => TabletToolTarget::frame(s, seat, data, tool_descriptor, time),
+            Self::X11(s) => TabletToolTarget::frame(s, seat, data, tool_descriptor, time),
+        }
+    }
+}
+
 /// A drag's offer to a [`PointerFocusTarget`].
 pub(crate) enum PointerOfferData<S: Source> {
     Wayland(WlOfferData<S>),
@@ -1011,6 +1166,7 @@ struct AppState {
     data_device_state: DataDeviceState,
     primary_selection_state: PrimarySelectionState,
     cursor_shape_state: CursorShapeManagerState,
+    _tablet_manager_state: TabletManagerState,
     fractional_scale_manager_state: FractionalScaleManagerState,
     viewporter_state: ViewporterState,
     output_manager_state: OutputManagerState,
@@ -1059,6 +1215,8 @@ struct AppState {
     next_x11_pos: (i32, i32),
     cursor_surface: Option<WlSurface>,
     last_cursor_bitmap: Option<(u32, u32, u32, u32, i32, i32, Vec<u8>)>,
+    tablets: HashMap<u32, (TabletDescriptor, Tablet)>,
+    tablet_tools: HashMap<u32, ServerTabletTool>,
     clipboard_owner: SelectionOwner,
     clipboard_data: Option<HostClipboard>,
     /// Our id for the session app's current clipboard selection, as offered to the client.
@@ -1094,6 +1252,56 @@ struct AppState {
     launched_apps: BTreeMap<u64, LaunchedApp>,
     next_server_launch_id: u64,
     event_tx: mpsc::UnboundedSender<CompositorEvent>,
+}
+
+struct ServerTabletTool {
+    descriptor: TabletToolDescriptor,
+    handle: TabletToolHandle<AppState>,
+    in_proximity: bool,
+    active_tablet_id: Option<u32>,
+    current_window_id: Option<WindowId>,
+    last_pos: Option<(f64, f64)>,
+    emulating_pointer: bool,
+    emulated_tip_down: bool,
+    emulated_buttons: HashSet<u32>,
+    cursor_surface: Option<WlSurface>,
+    last_cursor_bitmap: Option<(u32, u32, u32, u32, i32, i32, Vec<u8>)>,
+}
+
+fn tablet_tool_type_to_smithay(tool_type: TabletToolType) -> SmithayTabletToolType {
+    match tool_type {
+        // Smithay's `From<TabletToolType> for zwp_tablet_tool_v2::Type` has no Finger variant.
+        TabletToolType::Pen | TabletToolType::Finger => SmithayTabletToolType::Pen,
+        TabletToolType::Eraser => SmithayTabletToolType::Eraser,
+        TabletToolType::Brush => SmithayTabletToolType::Brush,
+        TabletToolType::Pencil => SmithayTabletToolType::Pencil,
+        TabletToolType::Airbrush => SmithayTabletToolType::Airbrush,
+        TabletToolType::Mouse => SmithayTabletToolType::Mouse,
+        TabletToolType::Lens => SmithayTabletToolType::Lens,
+    }
+}
+
+fn tablet_caps_to_smithay(caps: u32) -> TabletToolCapabilities {
+    let mut out = TabletToolCapabilities::empty();
+    if caps & TABLET_CAP_TILT != 0 {
+        out |= TabletToolCapabilities::TILT;
+    }
+    if caps & TABLET_CAP_PRESSURE != 0 {
+        out |= TabletToolCapabilities::PRESSURE;
+    }
+    if caps & TABLET_CAP_DISTANCE != 0 {
+        out |= TabletToolCapabilities::DISTANCE;
+    }
+    if caps & TABLET_CAP_ROTATION != 0 {
+        out |= TabletToolCapabilities::ROTATION;
+    }
+    if caps & TABLET_CAP_SLIDER != 0 {
+        out |= TabletToolCapabilities::SLIDER;
+    }
+    if caps & TABLET_CAP_WHEEL != 0 {
+        out |= TabletToolCapabilities::WHEEL;
+    }
+    out
 }
 
 impl AppState {
@@ -1284,8 +1492,89 @@ impl AppState {
             logical_height: logical_h,
             hotspot_x,
             hotspot_y,
+            bgra: bgra_cloned.clone(),
+        });
+        for (&tool_id, tool) in &self.tablet_tools {
+            if tool.emulating_pointer && tool.current_window_id == Some(self.focused_window_id) {
+                let _ = self.event_tx.send(CompositorEvent::TabletToolCursorBitmap {
+                    tool_id,
+                    width: *w,
+                    height: *h,
+                    logical_width: logical_w,
+                    logical_height: logical_h,
+                    hotspot_x,
+                    hotspot_y,
+                    bgra: bgra_cloned.clone(),
+                });
+            }
+        }
+    }
+
+    fn emit_tablet_cursor_surface_bitmap(&mut self, tool_id: u32, surf: &WlSurface) {
+        let Some((w, h, surf_pixels)) = self.surface_buffers.get(&surf.id()) else {
+            return;
+        };
+        if *w == 0 || *h == 0 || *w > MAX_CURSOR_DIM || *h > MAX_CURSOR_DIM {
+            return;
+        }
+        let bgra = surf_pixels.to_cpu_bgra();
+        let (logical_w, logical_h) = surface_logical_size(surf, *w, *h);
+        let (hotspot_x, hotspot_y) = with_states(surf, |states| {
+            states
+                .data_map
+                .get::<CursorImageSurfaceData>()
+                .and_then(|d| d.lock().ok())
+                .map(|attrs| (attrs.hotspot.x, attrs.hotspot.y))
+                .unwrap_or((0, 0))
+        });
+        let Some(tool) = self.tablet_tools.get_mut(&tool_id) else {
+            return;
+        };
+        if tool.last_cursor_bitmap.as_ref().is_some_and(
+            |(lw, lh, llogw, llogh, lhx, lhy, lbgra)| {
+                *lw == *w
+                    && *lh == *h
+                    && *llogw == logical_w
+                    && *llogh == logical_h
+                    && *lhx == hotspot_x
+                    && *lhy == hotspot_y
+                    && lbgra == bgra.as_ref()
+            },
+        ) {
+            return;
+        }
+        let bgra_cloned = (*bgra).clone();
+        tool.last_cursor_bitmap = Some((
+            *w,
+            *h,
+            logical_w,
+            logical_h,
+            hotspot_x,
+            hotspot_y,
+            bgra_cloned.clone(),
+        ));
+        let _ = self.event_tx.send(CompositorEvent::TabletToolCursorBitmap {
+            tool_id,
+            width: *w,
+            height: *h,
+            logical_width: logical_w,
+            logical_height: logical_h,
+            hotspot_x,
+            hotspot_y,
             bgra: bgra_cloned,
         });
+    }
+
+    fn emit_emulated_tablet_cursor_update(&self, visible: bool, shape_name: &str) {
+        for (&tool_id, tool) in &self.tablet_tools {
+            if tool.emulating_pointer && tool.current_window_id == Some(self.focused_window_id) {
+                let _ = self.event_tx.send(CompositorEvent::TabletToolCursorUpdate {
+                    tool_id,
+                    visible,
+                    shape_name: shape_name.to_string(),
+                });
+            }
+        }
     }
 
     /// The surface under surface-local `x`/`y` of remote window `window_id` (with its
@@ -1967,7 +2256,50 @@ impl AppState {
                     Self::apply_surface_tree_scale(&cs, scale);
                 }
             }
+            let tool_cursor_surfs: Vec<WlSurface> = self
+                .tablet_tools
+                .values()
+                .filter(|t| t.current_window_id == Some(window_id))
+                .filter_map(|t| t.cursor_surface.clone())
+                .collect();
+            for cs in tool_cursor_surfs {
+                Self::apply_surface_tree_scale(&cs, scale);
+            }
             self.update_output_and_xwayland_scale();
+        }
+    }
+
+    fn focus_window_on_press(&mut self, window_id: WindowId, serial: Serial) {
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            if let Some(tracked) = self.windows.get(&window_id) {
+                if let Some(toplevel) = tracked.window.toplevel() {
+                    let root_surface = toplevel.wl_surface().clone();
+                    let target = KeyboardFocusTarget::Wayland(root_surface.clone());
+                    if keyboard.current_focus().as_ref() != Some(&target) {
+                        keyboard.set_focus(self, Some(target), serial);
+                    }
+                    for (popup, _) in PopupManager::popups_for_surface(&root_surface) {
+                        let _ = PopupManager::dismiss_popup(&root_surface, &popup);
+                    }
+                }
+            } else if let Some(xw) = self.x11_windows.get(&window_id) {
+                self.last_focused_x11_window_id = Some(window_id);
+                let x11_surf = xw.surface.clone();
+                let has_child_popup =
+                    self.x11_popups.values().any(|p| p.parent_id == window_id);
+                let target = KeyboardFocusTarget::X11(x11_surf.clone());
+                if keyboard.current_focus().as_ref() != Some(&target) {
+                    keyboard.set_focus(self, Some(target), serial);
+                }
+                if !x11_surf.is_activated() {
+                    let _ = x11_surf.set_activated(true);
+                    if !has_child_popup {
+                        if let Some(xwm) = self.xwm.as_mut() {
+                            let _ = xwm.raise_window(&x11_surf);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1982,37 +2314,7 @@ impl AppState {
     ) {
         self.focused_window_id = window_id;
         if pressed {
-            if let Some(keyboard) = self.seat.get_keyboard() {
-                if let Some(tracked) = self.windows.get(&window_id) {
-                    if let Some(toplevel) = tracked.window.toplevel() {
-                        let root_surface = toplevel.wl_surface().clone();
-                        let target = KeyboardFocusTarget::Wayland(root_surface.clone());
-                        if keyboard.current_focus().as_ref() != Some(&target) {
-                            keyboard.set_focus(self, Some(target), serial);
-                        }
-                        for (popup, _) in PopupManager::popups_for_surface(&root_surface) {
-                            let _ = PopupManager::dismiss_popup(&root_surface, &popup);
-                        }
-                    }
-                } else if let Some(xw) = self.x11_windows.get(&window_id) {
-                    self.last_focused_x11_window_id = Some(window_id);
-                    let x11_surf = xw.surface.clone();
-                    let has_child_popup =
-                        self.x11_popups.values().any(|p| p.parent_id == window_id);
-                    let target = KeyboardFocusTarget::X11(x11_surf.clone());
-                    if keyboard.current_focus().as_ref() != Some(&target) {
-                        keyboard.set_focus(self, Some(target), serial);
-                    }
-                    if !x11_surf.is_activated() {
-                        let _ = x11_surf.set_activated(true);
-                        if !has_child_popup {
-                            if let Some(xwm) = self.xwm.as_mut() {
-                                let _ = xwm.raise_window(&x11_surf);
-                            }
-                        }
-                    }
-                }
-            }
+            self.focus_window_on_press(window_id, serial);
         }
         if pressed {
             self.pressed_buttons.insert(button);
@@ -2295,6 +2597,34 @@ impl AppState {
                 button,
                 pressed,
             } => self.pointer_button(serial, time_ms, window_id, button, pressed),
+            CompositorCommand::TabletAdded {
+                tablet_id,
+                name,
+                usb_id,
+                path,
+            } => self.handle_tablet_added(tablet_id, name, usb_id, path),
+            CompositorCommand::TabletRemoved { tablet_id } => {
+                self.handle_tablet_removed(tablet_id)
+            }
+            CompositorCommand::TabletToolAdded {
+                tool_id,
+                tool_type,
+                hardware_serial,
+                hardware_id_wacom,
+                capabilities,
+            } => self.handle_tablet_tool_added(
+                tool_id,
+                tool_type,
+                hardware_serial,
+                hardware_id_wacom,
+                capabilities,
+            ),
+            CompositorCommand::TabletToolRemoved { tool_id } => {
+                self.handle_tablet_tool_removed(tool_id, serial, time_ms)
+            }
+            CompositorCommand::TabletToolFrame(frame) => {
+                self.handle_tablet_tool_frame(frame, serial, time_ms)
+            }
             CompositorCommand::PointerAxis { window_id, dx, dy } => {
                 self.focused_window_id = window_id;
                 if let Some(pointer) = self.seat.get_pointer() {
@@ -2486,6 +2816,7 @@ impl AppState {
                 self.schedule_click_fallback(session_token);
             }
             CompositorCommand::ReleaseInput => {
+                self.release_all_tablets_and_tools(serial, time_ms);
                 if let Some(pointer) = self.seat.get_pointer() {
                     let held: Vec<u32> = self.pressed_buttons.drain().collect();
                     for button in held {
@@ -4026,6 +4357,15 @@ impl AppState {
         if self.cursor_surface.as_ref().is_some_and(|cs| cs == surface) {
             self.emit_cursor_surface_bitmap(surface);
         }
+        let matching_tools: Vec<u32> = self
+            .tablet_tools
+            .iter()
+            .filter(|(_, t)| t.cursor_surface.as_ref().is_some_and(|cs| cs == surface))
+            .map(|(&id, _)| id)
+            .collect();
+        for tool_id in matching_tools {
+            self.emit_tablet_cursor_surface_bitmap(tool_id, surface);
+        }
 
         let Some(window_id) = self.window_for_surface(surface) else {
             return;
@@ -4459,15 +4799,18 @@ impl SeatHandler for AppState {
                     visible: false,
                     shape_name: String::new(),
                 });
+                self.emit_emulated_tablet_cursor_update(false, "");
             }
             CursorImageStatus::Named(icon) => {
                 self.cursor_surface = None;
                 self.last_cursor_bitmap = None;
+                let shape_name = icon.name().to_string();
                 let _ = self.event_tx.send(CompositorEvent::CursorUpdate {
                     window_id: self.focused_window_id,
                     visible: true,
-                    shape_name: icon.name().to_string(),
+                    shape_name: shape_name.clone(),
                 });
+                self.emit_emulated_tablet_cursor_update(true, &shape_name);
             }
             CursorImageStatus::Surface(surf) => {
                 let scale = self
@@ -4486,6 +4829,7 @@ impl SeatHandler for AppState {
                         visible: true,
                         shape_name: "default".to_string(),
                     });
+                    self.emit_emulated_tablet_cursor_update(true, "default");
                 }
             }
         }
@@ -6005,9 +6349,513 @@ impl AppState {
 
 impl OutputHandler for AppState {}
 impl TabletSeatHandler for AppState {
-    type ToolFocus = WlSurface;
+    type ToolFocus = PointerFocusTarget;
+
+    fn tablet_tool_image(&mut self, tool: &TabletToolDescriptor, image: CursorImageStatus) {
+        let Some((&tool_id, _)) = self
+            .tablet_tools
+            .iter()
+            .find(|(_, t)| &t.descriptor == tool)
+        else {
+            return;
+        };
+        match image {
+            CursorImageStatus::Hidden => {
+                if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+                    t.cursor_surface = None;
+                    t.last_cursor_bitmap = None;
+                }
+                let _ = self.event_tx.send(CompositorEvent::TabletToolCursorUpdate {
+                    tool_id,
+                    visible: false,
+                    shape_name: String::new(),
+                });
+            }
+            CursorImageStatus::Named(icon) => {
+                if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+                    t.cursor_surface = None;
+                    t.last_cursor_bitmap = None;
+                }
+                let _ = self.event_tx.send(CompositorEvent::TabletToolCursorUpdate {
+                    tool_id,
+                    visible: true,
+                    shape_name: icon.name().to_string(),
+                });
+            }
+            CursorImageStatus::Surface(surf) => {
+                let win_id = self
+                    .tablet_tools
+                    .get(&tool_id)
+                    .and_then(|t| t.current_window_id)
+                    .unwrap_or(self.focused_window_id);
+                let scale = self
+                    .windows
+                    .get(&win_id)
+                    .map(|w| w.scale_factor)
+                    .unwrap_or(self.display_scale);
+                Self::apply_surface_tree_scale(&surf, scale);
+                if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+                    t.cursor_surface = Some(surf.clone());
+                }
+                if self.surface_buffers.contains_key(&surf.id()) {
+                    self.emit_tablet_cursor_surface_bitmap(tool_id, &surf);
+                } else {
+                    if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+                        t.last_cursor_bitmap = None;
+                    }
+                    let _ = self.event_tx.send(CompositorEvent::TabletToolCursorUpdate {
+                        tool_id,
+                        visible: true,
+                        shape_name: "default".to_string(),
+                    });
+                }
+            }
+        }
+    }
 }
 impl PointerConstraintsHandler for AppState {}
+
+impl AppState {
+    fn handle_tablet_added(
+        &mut self,
+        tablet_id: u32,
+        name: String,
+        usb_id: Option<(u32, u32)>,
+        path: Option<String>,
+    ) {
+        if !self.tablets.contains_key(&tablet_id) && self.tablets.len() >= MAX_TABLETS {
+            warn!(tablet_id, "ignoring tablet: max tablet count reached");
+            return;
+        }
+        if let Some((old_desc, _)) = self.tablets.remove(&tablet_id) {
+            self.seat.tablet_seat().remove_tablet(&old_desc);
+        }
+        // NOTE: Smithay's `WpTabletHandle::new_instance` emits `wp_tablet.id(usb_id.0, usb_id.1)`
+        // and the `zwp_tablet_v2::id` protocol event takes `(vid, pid)`, so keep `(vid, pid)` order
+        // here despite Smithay's doc comment on `TabletDescriptor::usb_id`.
+        let mut desc = TabletDescriptor {
+            name,
+            usb_id,
+            syspath: path.map(PathBuf::from),
+        };
+        if self.tablets.values().any(|(d, _)| d == &desc) {
+            desc.syspath = Some(PathBuf::from(format!("/oriel/tablet/{tablet_id}")));
+        }
+        let tablet = self
+            .seat
+            .tablet_seat()
+            .add_wp_tablet(&self.display_handle, &desc);
+        debug!(tablet_id, name = %desc.name, ?desc.usb_id, "tablet added");
+        self.tablets.insert(tablet_id, (desc, tablet));
+    }
+
+    fn handle_tablet_removed(&mut self, tablet_id: u32) {
+        if let Some((desc, _)) = self.tablets.remove(&tablet_id) {
+            self.seat.tablet_seat().remove_tablet(&desc);
+            debug!(tablet_id, "tablet removed");
+        }
+    }
+
+    fn handle_tablet_tool_added(
+        &mut self,
+        tool_id: u32,
+        tool_type: TabletToolType,
+        hardware_serial: u64,
+        hardware_id_wacom: u64,
+        capabilities: u32,
+    ) {
+        if !self.tablet_tools.contains_key(&tool_id) && self.tablet_tools.len() >= MAX_TABLET_TOOLS
+        {
+            warn!(tool_id, "ignoring tablet tool: max tool count reached");
+            return;
+        }
+        if self.tablet_tools.contains_key(&tool_id) {
+            let serial = SERIAL_COUNTER.next_serial();
+            let time_ms = self.start_time.elapsed().as_millis() as u32;
+            self.handle_tablet_tool_removed(tool_id, serial, time_ms);
+        }
+        let mut desc = TabletToolDescriptor {
+            tool_type: tablet_tool_type_to_smithay(tool_type),
+            hardware_serial,
+            hardware_id_wacom,
+            capabilities: tablet_caps_to_smithay(capabilities),
+        };
+        if self.tablet_tools.values().any(|t| t.descriptor == desc) {
+            let mut candidate = hardware_serial ^ ((tool_id as u64) << 32) ^ 0x5442_4c54;
+            while self
+                .tablet_tools
+                .values()
+                .any(|t| t.descriptor.hardware_serial == candidate)
+            {
+                candidate = candidate.wrapping_add(1);
+            }
+            desc.hardware_serial = candidate;
+        }
+        let dh = self.display_handle.clone();
+        let tablet_seat = self.seat.tablet_seat();
+        let handle = tablet_seat.add_wp_tool(self, &dh, &desc);
+        debug!(tool_id, ?desc.tool_type, desc.hardware_serial, "tablet tool added");
+        self.tablet_tools.insert(
+            tool_id,
+            ServerTabletTool {
+                descriptor: desc,
+                handle,
+                in_proximity: false,
+                active_tablet_id: None,
+                current_window_id: None,
+                last_pos: None,
+                emulating_pointer: false,
+                emulated_tip_down: false,
+                emulated_buttons: HashSet::new(),
+                cursor_surface: None,
+                last_cursor_bitmap: None,
+            },
+        );
+    }
+
+    fn release_tablet_emulation(&mut self, tool_id: u32, serial: Serial, time_ms: u32) {
+        let Some(tool) = self.tablet_tools.get_mut(&tool_id) else {
+            return;
+        };
+        if !tool.emulating_pointer {
+            return;
+        }
+        let window_id = tool.current_window_id.unwrap_or(self.focused_window_id);
+        let held: Vec<u32> = tool.emulated_buttons.drain().collect();
+        tool.emulated_tip_down = false;
+        tool.emulating_pointer = false;
+        for button in held {
+            self.pointer_button(serial, time_ms, window_id, button, false);
+        }
+        if let Some(pointer) = self.seat.get_pointer() {
+            let location = pointer.current_location();
+            pointer.motion(
+                self,
+                None,
+                &MotionEvent {
+                    location,
+                    serial,
+                    time: InputTime::from_millis(time_ms),
+                },
+            );
+            pointer.frame(self);
+        }
+    }
+
+    fn handle_tablet_tool_removed(&mut self, tool_id: u32, serial: Serial, time_ms: u32) {
+        let Some(tool) = self.tablet_tools.get(&tool_id) else {
+            return;
+        };
+        let desc = tool.descriptor.clone();
+        let handle = tool.handle.clone();
+        let was_emulating = tool.emulating_pointer;
+        let was_in_prox = tool.in_proximity;
+        if was_emulating {
+            self.release_tablet_emulation(tool_id, serial, time_ms);
+        } else if was_in_prox {
+            let time = InputTime::from_millis(time_ms);
+            handle.proximity_out(self, &ProximityOutEvent { serial, time });
+            handle.frame(self, time);
+        }
+        self.tablet_tools.remove(&tool_id);
+        self.seat.tablet_seat().remove_tool(&desc);
+        debug!(tool_id, "tablet tool removed");
+    }
+
+    fn release_all_tablets_and_tools(&mut self, serial: Serial, time_ms: u32) {
+        let tool_ids: Vec<u32> = self.tablet_tools.keys().copied().collect();
+        for tool_id in tool_ids {
+            self.handle_tablet_tool_removed(tool_id, serial, time_ms);
+        }
+        let tablet_ids: Vec<u32> = self.tablets.keys().copied().collect();
+        for tablet_id in tablet_ids {
+            self.handle_tablet_removed(tablet_id);
+        }
+    }
+
+    fn handle_tablet_tool_frame(
+        &mut self,
+        frame: TabletToolFrame,
+        serial: Serial,
+        time_ms: u32,
+    ) {
+        let tool_id = frame.tool_id;
+        let Some((handle, prev_tablet_id, prev_window_id, prev_pos, mut in_proximity, mut emulating_pointer)) =
+            self.tablet_tools.get(&tool_id).map(|t| {
+                (
+                    t.handle.clone(),
+                    t.active_tablet_id,
+                    t.current_window_id,
+                    t.last_pos,
+                    t.in_proximity,
+                    t.emulating_pointer,
+                )
+            })
+        else {
+            return;
+        };
+
+        let time = InputTime::from_millis(time_ms);
+        let valid_motion = frame
+            .motion
+            .filter(|(x, y)| x.is_finite() && y.is_finite());
+
+        let tablet_id = frame
+            .proximity_in
+            .map(|(tid, _)| tid)
+            .or(prev_tablet_id);
+        let window_id = frame
+            .proximity_in
+            .map(|(_, wid)| wid)
+            .or(frame.window_id)
+            .or(prev_window_id);
+        let pos = valid_motion.or(prev_pos);
+
+        if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+            if let Some(tid) = tablet_id {
+                t.active_tablet_id = Some(tid);
+            }
+            if let Some(wid) = window_id {
+                t.current_window_id = Some(wid);
+            }
+            if let Some(p) = pos {
+                t.last_pos = Some(p);
+            }
+        }
+
+        let (focus, location) = match (window_id, pos) {
+            (Some(wid), Some((x, y))) => self.pointer_target(wid, x, y),
+            _ => (None, (0.0, 0.0).into()),
+        };
+
+        if let Some((ref target, _)) = focus {
+            let is_tablet_aware = target
+                .wl_surface()
+                .and_then(|s| self.display_handle.get_client(s.id()).ok())
+                .is_some_and(|c| handle.client_tools(&c).next().is_some());
+            if emulating_pointer && is_tablet_aware {
+                self.release_tablet_emulation(tool_id, serial, time.millis());
+                emulating_pointer = false;
+            } else if !emulating_pointer && !is_tablet_aware {
+                if in_proximity {
+                    handle.proximity_out(self, &ProximityOutEvent { serial, time });
+                    handle.frame(self, time);
+                    in_proximity = false;
+                    if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+                        t.in_proximity = false;
+                    }
+                }
+                emulating_pointer = true;
+                if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+                    t.emulating_pointer = true;
+                }
+            }
+        }
+
+        if emulating_pointer {
+            if let Some(wid) = window_id {
+                self.focused_window_id = wid;
+            }
+            if frame.proximity_in.is_some() || valid_motion.is_some() {
+                if let Some(p) = pos {
+                    if let Some(wid) = window_id {
+                        self.last_pointer_motion = Some((wid, p.0, p.1));
+                    }
+                }
+                if let Some(pointer) = self.seat.get_pointer() {
+                    pointer.motion(
+                        self,
+                        focus,
+                        &MotionEvent {
+                            location,
+                            serial,
+                            time,
+                        },
+                    );
+                    pointer.frame(self);
+                }
+            }
+            for &tip_down in &frame.tip_events {
+                if let Some(wid) = window_id {
+                    let prev_down = self
+                        .tablet_tools
+                        .get(&tool_id)
+                        .is_some_and(|t| t.emulated_tip_down);
+                    if tip_down != prev_down {
+                        if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+                            t.emulated_tip_down = tip_down;
+                            if tip_down {
+                                t.emulated_buttons.insert(BTN_LEFT);
+                            } else {
+                                t.emulated_buttons.remove(&BTN_LEFT);
+                            }
+                        }
+                        self.pointer_button(serial, time.millis(), wid, BTN_LEFT, tip_down);
+                    }
+                }
+            }
+            for &(button, pressed) in &frame.buttons {
+                if let (Some(wid), Some(ptr_btn)) =
+                    (window_id, oriel_proto::map_stylus_button_to_pointer(button))
+                {
+                    if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+                        if pressed {
+                            t.emulated_buttons.insert(ptr_btn);
+                        } else {
+                            t.emulated_buttons.remove(&ptr_btn);
+                        }
+                    }
+                    self.pointer_button(serial, time.millis(), wid, ptr_btn, pressed);
+                }
+            }
+            if let Some((degrees, _clicks)) = frame.wheel {
+                if degrees.is_finite() && degrees != 0.0 {
+                    if let Some(pointer) = self.seat.get_pointer() {
+                        let axis_frame = AxisFrame::new(time)
+                            .source(AxisSource::Wheel)
+                            .value(Axis::Vertical, degrees);
+                        pointer.axis(self, axis_frame);
+                        pointer.frame(self);
+                    }
+                }
+            }
+            if frame.proximity_out {
+                self.release_tablet_emulation(tool_id, serial, time.millis());
+                if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+                    t.current_window_id = None;
+                    t.active_tablet_id = None;
+                    t.last_pos = None;
+                }
+            }
+            return;
+        }
+
+        if let Some(wid) = window_id {
+            self.focused_window_id = wid;
+        }
+
+        let mut axis = TabletAxisFrame::new();
+        let mut has_axis = false;
+        if let Some(p) = frame.pressure {
+            axis = axis.pressure(oriel_proto::tablet_u16_to_unit_f64(p));
+            has_axis = true;
+        }
+        if let Some(d) = frame.distance {
+            axis = axis.distance(oriel_proto::tablet_u16_to_unit_f64(d));
+            has_axis = true;
+        }
+        if let Some((tx, ty)) = frame.tilt {
+            if tx.is_finite() && ty.is_finite() {
+                axis = axis.tilt(tx, ty);
+                has_axis = true;
+            }
+        }
+        if let Some(rot) = frame.rotation {
+            if rot.is_finite() {
+                axis = axis.rotation(rot);
+                has_axis = true;
+            }
+        }
+        if let Some(s) = frame.slider {
+            axis = axis.slider(oriel_proto::tablet_i16_to_signed_unit_f64(s));
+            has_axis = true;
+        }
+        if let Some((deg, clicks)) = frame.wheel {
+            if deg.is_finite() {
+                axis = axis.wheel(deg, clicks);
+                has_axis = true;
+            }
+        }
+        let mut axis_frame = has_axis.then_some(axis);
+
+        let mut did_proximity_in = false;
+        if frame.proximity_in.is_some() || (!in_proximity && focus.is_some() && !frame.proximity_out)
+        {
+            let tablet = tablet_id
+                .and_then(|tid| self.tablets.get(&tid))
+                .map(|(_, t)| t.clone())
+                .or_else(|| self.tablets.values().next().map(|(_, t)| t.clone()));
+            if let Some(tablet) = tablet {
+                handle.proximity_in(
+                    self,
+                    focus.clone(),
+                    tablet,
+                    &ProximityInEvent {
+                        location,
+                        axis: axis_frame.take(),
+                        serial,
+                        time,
+                    },
+                );
+                in_proximity = true;
+                did_proximity_in = true;
+                if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+                    t.in_proximity = true;
+                }
+            }
+        }
+
+        if in_proximity {
+            if !did_proximity_in {
+                if valid_motion.is_some() {
+                    handle.motion(
+                        self,
+                        focus,
+                        &TabletMotionEvent {
+                            location,
+                            serial,
+                            time,
+                        },
+                    );
+                }
+                if let Some(ax) = axis_frame.take() {
+                    handle.axis(self, ax);
+                }
+            }
+            for &tip_down in &frame.tip_events {
+                if tip_down {
+                    if let Some(wid) = window_id {
+                        self.focus_window_on_press(wid, serial);
+                    }
+                    handle.down(self, &TabletDownEvent { serial, time });
+                } else {
+                    handle.up(self, &TabletUpEvent { serial, time });
+                }
+            }
+            for &(button, pressed) in &frame.buttons {
+                if pressed {
+                    if let Some(wid) = window_id {
+                        self.focus_window_on_press(wid, serial);
+                    }
+                }
+                let state = if pressed {
+                    ButtonState::Pressed
+                } else {
+                    ButtonState::Released
+                };
+                handle.button(
+                    self,
+                    &TabletButtonEvent {
+                        serial,
+                        button,
+                        state,
+                        time,
+                    },
+                );
+            }
+            if frame.proximity_out {
+                handle.proximity_out(self, &ProximityOutEvent { serial, time });
+                if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+                    t.in_proximity = false;
+                    t.current_window_id = None;
+                    t.active_tablet_id = None;
+                    t.last_pos = None;
+                }
+            }
+            handle.frame(self, time);
+        }
+    }
+}
 
 impl AppState {
     fn update_window_decoration_mode(
@@ -6535,6 +7383,7 @@ fn run_compositor_loop(
     let data_device_state = DataDeviceState::new::<AppState>(&dh);
     let primary_selection_state = PrimarySelectionState::new::<AppState>(&dh);
     let cursor_shape_state = CursorShapeManagerState::new::<AppState>(&dh);
+    let tablet_manager_state = TabletManagerState::new::<AppState>(&dh);
     let fractional_scale_manager_state = FractionalScaleManagerState::new::<AppState>(&dh);
     let viewporter_state = ViewporterState::new::<AppState>(&dh);
     let output_manager_state = OutputManagerState::new_with_xdg_output::<AppState>(&dh);
@@ -6673,6 +7522,7 @@ fn run_compositor_loop(
         data_device_state,
         primary_selection_state,
         cursor_shape_state,
+        _tablet_manager_state: tablet_manager_state,
         fractional_scale_manager_state,
         viewporter_state,
         output_manager_state,
@@ -6707,6 +7557,8 @@ fn run_compositor_loop(
         next_x11_pos: (100, 100),
         cursor_surface: None,
         last_cursor_bitmap: None,
+        tablets: HashMap::new(),
+        tablet_tools: HashMap::new(),
         clipboard_owner: SelectionOwner::None,
         clipboard_data: None,
         owned_clipboard_offer: None,
@@ -6846,6 +7698,32 @@ fn run_compositor_loop(
                     state.forget_surface_buffer(&id);
                     state.cursor_surface = None;
                     state.last_cursor_bitmap = None;
+                }
+            }
+            let dead_tool_cursors: Vec<(u32, ObjectId)> = state
+                .tablet_tools
+                .iter()
+                .filter_map(|(&tool_id, tool)| {
+                    let cs = tool.cursor_surface.as_ref()?;
+                    if cs.alive() {
+                        send_frames_surface_tree(
+                            cs,
+                            &state.output,
+                            elapsed,
+                            Some(Duration::ZERO),
+                            |_, _| Some(state.output.clone()),
+                        );
+                        None
+                    } else {
+                        Some((tool_id, cs.id()))
+                    }
+                })
+                .collect();
+            for (tool_id, id) in dead_tool_cursors {
+                state.forget_surface_buffer(&id);
+                if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                    tool.cursor_surface = None;
+                    tool.last_cursor_bitmap = None;
                 }
             }
         }
@@ -7880,4 +8758,5 @@ mod tests {
         // Still held afterwards, so the final release from the client lifts it.
         assert!(keyboard.pressed_keys().contains(&Keycode::from(KEY_A + 8)));
     }
+
 }

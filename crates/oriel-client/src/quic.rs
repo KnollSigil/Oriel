@@ -1078,6 +1078,38 @@ pub async fn run_client(
                         bgra,
                     });
                 }
+                ControlMessage::TabletToolCursorUpdate {
+                    tool_id,
+                    visible,
+                    shape_name,
+                } => {
+                    let _ = ui_tx.send(ClientUiEvent::TabletToolCursorUpdate {
+                        tool_id,
+                        visible,
+                        shape_name,
+                    });
+                }
+                ControlMessage::TabletToolCursorBitmap {
+                    tool_id,
+                    width,
+                    height,
+                    logical_width,
+                    logical_height,
+                    hotspot_x,
+                    hotspot_y,
+                    bgra,
+                } => {
+                    let _ = ui_tx.send(ClientUiEvent::TabletToolCursorBitmap {
+                        tool_id,
+                        width,
+                        height,
+                        logical_width,
+                        logical_height,
+                        hotspot_x,
+                        hotspot_y,
+                        bgra,
+                    });
+                }
                 msg @ (ControlMessage::ClipboardOffer { .. }
                 | ControlMessage::RemoteDragStart { .. }) => {
                     let _ = clipboard_tx.send(msg);
