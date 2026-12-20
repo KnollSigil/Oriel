@@ -436,8 +436,14 @@ pub fn compress_rans_prepend_size(input: &[u8]) -> Vec<u8> {
     encode_rans_core(input, input.len(), 0)
 }
 
+/// Maximum LZ4 body length for which we spend extra CPU on the serial 4-context split rANS pass.
+/// Above this size, ctx4 only saves ~1–2% over order-0 4-way rANS while roughly tripling encode
+/// time and doubling decode time (because `ctx = byte_ctx(prev)` breaks 4-lane ILP), causing
+/// frame-rate spikes on detailed 1080p panning/rotating shots.
+const CTX4_MAX_LZ4_BODY_BYTES: usize = 32 * 1024;
+
 /// Compress an already-LZ4-compressed body (`lz4_with_4byte_prefix[4..]`) with 4-way interleaved 12-bit rANS
-/// (selecting the smaller of single-context or 4-context split rANS), returning `Some(rans_packet)` only
+/// (selecting the smaller of single-context or, for small bodies, 4-context split rANS), returning `Some(rans_packet)` only
 /// when it strictly beats `lz4_with_4byte_prefix.len()`.
 pub fn compress_lz4_body_with_rans(raw_len: usize, lz4_with_prefix: &[u8]) -> Option<Vec<u8>> {
     if lz4_with_prefix.len() < 64 || raw_len >= (RANS_MAGIC_BIT as usize) {
@@ -445,7 +451,7 @@ pub fn compress_lz4_body_with_rans(raw_len: usize, lz4_with_prefix: &[u8]) -> Op
     }
     let lz4_body = &lz4_with_prefix[4..];
     let mut best = encode_rans_core(lz4_body, raw_len, lz4_body.len() as u32);
-    if lz4_body.len() >= 1536 {
+    if (1536..=CTX4_MAX_LZ4_BODY_BYTES).contains(&lz4_body.len()) {
         let ctx4 = encode_rans_ctx4_core(lz4_body, raw_len, lz4_body.len() as u32);
         if ctx4.len() < best.len() {
             best = ctx4;

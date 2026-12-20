@@ -7034,22 +7034,23 @@ impl SmartTileEncoder {
             // Full-Res SCC, which creates a visible 64x64 Half-Res/Full-Res checkerboard.
             // Require >= 2 cardinal neighbors also at streak >= 4 so stray animated UI tiles
             // completely outside the video (e.g. hover/ambient glow/cursor) keep Full-Res SCC!
-            let inside_video_interior = self.tiles[tidx].motion_streak >= 4 && {
-                let mut n = 0u8;
-                if _tx > 0 && self.tiles[tidx - 1].motion_streak >= 4 {
-                    n += 1;
-                }
-                if _tx + 1 < cols && self.tiles[tidx + 1].motion_streak >= 4 {
-                    n += 1;
-                }
-                if _ty > 0 && self.tiles[tidx - cols].motion_streak >= 4 {
-                    n += 1;
-                }
-                if _ty + 1 < rows && self.tiles[tidx + cols].motion_streak >= 4 {
-                    n += 1;
-                }
-                n >= 2
-            };
+            let inside_video_interior =
+                frame_mv.is_none() && self.tiles[tidx].motion_streak >= 4 && {
+                    let mut n = 0u8;
+                    if _tx > 0 && self.tiles[tidx - 1].motion_streak >= 4 {
+                        n += 1;
+                    }
+                    if _tx + 1 < cols && self.tiles[tidx + 1].motion_streak >= 4 {
+                        n += 1;
+                    }
+                    if _ty > 0 && self.tiles[tidx - cols].motion_streak >= 4 {
+                        n += 1;
+                    }
+                    if _ty + 1 < rows && self.tiles[tidx + cols].motion_streak >= 4 {
+                        n += 1;
+                    }
+                    n >= 2
+                };
             let is_scc = is_scc_raw && !inside_video_interior;
             // On VRAM GPU, avoid reading back massive full-window batches (e.g. Chromium tab
             // switches, photo-page scrolls, or large video starts > 64 tiles) to a single CPU
@@ -9396,7 +9397,7 @@ fn encode_tile_batch(
         let (scan_flags, solid_px) = classify_cpu_tile(cur_bgra, fb_w, x0, local_y0, tw, th);
         let is_solid = (scan_flags & CPU_SCAN_SOLID) != 0;
         let is_scc_raw = (scan_flags & CPU_SCAN_SCC) != 0;
-        let inside_video_interior = tiles[local_tidx].motion_streak >= 4 && {
+        let inside_video_interior = frame_mv.is_none() && tiles[local_tidx].motion_streak >= 4 && {
             let cols = fb_w.div_ceil(TILE_SIZE) as usize;
             let mut n = 0u8;
             if tx > 0 && local_tidx > 0 && tiles[local_tidx - 1].motion_streak >= 4 {
@@ -15919,6 +15920,162 @@ fn cdef_constrain(diff: i32, threshold: i32, damping: i32) -> i32 {
     diff.signum() * ad.min(damp)
 }
 
+/// Build a branchless lookup table for `cdef_constrain(diff, strength, damping)` over
+/// `diff in -255..=255` (indexed by `(diff + 255) as usize`).
+fn build_cdef_lut(strength: i32, damping: i32) -> [i16; 511] {
+    let mut lut = [0i16; 511];
+    for diff in -255..=255i32 {
+        lut[(diff + 255) as usize] = cdef_constrain(diff, strength, damping) as i16;
+    }
+    lut
+}
+
+fn apply_cdef_band(
+    bgra: &mut [u8],
+    w: usize,
+    h: usize,
+    cols: usize,
+    ty_start: usize,
+    ty_end: usize,
+    base_y0: usize,
+    tile_video_scale: &[u8],
+    base_pri: i32,
+    damping: i32,
+) {
+    // 4 directional tap offsets `(dx, dy)` for primary (along-edge) and secondary (orthogonal) taps:
+    // 0: horizontal (0°), 1: diag-down (45°), 2: vertical (90°), 3: diag-up (135°)
+    const DIRS: [(isize, isize); 4] = [(1, 0), (1, 1), (0, 1), (1, -1)];
+    const TILE_W: usize = 64;
+    let stride = w * 4;
+    let pri_lut_full = build_cdef_lut(base_pri.min(24), damping);
+    let sec_lut_full = build_cdef_lut((base_pri.min(24) / 3).max(1), damping);
+    let pri_scaled_s = (base_pri + 4).min(24);
+    let pri_lut_scaled = build_cdef_lut(pri_scaled_s, damping);
+    let sec_lut_scaled = build_cdef_lut((pri_scaled_s / 3).max(1), damping);
+    let mut tile_copy = [0u8; TILE_W * TILE_W * 4];
+
+    for ty in ty_start..ty_end {
+        let y0 = ty * TILE_SIZE as usize - base_y0;
+        let abs_y0 = ty * TILE_SIZE as usize;
+        let th = (h - abs_y0).min(TILE_SIZE as usize);
+        if th < 4 {
+            continue;
+        }
+        for tx in 0..cols {
+            let scale = tile_video_scale[ty * cols + tx];
+            if scale == 0 {
+                continue;
+            }
+            let x0 = tx * TILE_SIZE as usize;
+            let tw = (w - x0).min(TILE_SIZE as usize);
+            if tw < 4 {
+                continue;
+            }
+            let (pri_lut, sec_lut) = if scale >= 2 {
+                (&pri_lut_scaled, &sec_lut_scaled)
+            } else {
+                (&pri_lut_full, &sec_lut_full)
+            };
+
+            // Snapshot tile pixels so CDEF reads unmodified neighbors, checking opacity in one pass.
+            let mut all_opaque = true;
+            for py in 0..th {
+                let src = (y0 + py) * stride + x0 * 4;
+                let dst = py * TILE_W * 4;
+                let src_row = &bgra[src..src + tw * 4];
+                tile_copy[dst..dst + tw * 4].copy_from_slice(src_row);
+                if all_opaque {
+                    for px in 0..tw {
+                        if src_row[px * 4 + 3] < 255 {
+                            all_opaque = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let bx_count = tw / 8;
+            let by_count = th / 8;
+            for by in 0..by_count {
+                let by0 = by * 8;
+                let r_start = usize::from(by0 == 0);
+                let r_end = if by0 + 8 >= th { th - 1 } else { by0 + 8 } - by0;
+                for bx in 0..bx_count {
+                    let bx0 = bx * 8;
+                    // Estimate dominant direction on a 3x3 interior grid (4x fewer loads, same axis).
+                    let mut dir_cost = [0i32; 4];
+                    for r in [1usize, 3, 5] {
+                        let row_base = (by0 + r) * TILE_W;
+                        for c in [1usize, 3, 5] {
+                            let y_c = tile_copy[(row_base + bx0 + c) * 4 + 1] as i32;
+                            let g_e = tile_copy[(row_base + bx0 + c + 1) * 4 + 1] as i32;
+                            let g_w = tile_copy[(row_base + bx0 + c - 1) * 4 + 1] as i32;
+                            let g_s = tile_copy[(row_base + TILE_W + bx0 + c) * 4 + 1] as i32;
+                            let g_n = tile_copy[(row_base - TILE_W + bx0 + c) * 4 + 1] as i32;
+                            let g_se = tile_copy[(row_base + TILE_W + bx0 + c + 1) * 4 + 1] as i32;
+                            let g_nw = tile_copy[(row_base - TILE_W + bx0 + c - 1) * 4 + 1] as i32;
+                            let g_ne = tile_copy[(row_base - TILE_W + bx0 + c + 1) * 4 + 1] as i32;
+                            let g_sw = tile_copy[(row_base + TILE_W + bx0 + c - 1) * 4 + 1] as i32;
+                            dir_cost[0] += (y_c - g_e).abs() + (y_c - g_w).abs();
+                            dir_cost[1] += (y_c - g_se).abs() + (y_c - g_nw).abs();
+                            dir_cost[2] += (y_c - g_s).abs() + (y_c - g_n).abs();
+                            dir_cost[3] += (y_c - g_ne).abs() + (y_c - g_sw).abs();
+                        }
+                    }
+                    let mut best_dir = 0usize;
+                    for d in 1..4 {
+                        if dir_cost[d] < dir_cost[best_dir] {
+                            best_dir = d;
+                        }
+                    }
+                    let (pdx, pdy) = DIRS[best_dir];
+                    let (sdx, sdy) = DIRS[(best_dir + 2) & 3];
+                    let poff = (pdy * TILE_W as isize + pdx) * 4;
+                    let soff = (sdy * TILE_W as isize + sdx) * 4;
+
+                    let c_start = usize::from(bx0 == 0);
+                    let c_end = if bx0 + 8 >= tw { tw - 1 } else { bx0 + 8 } - bx0;
+
+                    for r in r_start..r_end {
+                        let py = by0 + r;
+                        let dst_row = (y0 + py) * stride + x0 * 4;
+                        let ci_row = py * TILE_W * 4;
+                        for c in c_start..c_end {
+                            let px = bx0 + c;
+                            let ci = ci_row + px * 4;
+                            let p1 = (ci as isize + poff) as usize;
+                            let p2 = (ci as isize - poff) as usize;
+                            let s1 = (ci as isize + soff) as usize;
+                            let s2 = (ci as isize - soff) as usize;
+                            if !all_opaque
+                                && (tile_copy[ci + 3] < 255
+                                    || tile_copy[p1 + 3] < 255
+                                    || tile_copy[p2 + 3] < 255
+                                    || tile_copy[s1 + 3] < 255
+                                    || tile_copy[s2 + 3] < 255)
+                            {
+                                continue;
+                            }
+                            let dst = dst_row + px * 4;
+                            for ch in 0..3 {
+                                let center = tile_copy[ci + ch] as i32;
+                                let base = (255 - center) as usize;
+                                let sum = 4
+                                    * (pri_lut[base + tile_copy[p1 + ch] as usize] as i32
+                                        + pri_lut[base + tile_copy[p2 + ch] as usize] as i32)
+                                    + 2 * (sec_lut[base + tile_copy[s1 + ch] as usize] as i32
+                                        + sec_lut[base + tile_copy[s2 + ch] as usize] as i32);
+                                let adj = (sum + 8 - i32::from(sum < 0)) >> 4;
+                                bgra[dst + ch] = (center + adj).clamp(0, 255) as u8;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Display-only AV1 CDEF (Constrained Directional Enhancement Filter) over non-SCC lossy video
 /// tiles (`tile_video_scale > 0`). Detects the dominant 4-way edge direction (`0°, 45°, 90°, 135°`)
 /// per 8x8 block and applies constrained directional deringing along the edge, leaving `self.bgra`,
@@ -15935,141 +16092,60 @@ fn apply_cdef_video_tiles(
     if tile_video_scale.len() != cols * rows || w < 4 || h < 4 {
         return;
     }
-    let stride = w * 4;
     let base_pri = (((70i32 - quality as i32) * 12) / 50).clamp(2, 12);
     let damping = 5i32;
-
-    // 4 directional tap offsets `(dx, dy)` for primary (along-edge) and secondary (orthogonal) taps:
-    // 0: horizontal (0°), 1: diag-down (45°), 2: vertical (90°), 3: diag-up (135°)
-    const DIRS: [(isize, isize); 4] = [(1, 0), (1, 1), (0, 1), (1, -1)];
-    let mut tile_copy = [0u8; 64 * 64 * 4];
-
-    for ty in 0..rows {
-        let y0 = ty * TILE_SIZE as usize;
-        let th = (h - y0).min(TILE_SIZE as usize);
-        if th < 4 {
-            continue;
-        }
-        for tx in 0..cols {
-            let scale = tile_video_scale[ty * cols + tx];
-            if scale == 0 {
-                continue;
-            }
-            let x0 = tx * TILE_SIZE as usize;
-            let tw = (w - x0).min(TILE_SIZE as usize);
-            if tw < 4 {
-                continue;
-            }
-            let pri_strength = (base_pri + if scale >= 2 { 4 } else { 0 }).min(24);
-            let sec_strength = (pri_strength / 3).max(1);
-
-            // Snapshot tile pixels so CDEF reads unmodified neighbors.
-            for py in 0..th {
-                let src = (y0 + py) * stride + x0 * 4;
-                let dst = py * 64 * 4;
-                tile_copy[dst..dst + tw * 4].copy_from_slice(&bgra[src..src + tw * 4]);
-            }
-
-            let bx_count = tw / 8;
-            let by_count = th / 8;
-            for by in 0..by_count {
-                let by0 = by * 8;
-                for bx in 0..bx_count {
-                    let bx0 = bx * 8;
-                    // Estimate dominant direction by minimizing directional gradient energy along each axis.
-                    let mut dir_cost = [0i32; 4];
-                    for r in 1..7usize {
-                        for c in 1..7usize {
-                            let idx = ((by0 + r) * 64 + (bx0 + c)) * 4;
-                            let y_c = tile_copy[idx + 1] as i32; // G channel closely tracks luma
-                            for (d_idx, &(dx, dy)) in DIRS.iter().enumerate() {
-                                let p_idx = (((by0 + r) as isize + dy) as usize * 64
-                                    + ((bx0 + c) as isize + dx) as usize)
-                                    * 4;
-                                let m_idx = (((by0 + r) as isize - dy) as usize * 64
-                                    + ((bx0 + c) as isize - dx) as usize)
-                                    * 4;
-                                dir_cost[d_idx] += (y_c - tile_copy[p_idx + 1] as i32).abs()
-                                    + (y_c - tile_copy[m_idx + 1] as i32).abs();
-                            }
-                        }
-                    }
-                    let mut best_dir = 0usize;
-                    for d in 1..4 {
-                        if dir_cost[d] < dir_cost[best_dir] {
-                            best_dir = d;
-                        }
-                    }
-                    let (pdx, pdy) = DIRS[best_dir];
-                    let (sdx, sdy) = DIRS[(best_dir + 2) & 3];
-
-                    let r_start = if by0 == 0 { 1 } else { 0 };
-                    let r_end = if by0 + 8 >= th { th - 1 } else { by0 + 8 } - by0;
-                    let c_start = if bx0 == 0 { 1 } else { 0 };
-                    let c_end = if bx0 + 8 >= tw { tw - 1 } else { bx0 + 8 } - bx0;
-
-                    for r in r_start..r_end {
-                        let py = by0 + r;
-                        let dst_row = (y0 + py) * stride + x0 * 4;
-                        for c in c_start..c_end {
-                            let px = bx0 + c;
-                            let ci = (py * 64 + px) * 4;
-                            let a = tile_copy[ci + 3];
-                            if a < 255 {
-                                continue;
-                            }
-                            let p1 = ((py as isize + pdy) as usize * 64
-                                + (px as isize + pdx) as usize)
-                                * 4;
-                            let p2 = ((py as isize - pdy) as usize * 64
-                                + (px as isize - pdx) as usize)
-                                * 4;
-                            let s1 = ((py as isize + sdy) as usize * 64
-                                + (px as isize + sdx) as usize)
-                                * 4;
-                            let s2 = ((py as isize - sdy) as usize * 64
-                                + (px as isize - sdx) as usize)
-                                * 4;
-                            if tile_copy[p1 + 3] < 255
-                                || tile_copy[p2 + 3] < 255
-                                || tile_copy[s1 + 3] < 255
-                                || tile_copy[s2 + 3] < 255
-                            {
-                                continue;
-                            }
-                            let dst = dst_row + px * 4;
-                            for ch in 0..3 {
-                                let center = tile_copy[ci + ch] as i32;
-                                let mut sum = 0i32;
-                                sum += 4 * cdef_constrain(
-                                    tile_copy[p1 + ch] as i32 - center,
-                                    pri_strength,
-                                    damping,
-                                );
-                                sum += 4 * cdef_constrain(
-                                    tile_copy[p2 + ch] as i32 - center,
-                                    pri_strength,
-                                    damping,
-                                );
-                                sum += 2 * cdef_constrain(
-                                    tile_copy[s1 + ch] as i32 - center,
-                                    sec_strength,
-                                    damping,
-                                );
-                                sum += 2 * cdef_constrain(
-                                    tile_copy[s2 + ch] as i32 - center,
-                                    sec_strength,
-                                    damping,
-                                );
-                                let adj = (sum + 8 - i32::from(sum < 0)) >> 4;
-                                bgra[dst + ch] = (center + adj).clamp(0, 255) as u8;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    let active_tiles = tile_video_scale.iter().filter(|&&s| s > 0).count();
+    let num_workers = if active_tiles >= 48 && rows >= 4 {
+        std::thread::available_parallelism()
+            .map(|n| n.get().min(4))
+            .unwrap_or(1)
+    } else {
+        1
+    };
+    if num_workers <= 1 {
+        apply_cdef_band(
+            bgra,
+            w,
+            h,
+            cols,
+            0,
+            rows,
+            0,
+            tile_video_scale,
+            base_pri,
+            damping,
+        );
+        return;
     }
+    let stride = w * 4;
+    let rows_per_band = rows.div_ceil(num_workers);
+    let mut rem: &mut [u8] = bgra;
+    std::thread::scope(|s| {
+        let mut ty_start = 0usize;
+        while ty_start < rows {
+            let ty_end = (ty_start + rows_per_band).min(rows);
+            let base_y0 = ty_start * TILE_SIZE as usize;
+            let band_h = (ty_end * TILE_SIZE as usize).min(h).saturating_sub(base_y0);
+            let split_at = (band_h * stride).min(rem.len());
+            let (band, rest) = rem.split_at_mut(split_at);
+            rem = rest;
+            s.spawn(move || {
+                apply_cdef_band(
+                    band,
+                    w,
+                    h,
+                    cols,
+                    ty_start,
+                    ty_end,
+                    base_y0,
+                    tile_video_scale,
+                    base_pri,
+                    damping,
+                );
+            });
+            ty_start = ty_end;
+        }
+    });
 }
 
 #[cfg(test)]
@@ -22702,5 +22778,47 @@ mod tests {
             64
         )
         .is_err());
+    }
+
+    #[test]
+    fn cdef_lut_and_multiband_match_reference() {
+        for strength in 1..=24 {
+            let lut = build_cdef_lut(strength, 5);
+            for diff in -255..=255i32 {
+                assert_eq!(
+                    lut[(diff + 255) as usize] as i32,
+                    cdef_constrain(diff, strength, 5),
+                    "CDEF LUT mismatch for strength={strength} diff={diff}"
+                );
+            }
+        }
+        // Non-multiple-of-64 grid large enough to trigger multi-threaded band splitting (>= 48 tiles, >= 4 rows).
+        let w = 540usize;
+        let h = 390usize;
+        let cols = w.div_ceil(TILE_SIZE as usize);
+        let rows = h.div_ceil(TILE_SIZE as usize);
+        assert!(cols * rows >= 48 && rows >= 4);
+        let mut frame_mt = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * w + x) * 4;
+                frame_mt[off] = ((x * 13 + y * 7) % 256) as u8;
+                frame_mt[off + 1] = ((x * 5 ^ y * 11) % 256) as u8;
+                frame_mt[off + 2] = ((x * 3 + y * 17) % 256) as u8;
+                frame_mt[off + 3] = 255;
+            }
+        }
+        let mut frame_st = frame_mt.clone();
+        let scales: Vec<u8> = (0..cols * rows)
+            .map(|i| match i % 5 {
+                0 => 0,
+                1 => 2,
+                _ => 1,
+            })
+            .collect();
+        let base_pri = (((70i32 - 50i32) * 12) / 50).clamp(2, 12);
+        apply_cdef_band(&mut frame_st, w, h, cols, 0, rows, 0, &scales, base_pri, 5);
+        apply_cdef_video_tiles(&mut frame_mt, w, h, cols, rows, &scales, 50);
+        assert_eq!(frame_mt, frame_st, "multi-band CDEF must match single-band");
     }
 }
