@@ -316,6 +316,7 @@ pub async fn serve_read<W: AsyncWrite + Unpin>(
     path: &[String],
     offset: u64,
     writer: &mut W,
+    limiter: Option<&crate::rate_limit::RateLimiter>,
 ) -> Result<()> {
     let file = match resolve_blocking(owner, offer_id, path).await {
         Ok(p) => open_regular(&p, offset).await,
@@ -342,6 +343,13 @@ pub async fn serve_read<W: AsyncWrite + Unpin>(
         if transfer.is_cancelled() {
             bail!("transfer cancelled");
         }
+        if let Some(rl) = limiter {
+            tokio::select! {
+                biased;
+                true = &mut cancelled => bail!("transfer cancelled"),
+                _ = rl.acquire(n) => {}
+            }
+        }
         // A paused reader leaves the write waiting on flow control. A cancel comes first.
         tokio::select! {
             biased;
@@ -361,6 +369,7 @@ pub async fn serve_request(
     conn: usize,
     header: &crate::BidiStreamHeader,
     send: &mut quinn::SendStream,
+    limiter: Option<&crate::rate_limit::RateLimiter>,
 ) -> bool {
     let res = match header {
         crate::BidiStreamHeader::FileList { offer_id, path } => {
@@ -370,7 +379,7 @@ pub async fn serve_request(
             offer_id,
             path,
             offset,
-        } => serve_read(owner, conn, *offer_id, path, *offset, send).await,
+        } => serve_read(owner, conn, *offer_id, path, *offset, send, limiter).await,
         _ => return false,
     };
     match res {
@@ -647,7 +656,7 @@ mod tests {
         let owner = Arc::new(XferOwner::new());
         let (id, _) = owner.offer(OfferSlot::Clipboard, &[dir.join("f")]).unwrap();
         let mut out = Vec::new();
-        serve_read(&owner, 0, id, &["f".to_string()], 4, &mut out)
+        serve_read(&owner, 0, id, &["f".to_string()], 4, &mut out, None)
             .await
             .unwrap();
         let mut cursor = std::io::Cursor::new(out);
@@ -658,7 +667,7 @@ mod tests {
         assert_eq!(rest, b"456789");
 
         let mut out = Vec::new();
-        serve_read(&owner, 0, id, &["g".to_string()], 0, &mut out)
+        serve_read(&owner, 0, id, &["g".to_string()], 0, &mut out, None)
             .await
             .unwrap();
         let reply: FileReadReply = read_frame(&mut std::io::Cursor::new(out)).await.unwrap();

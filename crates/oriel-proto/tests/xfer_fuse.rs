@@ -346,7 +346,7 @@ fn serve(conn: quinn::Connection, owner: Arc<XferOwner>) {
                     ),
                     "unexpected header {header:?}"
                 );
-                xfer::serve_request(&owner, conn_id, &header, &mut send).await;
+                xfer::serve_request(&owner, conn_id, &header, &mut send, None).await;
             });
         }
     });

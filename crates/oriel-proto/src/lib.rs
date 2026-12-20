@@ -1,5 +1,7 @@
 //! Shared wire protocol and stream framing for Oriel.
 
+pub mod rate_limit;
+pub mod resources;
 pub mod selection;
 pub mod smart_tile;
 pub mod transfers;
@@ -11,7 +13,39 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Current protocol version, sent in the control-stream preamble.
-pub const PROTOCOL_VERSION: u32 = 36;
+pub const PROTOCOL_VERSION: u32 = 37;
+
+/// Client-requested video quality ceiling and separate bandwidth caps for streaming and file
+/// transfers (`0` bytes/s means unlimited).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamLimits {
+    /// Upper bound for adaptive DCT quality (`22..=95`).
+    pub max_video_quality: u8,
+    /// Streaming bandwidth limit in bytes/s (`0` = unlimited).
+    pub streaming_bps: u64,
+    /// File-transfer bandwidth limit in bytes/s (`0` = unlimited).
+    pub transfer_bps: u64,
+}
+
+impl Default for StreamLimits {
+    fn default() -> Self {
+        Self {
+            max_video_quality: 90,
+            streaming_bps: 0,
+            transfer_bps: 0,
+        }
+    }
+}
+
+impl StreamLimits {
+    pub fn sanitized(self) -> Self {
+        Self {
+            max_video_quality: self.max_video_quality.clamp(22, 95),
+            streaming_bps: self.streaming_bps,
+            transfer_bps: self.transfer_bps,
+        }
+    }
+}
 
 /// Whether `layout` is a plausible GNOME `button-layout` (e.g. `appmenu:minimize,maximize,close`,
 /// or `close,minimize` with no `:` for left-side buttons only) for
@@ -893,6 +927,11 @@ pub enum ControlMessage {
     /// window's display scale (an integer-scale app on a fractional-scale display) to that
     /// scale before streaming them. Applies to the session from then on; enabled by default.
     ServerDownscale { enabled: bool },
+    /// Client -> Server: maximum video quality and separate streaming / file-transfer
+    /// bandwidth caps (`0` = unlimited). Applies live to the session.
+    StreamLimits(StreamLimits),
+    /// Server -> Client: periodic process CPU/RAM/GPU/VRAM usage of `oriel-server`.
+    ResourceUsage(resources::ResourceUsage),
 
     /// Server -> Client: a remote app posted (or, for an `id` already shown, updated) a
     /// desktop notification (`org.freedesktop.Notifications.Notify`). The client shows it
@@ -1567,6 +1606,17 @@ mod tests {
         let no_accent = ControlMessage::AccentColor { rgb: None };
         let contrast = ControlMessage::Contrast { contrast: 1 };
         let downscale = ControlMessage::ServerDownscale { enabled: false };
+        let stream_limits = ControlMessage::StreamLimits(StreamLimits {
+            max_video_quality: 92,
+            streaming_bps: 12_500_000,
+            transfer_bps: 6_250_000,
+        });
+        let resource_usage = ControlMessage::ResourceUsage(resources::ResourceUsage {
+            cpu_percent: 42.5,
+            ram_bytes: 256 * 1024 * 1024,
+            gpu_percent: Some(18.0),
+            vram_bytes: Some(128 * 1024 * 1024),
+        });
 
         write_control_message(&mut tx, &primary).await.unwrap();
         write_control_message(&mut tx, &cursor).await.unwrap();
@@ -1584,7 +1634,14 @@ mod tests {
         write_control_message(&mut tx, &no_button_layout)
             .await
             .unwrap();
-        for msg in [&accent, &no_accent, &contrast, &downscale] {
+        for msg in [
+            &accent,
+            &no_accent,
+            &contrast,
+            &downscale,
+            &stream_limits,
+            &resource_usage,
+        ] {
             write_control_message(&mut tx, msg).await.unwrap();
         }
         drop(tx);
@@ -1629,7 +1686,14 @@ mod tests {
             read_control_message(&mut rx).await.unwrap().unwrap(),
             no_button_layout
         );
-        for msg in [accent, no_accent, contrast, downscale] {
+        for msg in [
+            accent,
+            no_accent,
+            contrast,
+            downscale,
+            stream_limits,
+            resource_usage,
+        ] {
             assert_eq!(read_control_message(&mut rx).await.unwrap().unwrap(), msg);
         }
         assert!(read_control_message(&mut rx).await.unwrap().is_none());
@@ -1835,14 +1899,42 @@ mod tests {
         // Unified tip + BTN_LEFT state machine.
         let mut tip = false;
         let mut buttons = std::collections::HashSet::new();
-        assert_eq!(apply_tablet_emulated_tip(&mut tip, &buttons, true), Some(true));
+        assert_eq!(
+            apply_tablet_emulated_tip(&mut tip, &buttons, true),
+            Some(true)
+        );
         assert_eq!(apply_tablet_emulated_tip(&mut tip, &buttons, true), None);
-        assert!(!apply_tablet_emulated_button(tip, &mut buttons, TABLET_BTN_LEFT, true));
+        assert!(!apply_tablet_emulated_button(
+            tip,
+            &mut buttons,
+            TABLET_BTN_LEFT,
+            true
+        ));
         assert_eq!(apply_tablet_emulated_tip(&mut tip, &buttons, false), None);
-        assert!(apply_tablet_emulated_button(tip, &mut buttons, TABLET_BTN_LEFT, false));
-        assert!(!apply_tablet_emulated_button(tip, &mut buttons, TABLET_BTN_LEFT, false));
+        assert!(apply_tablet_emulated_button(
+            tip,
+            &mut buttons,
+            TABLET_BTN_LEFT,
+            false
+        ));
+        assert!(!apply_tablet_emulated_button(
+            tip,
+            &mut buttons,
+            TABLET_BTN_LEFT,
+            false
+        ));
         assert!(apply_tablet_emulated_button(tip, &mut buttons, 0x111, true));
-        assert!(!apply_tablet_emulated_button(tip, &mut buttons, 0x111, true));
-        assert!(apply_tablet_emulated_button(tip, &mut buttons, 0x111, false));
+        assert!(!apply_tablet_emulated_button(
+            tip,
+            &mut buttons,
+            0x111,
+            true
+        ));
+        assert!(apply_tablet_emulated_button(
+            tip,
+            &mut buttons,
+            0x111,
+            false
+        ));
     }
 }
