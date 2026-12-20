@@ -15606,9 +15606,10 @@ impl SmartTileDecoder {
                 quality
             };
             let run_obmc = deblock_q <= 72 && any_local_mv_decoded && has_prev_snapshot;
+            let run_chroma_smooth = self.tile_video_scale.iter().any(|&s| s >= 2);
             let run_deblock = has_adjacent_video_seams(&self.tile_video_scale, cols, rows);
             let run_cdef = deblock_q <= 68;
-            if !run_obmc && !run_deblock && !run_cdef {
+            if !run_obmc && !run_chroma_smooth && !run_deblock && !run_cdef {
                 return Ok((Arc::clone(&self.bgra), damage));
             }
             let slot_idx = (0..self.display_bgra_ring.len())
@@ -15634,6 +15635,17 @@ impl SmartTileDecoder {
                     rows,
                     &self.tile_video_scale,
                     &frame_local_mvs,
+                );
+            }
+            if run_chroma_smooth {
+                smooth_scaled_chroma_video_tiles(
+                    disp,
+                    &self.bgra,
+                    width as usize,
+                    height as usize,
+                    cols,
+                    rows,
+                    &self.tile_video_scale,
                 );
             }
             if run_deblock {
@@ -15750,6 +15762,312 @@ fn deblock_seam_6tap(
         bgra[q0_o + c] = (q0 - delta).clamp(0, 255) as u8;
         bgra[p1_o + c] = (p1 + (delta >> 1)).clamp(0, 255) as u8;
         bgra[q1_o + c] = (q1 - (delta >> 1)).clamp(0, 255) as u8;
+    }
+}
+
+/// Display-only bilinear chroma upsampling smoother for Half-Res (`scale=2`, 4x4 chroma blocks)
+/// and Quarter-Res (`scale=4`, 8x8 chroma blocks) video tiles. Reads unmodified block-center
+/// `(Co, Cg)` chroma from `ref_bgra` (never mutating it) and writes smoothly interpolated
+/// `(Co, Cg)` back into `disp` while keeping every pixel's exact luma `Y` and alpha untouched.
+/// Eliminates the 4x4 / 8x8 nearest-neighbor red/green staircase on colored edges and gradients
+/// with zero wire-format or encoder/decoder reference changes.
+fn smooth_scaled_chroma_video_tiles(
+    disp: &mut [u8],
+    ref_bgra: &[u8],
+    w: usize,
+    h: usize,
+    cols: usize,
+    rows: usize,
+    tile_video_scale: &[u8],
+) {
+    if tile_video_scale.len() != cols * rows || ref_bgra.len() != disp.len() || w == 0 || h == 0 {
+        return;
+    }
+    let stride = w * 4;
+    const W8: [i32; 8] = [7, 5, 3, 1, 1, 3, 5, 7];
+
+    #[inline(always)]
+    fn sample_cocg(buf: &[u8], off: usize) -> (i32, i32) {
+        let b = buf[off] as i32;
+        let g = buf[off + 1] as i32;
+        let r = buf[off + 2] as i32;
+        let co = r - b;
+        let cg = g - (b + (co >> 1));
+        (co, cg)
+    }
+
+    #[inline(always)]
+    fn write_cocg_keep_y(disp: &mut [u8], off: usize, new_co: i32, new_cg: i32) {
+        let b = disp[off] as i32;
+        let g = disp[off + 1] as i32;
+        let r = disp[off + 2] as i32;
+        let co_cur = r - b;
+        let tmp_cur = b + (co_cur >> 1);
+        let cg_cur = g - tmp_cur;
+        let y = tmp_cur + (cg_cur >> 1);
+        let tmp_new = y - (new_cg >> 1);
+        let ng = (tmp_new + new_cg).clamp(0, 255) as u8;
+        let nb = (tmp_new - (new_co >> 1)).clamp(0, 255) as u8;
+        let nr = (nb as i32 + new_co).clamp(0, 255) as u8;
+        disp[off] = nb;
+        disp[off + 1] = ng;
+        disp[off + 2] = nr;
+    }
+
+    // 16 + 2 halo max along each axis for a 64x64 tile at bs=4.
+    let mut co_grid = [0i32; 18 * 18];
+    let mut cg_grid = [0i32; 18 * 18];
+    let mut valid_grid = [false; 18 * 18];
+
+    for ty in 0..rows {
+        let y0 = ty * TILE_SIZE as usize;
+        let th = (h - y0).min(TILE_SIZE as usize);
+        for tx in 0..cols {
+            let scale = tile_video_scale[ty * cols + tx];
+            if scale < 2 {
+                continue;
+            }
+            let bs = if scale == 2 { 4usize } else { 8usize };
+            let x0 = tx * TILE_SIZE as usize;
+            let tw = (w - x0).min(TILE_SIZE as usize);
+            let nbx = tw.div_ceil(bs);
+            let nby = th.div_ceil(bs);
+            let gw = nbx + 2;
+            let half_bs = bs / 2;
+
+            // Sample block centers (plus 1-block halo when neighbor is also a video tile).
+            let mut any_invalid_inner = false;
+            for gy in 0..(nby + 2) {
+                let sy_raw = y0 as isize + (gy as isize - 1) * bs as isize + half_bs as isize;
+                if sy_raw < 0 || sy_raw >= h as isize {
+                    for gx in 0..gw {
+                        valid_grid[gy * gw + gx] = false;
+                    }
+                    continue;
+                }
+                let sy = sy_raw as usize;
+                let nty = sy / TILE_SIZE as usize;
+                let row_off = sy * stride;
+                let is_inner_y = gy >= 1 && gy <= nby;
+                for gx in 0..gw {
+                    let sx_raw = x0 as isize + (gx as isize - 1) * bs as isize + half_bs as isize;
+                    let idx = gy * gw + gx;
+                    if sx_raw < 0 || sx_raw >= w as isize {
+                        valid_grid[idx] = false;
+                        if is_inner_y && gx >= 1 && gx <= nbx {
+                            any_invalid_inner = true;
+                        }
+                        continue;
+                    }
+                    let sx = sx_raw as usize;
+                    let ntx = sx / TILE_SIZE as usize;
+                    let off = row_off + sx * 4;
+                    if tile_video_scale[nty * cols + ntx] == 0 || ref_bgra[off + 3] < 255 {
+                        valid_grid[idx] = false;
+                        if is_inner_y && gx >= 1 && gx <= nbx {
+                            any_invalid_inner = true;
+                        }
+                        continue;
+                    }
+                    let (co, cg) = sample_cocg(ref_bgra, off);
+                    co_grid[idx] = co;
+                    cg_grid[idx] = cg;
+                    valid_grid[idx] = true;
+                }
+            }
+            if any_invalid_inner {
+                // Skip rare translucent/edge tiles with invalid interior block centers.
+                continue;
+            }
+            // Clamp invalid border halo slots to the nearest interior sample so the pixel loop
+            // runs completely branch-free.
+            for gx in 1..=nbx {
+                if !valid_grid[gx] {
+                    co_grid[gx] = co_grid[gw + gx];
+                    cg_grid[gx] = cg_grid[gw + gx];
+                }
+                let bot = (nby + 1) * gw + gx;
+                if !valid_grid[bot] {
+                    co_grid[bot] = co_grid[nby * gw + gx];
+                    cg_grid[bot] = cg_grid[nby * gw + gx];
+                }
+            }
+            for gy in 1..=nby {
+                let left = gy * gw;
+                if !valid_grid[left] {
+                    co_grid[left] = co_grid[left + 1];
+                    cg_grid[left] = cg_grid[left + 1];
+                }
+                let right = left + nbx + 1;
+                if !valid_grid[right] {
+                    co_grid[right] = co_grid[right - 1];
+                    cg_grid[right] = cg_grid[right - 1];
+                }
+            }
+            // Corners
+            for (cy, cx, ny, nx) in [
+                (0usize, 0usize, 1usize, 1usize),
+                (0, nbx + 1, 1, nbx),
+                (nby + 1, 0, nby, 1),
+                (nby + 1, nbx + 1, nby, nbx),
+            ] {
+                let ci = cy * gw + cx;
+                if !valid_grid[ci] {
+                    let ni = ny * gw + nx;
+                    co_grid[ci] = co_grid[ni];
+                    cg_grid[ci] = cg_grid[ni];
+                }
+            }
+
+            if bs == 4 && tw == 64 && th == 64 {
+                // Fast branch-free path for full 64x64 Half-Res video tiles (16x16 chroma blocks).
+                for by in 0..16usize {
+                    let gy = by + 1;
+                    let row_c = gy * 18;
+                    let py0 = y0 + by * 4;
+                    for bx in 0..16usize {
+                        let gx = bx + 1;
+                        let cc_co = co_grid[row_c + gx];
+                        let cc_cg = cg_grid[row_c + gx];
+                        let l_co = co_grid[row_c + gx - 1];
+                        let l_cg = cg_grid[row_c + gx - 1];
+                        let r_co = co_grid[row_c + gx + 1];
+                        let r_cg = cg_grid[row_c + gx + 1];
+                        let u_co = co_grid[row_c - 18 + gx];
+                        let u_cg = cg_grid[row_c - 18 + gx];
+                        let d_co = co_grid[row_c + 18 + gx];
+                        let d_cg = cg_grid[row_c + 18 + gx];
+                        let ul_co = co_grid[row_c - 18 + gx - 1];
+                        let ul_cg = cg_grid[row_c - 18 + gx - 1];
+                        let ur_co = co_grid[row_c - 18 + gx + 1];
+                        let ur_cg = cg_grid[row_c - 18 + gx + 1];
+                        let dl_co = co_grid[row_c + 18 + gx - 1];
+                        let dl_cg = cg_grid[row_c + 18 + gx - 1];
+                        let dr_co = co_grid[row_c + 18 + gx + 1];
+                        let dr_cg = cg_grid[row_c + 18 + gx + 1];
+                        if cc_co == l_co
+                            && cc_co == r_co
+                            && cc_co == u_co
+                            && cc_co == d_co
+                            && cc_co == ul_co
+                            && cc_co == ur_co
+                            && cc_co == dl_co
+                            && cc_co == dr_co
+                            && cc_cg == l_cg
+                            && cc_cg == r_cg
+                            && cc_cg == u_cg
+                            && cc_cg == d_cg
+                            && cc_cg == ul_cg
+                            && cc_cg == ur_cg
+                            && cc_cg == dl_cg
+                            && cc_cg == dr_cg
+                        {
+                            continue;
+                        }
+
+                        // Horizontally interpolated rows for self, up, down (`>> 3`).
+                        let hc_co = [
+                            (cc_co * 5 + l_co * 3 + 4) >> 3,
+                            (cc_co * 7 + l_co + 4) >> 3,
+                            (cc_co * 7 + r_co + 4) >> 3,
+                            (cc_co * 5 + r_co * 3 + 4) >> 3,
+                        ];
+                        let hc_cg = [
+                            (cc_cg * 5 + l_cg * 3 + 4) >> 3,
+                            (cc_cg * 7 + l_cg + 4) >> 3,
+                            (cc_cg * 7 + r_cg + 4) >> 3,
+                            (cc_cg * 5 + r_cg * 3 + 4) >> 3,
+                        ];
+                        let hu_co = [
+                            (u_co * 5 + ul_co * 3 + 4) >> 3,
+                            (u_co * 7 + ul_co + 4) >> 3,
+                            (u_co * 7 + ur_co + 4) >> 3,
+                            (u_co * 5 + ur_co * 3 + 4) >> 3,
+                        ];
+                        let hu_cg = [
+                            (u_cg * 5 + ul_cg * 3 + 4) >> 3,
+                            (u_cg * 7 + ul_cg + 4) >> 3,
+                            (u_cg * 7 + ur_cg + 4) >> 3,
+                            (u_cg * 5 + ur_cg * 3 + 4) >> 3,
+                        ];
+                        let hd_co = [
+                            (d_co * 5 + dl_co * 3 + 4) >> 3,
+                            (d_co * 7 + dl_co + 4) >> 3,
+                            (d_co * 7 + dr_co + 4) >> 3,
+                            (d_co * 5 + dr_co * 3 + 4) >> 3,
+                        ];
+                        let hd_cg = [
+                            (d_cg * 5 + dl_cg * 3 + 4) >> 3,
+                            (d_cg * 7 + dl_cg + 4) >> 3,
+                            (d_cg * 7 + dr_cg + 4) >> 3,
+                            (d_cg * 5 + dr_cg * 3 + 4) >> 3,
+                        ];
+
+                        let px0 = x0 + bx * 4;
+                        for (iy, wy_own, wy_n, nb_co, nb_cg) in [
+                            (0usize, 5, 3, &hu_co, &hu_cg),
+                            (1, 7, 1, &hu_co, &hu_cg),
+                            (2, 7, 1, &hd_co, &hd_cg),
+                            (3, 5, 3, &hd_co, &hd_cg),
+                        ] {
+                            let row_base = (py0 + iy) * stride + px0 * 4;
+                            for ix in 0..4usize {
+                                let d_off = row_base + ix * 4;
+                                if disp[d_off + 3] < 255 {
+                                    continue;
+                                }
+                                let nco = (hc_co[ix] * wy_own + nb_co[ix] * wy_n + 4) >> 3;
+                                let ncg = (hc_cg[ix] * wy_own + nb_cg[ix] * wy_n + 4) >> 3;
+                                write_cocg_keep_y(disp, d_off, nco, ncg);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // General path for edge tiles or Quarter-Res (bs=8).
+            let w_shift = if bs == 4 { 3 } else { 4 };
+            let w_sum = 1i32 << w_shift;
+            let round_s = w_sum >> 1;
+            const W4: [i32; 4] = [3, 1, 1, 3];
+            for py in 0..th {
+                let by = py / bs;
+                let iy = py & (bs - 1);
+                let gy = by + 1;
+                let dny: isize = if iy < half_bs { -1 } else { 1 };
+                let wy = if bs == 4 { W4[iy] } else { W8[iy] };
+                let wy0 = w_sum - wy;
+                let row_off = (y0 + py) * stride + x0 * 4;
+                let gy_n = (gy as isize + dny) as usize;
+                let row_c = gy * gw;
+                let row_n = gy_n * gw;
+                for px in 0..tw {
+                    let d_off = row_off + px * 4;
+                    if disp[d_off + 3] < 255 {
+                        continue;
+                    }
+                    let bx = px / bs;
+                    let ix = px & (bs - 1);
+                    let gx = bx + 1;
+                    let dnx: isize = if ix < half_bs { -1 } else { 1 };
+                    let gx_n = (gx as isize + dnx) as usize;
+                    let wx = if bs == 4 { W4[ix] } else { W8[ix] };
+                    let wx0 = w_sum - wx;
+                    let idx_cc = row_c + gx;
+                    let idx_x = row_c + gx_n;
+                    let idx_y = row_n + gx;
+                    let idx_xy = row_n + gx_n;
+                    let top_co = (co_grid[idx_cc] * wx0 + co_grid[idx_x] * wx + round_s) >> w_shift;
+                    let bot_co = (co_grid[idx_y] * wx0 + co_grid[idx_xy] * wx + round_s) >> w_shift;
+                    let new_co = (top_co * wy0 + bot_co * wy + round_s) >> w_shift;
+                    let top_cg = (cg_grid[idx_cc] * wx0 + cg_grid[idx_x] * wx + round_s) >> w_shift;
+                    let bot_cg = (cg_grid[idx_y] * wx0 + cg_grid[idx_xy] * wx + round_s) >> w_shift;
+                    let new_cg = (top_cg * wy0 + bot_cg * wy + round_s) >> w_shift;
+                    write_cocg_keep_y(disp, d_off, new_co, new_cg);
+                }
+            }
+        }
     }
 }
 
@@ -23096,5 +23414,87 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn smooth_scaled_chroma_removes_4x4_staircase_and_keeps_grayscale_exact() {
+        let w = 128usize;
+        let h = 128usize;
+        let cols = 2usize;
+        let rows = 2usize;
+        let scales = [2u8; 4];
+
+        // 1. Grayscale must be untouched bit-for-bit.
+        let mut gray_ref = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let v = ((x * 2 + y) & 0xFF) as u8;
+                let i = (y * w + x) * 4;
+                gray_ref[i] = v;
+                gray_ref[i + 1] = v;
+                gray_ref[i + 2] = v;
+                gray_ref[i + 3] = 255;
+            }
+        }
+        let mut gray_disp = gray_ref.clone();
+        smooth_scaled_chroma_video_tiles(&mut gray_disp, &gray_ref, w, h, cols, rows, &scales);
+        assert_eq!(gray_disp, gray_ref, "grayscale must remain bit-exact");
+
+        // 2. 4x4 block-quantized red/green gradient should smooth across x%4==3->0 boundaries
+        //    while leaving ref_bgra untouched.
+        let mut color_ref = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let bx = (x / 4) as i32;
+                let by = (y / 4) as i32;
+                let r = (128 + (bx - 16) * 4).clamp(20, 235) as u8;
+                let g = (128 - (by - 16) * 4).clamp(20, 235) as u8;
+                let b = 120u8;
+                let i = (y * w + x) * 4;
+                color_ref[i] = b;
+                color_ref[i + 1] = g;
+                color_ref[i + 2] = r;
+                color_ref[i + 3] = 255;
+            }
+        }
+        let color_orig = color_ref.clone();
+        let mut color_disp = color_ref.clone();
+        smooth_scaled_chroma_video_tiles(&mut color_disp, &color_ref, w, h, cols, rows, &scales);
+        assert_eq!(color_ref, color_orig, "reference buffer must never mutate");
+
+        let boundary_ratio = |buf: &[u8]| -> (f64, f64) {
+            let (mut c_sum, mut c_n, mut i_sum, mut i_n) = (0u64, 0u64, 0u64, 0u64);
+            for y in 8..(h - 8) {
+                for x in 8..(w - 9) {
+                    let o = (y * w + x) * 4;
+                    let d = ((buf[o + 2] as i32 - buf[o + 1] as i32)
+                        - (buf[o + 6] as i32 - buf[o + 5] as i32))
+                        .abs() as u64;
+                    if x % 4 == 3 {
+                        c_sum += d;
+                        c_n += 1;
+                    } else {
+                        i_sum += d;
+                        i_n += 1;
+                    }
+                }
+            }
+            (c_sum as f64 / c_n as f64, i_sum as f64 / i_n as f64)
+        };
+        let (b_before, i_before) = boundary_ratio(&color_orig);
+        let (b_after, i_after) = boundary_ratio(&color_disp);
+        assert_eq!(i_before, 0.0);
+        assert!(
+            b_before > 3.5,
+            "expected sharp 4x4 step before, got {b_before}"
+        );
+        assert!(
+            b_after < b_before * 0.45,
+            "expected smoothed 4x4 step after: before={b_before:.2} after={b_after:.2}"
+        );
+        assert!(
+            i_after > 0.5,
+            "expected smooth interpolation inside 4x4 block: {i_after:.2}"
+        );
     }
 }
