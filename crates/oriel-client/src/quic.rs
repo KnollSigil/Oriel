@@ -649,6 +649,66 @@ async fn serve_uni_stream(
 ) {
     match read_stream_header(&mut recv_uni).await {
         Ok(StreamHeader::Video { window_id, codec }) => {
+            struct PacedFrame {
+                present_at: std::time::Instant,
+                width: u32,
+                height: u32,
+                logical_width: u32,
+                logical_height: u32,
+                geometry: oriel_proto::FrameRect,
+                input_bounds: oriel_proto::FrameRect,
+                bgra: Arc<Vec<u8>>,
+                damage: Vec<(i32, i32, i32, i32)>,
+            }
+            // Keep at most 2 frames queued so total live refs (UI + queue) fit the decoder's
+            // 3-slot `display_bgra_ring` without triggering heap reallocation churn.
+            const MAX_QUEUED_PRESENT_FRAMES: usize = 2;
+            let queue: Arc<std::sync::Mutex<std::collections::VecDeque<PacedFrame>>> =
+                Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let presenter = {
+                let queue = Arc::clone(&queue);
+                let notify = Arc::clone(&notify);
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let next_at = {
+                            let mut q = queue.lock().unwrap();
+                            match q.front() {
+                                Some(f) if f.present_at <= std::time::Instant::now() => {
+                                    let f = q.pop_front().unwrap();
+                                    drop(q);
+                                    tx.push_frame(
+                                        window_id,
+                                        f.width,
+                                        f.height,
+                                        f.logical_width,
+                                        f.logical_height,
+                                        f.geometry,
+                                        f.input_bounds,
+                                        f.bgra,
+                                        f.damage,
+                                    );
+                                    continue;
+                                }
+                                Some(f) => Some(f.present_at),
+                                None => None,
+                            }
+                        };
+                        match next_at {
+                            Some(at) => {
+                                let wait = at.saturating_duration_since(std::time::Instant::now());
+                                tokio::select! {
+                                    _ = tokio::time::sleep(wait) => {}
+                                    _ = notify.notified() => {}
+                                }
+                            }
+                            None => notify.notified().await,
+                        }
+                    }
+                })
+            };
+
             let mut decoder = Some(WindowVideoDecoder::new(codec));
             let mut pacer = VideoFramePacer::default();
             while let Ok(Some((hdr, payload))) = read_video_frame(&mut recv_uni).await {
@@ -670,31 +730,68 @@ async fn serve_uni_stream(
                 match frame_res {
                     Ok(frame) => {
                         // Ack immediately after decode so presentation pacing never stalls
-                        // the server's in-flight pipeline.
+                        // the server's in-flight pipeline, and hand off to the presenter task
+                        // so sleeping never delays reading/decoding the next frame.
                         let _ = ack_tx.send((window_id, hdr.pts_ns));
-                        let wait = pacer.pace_delay(
-                            hdr.pts_ns,
-                            hdr.is_keyframe,
-                            std::time::Instant::now(),
-                        );
-                        if !wait.is_zero() {
-                            tokio::time::sleep(wait).await;
+                        let now = std::time::Instant::now();
+                        let wait = pacer.pace_delay(hdr.pts_ns, hdr.is_keyframe, now);
+                        let mut paced = PacedFrame {
+                            present_at: now + wait,
+                            width: frame.width,
+                            height: frame.height,
+                            logical_width: hdr.logical_width,
+                            logical_height: hdr.logical_height,
+                            geometry: hdr.geometry,
+                            input_bounds: hdr.input_bounds,
+                            bgra: frame.bgra,
+                            damage: frame.damage,
+                        };
+                        {
+                            let mut q = queue.lock().unwrap();
+                            if q.len() >= MAX_QUEUED_PRESENT_FRAMES {
+                                if let Some(dropped) = q.pop_front() {
+                                    // Preserve unpresented damage on the next queued frame so
+                                    // dropping an overdue frame never leaves stale pixels.
+                                    let next = q.front_mut().unwrap_or(&mut paced);
+                                    if next.width != dropped.width
+                                        || next.height != dropped.height
+                                        || next.damage.is_empty()
+                                        || dropped.damage.is_empty()
+                                    {
+                                        next.damage.clear();
+                                    } else if next.damage.len() + dropped.damage.len() <= 32 {
+                                        next.damage.extend_from_slice(&dropped.damage);
+                                    } else {
+                                        let mut min_x = i32::MAX;
+                                        let mut min_y = i32::MAX;
+                                        let mut max_x = 0i32;
+                                        let mut max_y = 0i32;
+                                        for &(dx, dy, dw, dh) in
+                                            next.damage.iter().chain(dropped.damage.iter())
+                                        {
+                                            min_x = min_x.min(dx);
+                                            min_y = min_y.min(dy);
+                                            max_x = max_x.max(dx.saturating_add(dw));
+                                            max_y = max_y.max(dy.saturating_add(dh));
+                                        }
+                                        next.damage.clear();
+                                        next.damage.push((
+                                            min_x,
+                                            min_y,
+                                            (max_x - min_x).max(1),
+                                            (max_y - min_y).max(1),
+                                        ));
+                                    }
+                                }
+                            }
+                            q.push_back(paced);
                         }
-                        tx.push_frame(
-                            window_id,
-                            frame.width,
-                            frame.height,
-                            hdr.logical_width,
-                            hdr.logical_height,
-                            hdr.geometry,
-                            hdr.input_bounds,
-                            frame.bgra,
-                            frame.damage,
-                        );
+                        notify.notify_one();
                     }
                     Err(err) => warn!(window_id, error = %err, "video decode error"),
                 }
             }
+            presenter.abort();
         }
         Ok(StreamHeader::AudioPlayback) => match AudioPlaybackSink::new() {
             Ok(sink) => {
