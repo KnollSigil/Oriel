@@ -275,9 +275,13 @@ fn run_gui_session(
     let (ui_tx, ui_rx) = window::create_ui_channel();
     let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
 
+    let settings = load_client_settings();
     let _ = ctrl_tx.send(ControlMessage::ServerDownscale {
-        enabled: load_client_settings().downscale_hidpi,
+        enabled: settings.downscale_hidpi,
     });
+    let _ = ctrl_tx.send(ControlMessage::StreamLimits(
+        settings.effective_stream_limits(None),
+    ));
     if let Some(exec) = initial_exec {
         let _ = ctrl_tx.send(ControlMessage::LaunchApp {
             launch_id: 0,

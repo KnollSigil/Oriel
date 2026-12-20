@@ -70,6 +70,9 @@ mod cli_ui {
                     ports: None,
                     audio_enabled: true,
                     max_scale: None,
+                    max_video_quality: None,
+                    streaming_limit_mbps: None,
+                    transfer_limit_mbps: None,
                     session_mode: Default::default(),
                     start_detached: false,
                 };
@@ -134,9 +137,13 @@ mod cli_ui {
             }
         })?;
 
+        let settings = load_client_settings();
         let _ = ctrl_tx.send(ControlMessage::ServerDownscale {
-            enabled: load_client_settings().downscale_hidpi,
+            enabled: settings.downscale_hidpi,
         });
+        let _ = ctrl_tx.send(ControlMessage::StreamLimits(
+            settings.effective_stream_limits(Some(&target)),
+        ));
         let _ = ctrl_tx.send(ControlMessage::ListApps);
         let mut apps = Vec::new();
         while let Some(ev) = net_rx.blocking_recv() {

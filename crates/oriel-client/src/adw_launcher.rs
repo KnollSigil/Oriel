@@ -739,6 +739,38 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
     popover_content.set_margin_start(6);
     popover_content.set_margin_end(6);
     popover_content.set_width_request(340);
+    // Per-process resource usage (Client & Server), shown while connected.
+    let resources_section = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    resources_section.set_visible(false);
+    resources_section.append(
+        &gtk::Label::builder()
+            .label("Resources")
+            .halign(gtk::Align::Start)
+            .css_classes(["heading"])
+            .build(),
+    );
+    let make_res_row = |label: &str| {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let name = gtk::Label::builder()
+            .label(label)
+            .halign(gtk::Align::Start)
+            .hexpand(true)
+            .css_classes(["caption"])
+            .build();
+        let val = gtk::Label::builder()
+            .label("—")
+            .halign(gtk::Align::End)
+            .css_classes(["dim-label", "caption", "numeric"])
+            .build();
+        row.append(&name);
+        row.append(&val);
+        (row, val)
+    };
+    let (client_res_row, client_res_lbl) = make_res_row("Client");
+    let (server_res_row, server_res_lbl) = make_res_row("Server");
+    resources_section.append(&client_res_row);
+    resources_section.append(&server_res_row);
+    resources_section.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     // Traffic no program row shows (app audio, windows of no listed program), busiest
     // first, shown while there is any.
     let sources_section = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -767,6 +799,7 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
     transfers_section.append(&transfers_list);
     transfers_section.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     let programs_list = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    popover_content.append(&resources_section);
     popover_content.append(&sources_section);
     popover_content.append(&transfers_section);
     popover_content.append(&programs_list);
@@ -1382,6 +1415,9 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
 
     let refresh_transfers_ui: Rc<dyn Fn()> = {
         let state = Rc::clone(&state);
+        let resources_section = resources_section.clone();
+        let client_res_lbl = client_res_lbl.clone();
+        let server_res_lbl = server_res_lbl.clone();
         let transfers_section = transfers_section.clone();
         let transfers_list = transfers_list.clone();
         let status_xfer_lbl = status_xfer_lbl.clone();
@@ -1395,6 +1431,12 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
                 .sessions
                 .active_target()
                 .and_then(|t| st.sessions.session(t).map(|s| (t, s)));
+
+            let client_usage = active.and_then(|(_, s)| s.client_usage);
+            let server_usage = active.and_then(|(_, s)| s.server_usage);
+            resources_section.set_visible(client_usage.is_some() || server_usage.is_some());
+            client_res_lbl.set_text(&format_resource_usage(client_usage));
+            server_res_lbl.set_text(&format_resource_usage(server_usage));
 
             for (launch_id, lbl) in program_rate_lbls.borrow().iter() {
                 set_program_rate(lbl, active.and_then(|(_, s)| s.program_rate(*launch_id)));
@@ -2439,6 +2481,72 @@ fn open_preferences_dialog(window: &adw::ApplicationWindow, state: Rc<RefCell<Ap
         }
     });
     display_group.add(&downscale_row);
+    let max_quality_row = adw::SpinRow::builder()
+        .title("Max Video Quality")
+        .subtitle("Upper limit for adaptive DCT quality (22–95)")
+        .adjustment(&gtk::Adjustment::new(
+            f64::from(state.borrow().sessions.max_video_quality()),
+            22.0,
+            95.0,
+            1.0,
+            5.0,
+            0.0,
+        ))
+        .build();
+    max_quality_row.connect_value_notify({
+        let state = Rc::clone(&state);
+        move |row| {
+            state
+                .borrow_mut()
+                .sessions
+                .set_max_video_quality(row.value().round() as u8);
+        }
+    });
+    display_group.add(&max_quality_row);
+    let streaming_limit_row = adw::SpinRow::builder()
+        .title("Streaming Bandwidth Limit (Mbps)")
+        .subtitle("0 means unlimited")
+        .adjustment(&gtk::Adjustment::new(
+            f64::from(state.borrow().sessions.streaming_limit_mbps()),
+            0.0,
+            10_000.0,
+            5.0,
+            25.0,
+            0.0,
+        ))
+        .build();
+    streaming_limit_row.connect_value_notify({
+        let state = Rc::clone(&state);
+        move |row| {
+            state
+                .borrow_mut()
+                .sessions
+                .set_streaming_limit_mbps(row.value().round() as u32);
+        }
+    });
+    display_group.add(&streaming_limit_row);
+    let transfer_limit_row = adw::SpinRow::builder()
+        .title("File Transfer Bandwidth Limit (Mbps)")
+        .subtitle("Separate cap for clipboard and file transfers; 0 means unlimited")
+        .adjustment(&gtk::Adjustment::new(
+            f64::from(state.borrow().sessions.transfer_limit_mbps()),
+            0.0,
+            10_000.0,
+            5.0,
+            25.0,
+            0.0,
+        ))
+        .build();
+    transfer_limit_row.connect_value_notify({
+        let state = Rc::clone(&state);
+        move |row| {
+            state
+                .borrow_mut()
+                .sessions
+                .set_transfer_limit_mbps(row.value().round() as u32);
+        }
+    });
+    display_group.add(&transfer_limit_row);
 
     // Inline radio rows (rather than a nested dropdown) so switching microphones is a
     // single click or keypress; the PipeWire source switches live.
@@ -2610,6 +2718,98 @@ fn ports_from_row(row: &adw::EntryRow) -> Result<Option<PortRange>, String> {
     })
 }
 
+const HOST_QUALITY_PRESETS: &[Option<u8>] = &[
+    None,
+    Some(60),
+    Some(70),
+    Some(75),
+    Some(80),
+    Some(85),
+    Some(90),
+    Some(95),
+];
+const HOST_QUALITY_LABELS: &[&str] = &["Use Default", "60", "70", "75", "80", "85", "90", "95"];
+
+const HOST_BW_PRESETS: &[Option<u32>] = &[
+    None,
+    Some(0),
+    Some(10),
+    Some(25),
+    Some(50),
+    Some(100),
+    Some(250),
+    Some(500),
+    Some(1000),
+];
+const HOST_BW_LABELS: &[&str] = &[
+    "Use Default",
+    "Unlimited",
+    "10 Mbps",
+    "25 Mbps",
+    "50 Mbps",
+    "100 Mbps",
+    "250 Mbps",
+    "500 Mbps",
+    "1000 Mbps",
+];
+
+fn format_resource_usage(usage: Option<oriel_proto::resources::ResourceUsage>) -> String {
+    let Some(u) = usage else {
+        return "—".to_string();
+    };
+    let ram_mb = u.ram_bytes as f64 / (1024.0 * 1024.0);
+    let gpu = match u.gpu_percent {
+        Some(p) => format!("{p:.0}%"),
+        None => "—".to_string(),
+    };
+    let vram = match u.vram_bytes {
+        Some(b) => format!("{:.0} MiB", b as f64 / (1024.0 * 1024.0)),
+        None => "—".to_string(),
+    };
+    format!(
+        "CPU {:.0}% · RAM {ram_mb:.0} MiB · GPU {gpu} · VRAM {vram}",
+        u.cpu_percent
+    )
+}
+
+fn host_quality_row(selected: Option<u8>) -> adw::ComboRow {
+    let idx = HOST_QUALITY_PRESETS
+        .iter()
+        .position(|v| *v == selected)
+        .unwrap_or(0);
+    adw::ComboRow::builder()
+        .title("Max Video Quality")
+        .model(&gtk::StringList::new(HOST_QUALITY_LABELS))
+        .selected(idx as u32)
+        .build()
+}
+
+fn host_bw_row(title: &str, selected: Option<u32>) -> adw::ComboRow {
+    let idx = HOST_BW_PRESETS
+        .iter()
+        .position(|v| *v == selected)
+        .unwrap_or(0);
+    adw::ComboRow::builder()
+        .title(title)
+        .model(&gtk::StringList::new(HOST_BW_LABELS))
+        .selected(idx as u32)
+        .build()
+}
+
+fn host_quality_from_row(row: &adw::ComboRow) -> Option<u8> {
+    HOST_QUALITY_PRESETS
+        .get(row.selected() as usize)
+        .copied()
+        .flatten()
+}
+
+fn host_bw_from_row(row: &adw::ComboRow) -> Option<u32> {
+    HOST_BW_PRESETS
+        .get(row.selected() as usize)
+        .copied()
+        .flatten()
+}
+
 fn host_scale_row(selected: Option<RenderScaleCap>) -> adw::ComboRow {
     adw::ComboRow::builder()
         .title("Render Scale Cap")
@@ -2663,6 +2863,9 @@ fn open_manage_connections_dialog(ctx: ManageCtx) {
         .title("Server Binary (optional)")
         .build();
     let add_scale = host_scale_row(None);
+    let add_quality = host_quality_row(None);
+    let add_stream_bw = host_bw_row("Streaming Bandwidth Limit", None);
+    let add_xfer_bw = host_bw_row("File Transfer Bandwidth Limit", None);
     let add_session = host_session_mode_row(SessionMode::Auto);
     let add_start_detached = host_start_detached_row(false);
     add_group.add(&add_label);
@@ -2670,6 +2873,9 @@ fn open_manage_connections_dialog(ctx: ManageCtx) {
     add_group.add(&add_port);
     add_group.add(&add_bin);
     add_group.add(&add_scale);
+    add_group.add(&add_quality);
+    add_group.add(&add_stream_bw);
+    add_group.add(&add_xfer_bw);
     add_group.add(&add_session);
     add_group.add(&add_start_detached);
 
@@ -2685,6 +2891,9 @@ fn open_manage_connections_dialog(ctx: ManageCtx) {
         let add_port = add_port.clone();
         let add_bin = add_bin.clone();
         let add_scale = add_scale.clone();
+        let add_quality = add_quality.clone();
+        let add_stream_bw = add_stream_bw.clone();
+        let add_xfer_bw = add_xfer_bw.clone();
         let add_session = add_session.clone();
         let add_start_detached = add_start_detached.clone();
         move || {
@@ -2707,6 +2916,9 @@ fn open_manage_connections_dialog(ctx: ManageCtx) {
                 ports,
                 audio_enabled: true,
                 max_scale: RenderScaleCap::option_from_index(add_scale.selected() as usize),
+                max_video_quality: host_quality_from_row(&add_quality),
+                streaming_limit_mbps: host_bw_from_row(&add_stream_bw),
+                transfer_limit_mbps: host_bw_from_row(&add_xfer_bw),
                 session_mode: SessionMode::from_index(add_session.selected() as usize),
                 start_detached: add_start_detached.is_active(),
             };
@@ -2806,6 +3018,9 @@ fn saved_connection_row(ctx: &ManageCtx, profile: &HostProfile) -> adw::Expander
         .show_apply_button(true)
         .build();
     let scale_row = host_scale_row(profile.max_scale);
+    let quality_row = host_quality_row(profile.max_video_quality);
+    let stream_bw_row = host_bw_row("Streaming Bandwidth Limit", profile.streaming_limit_mbps);
+    let xfer_bw_row = host_bw_row("File Transfer Bandwidth Limit", profile.transfer_limit_mbps);
     let session_row = host_session_mode_row(profile.session_mode);
     let start_detached_row = host_start_detached_row(profile.start_detached);
     expander.add_row(&label_row);
@@ -2813,6 +3028,9 @@ fn saved_connection_row(ctx: &ManageCtx, profile: &HostProfile) -> adw::Expander
     expander.add_row(&port);
     expander.add_row(&bin_row);
     expander.add_row(&scale_row);
+    expander.add_row(&quality_row);
+    expander.add_row(&stream_bw_row);
+    expander.add_row(&xfer_bw_row);
     expander.add_row(&session_row);
     expander.add_row(&start_detached_row);
 
@@ -2827,6 +3045,9 @@ fn saved_connection_row(ctx: &ManageCtx, profile: &HostProfile) -> adw::Expander
         let port = port.clone();
         let bin_row = bin_row.clone();
         let scale_row = scale_row.clone();
+        let quality_row = quality_row.clone();
+        let stream_bw_row = stream_bw_row.clone();
+        let xfer_bw_row = xfer_bw_row.clone();
         let session_row = session_row.clone();
         let start_detached_row = start_detached_row.clone();
         let current_target = Rc::clone(&current_target);
@@ -2846,6 +3067,9 @@ fn saved_connection_row(ctx: &ManageCtx, profile: &HostProfile) -> adw::Expander
             };
             profile.server_bin = optional_text(&bin_row);
             profile.max_scale = RenderScaleCap::option_from_index(scale_row.selected() as usize);
+            profile.max_video_quality = host_quality_from_row(&quality_row);
+            profile.streaming_limit_mbps = host_bw_from_row(&stream_bw_row);
+            profile.transfer_limit_mbps = host_bw_from_row(&xfer_bw_row);
             profile.session_mode = SessionMode::from_index(session_row.selected() as usize);
             profile.start_detached = start_detached_row.is_active();
             let (new_label, new_target) = (profile.label.clone(), profile.ssh_target.clone());

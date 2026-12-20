@@ -137,6 +137,15 @@ impl RenderScaleCap {
     }
 }
 
+fn default_max_video_quality() -> u8 {
+    90
+}
+
+/// Convert a bandwidth limit in megabits per second (`0` = unlimited) to bytes per second.
+pub fn mbps_to_bps(mbps: u32) -> u64 {
+    u64::from(mbps).saturating_mul(125_000)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClientSettings {
     #[serde(default)]
@@ -145,6 +154,15 @@ pub struct ClientSettings {
     /// display scale (e.g. 2x for a 120% display) before streaming them.
     #[serde(default = "default_true")]
     pub downscale_hidpi: bool,
+    /// Upper bound for adaptive video DCT quality (`22..=95`).
+    #[serde(default = "default_max_video_quality")]
+    pub max_video_quality: u8,
+    /// Streaming bandwidth limit in Mbps (`0` = unlimited).
+    #[serde(default)]
+    pub streaming_limit_mbps: u32,
+    /// Separate file-transfer bandwidth limit in Mbps (`0` = unlimited).
+    #[serde(default)]
+    pub transfer_limit_mbps: u32,
 }
 
 impl Default for ClientSettings {
@@ -152,7 +170,30 @@ impl Default for ClientSettings {
         Self {
             max_scale: RenderScaleCap::default(),
             downscale_hidpi: true,
+            max_video_quality: default_max_video_quality(),
+            streaming_limit_mbps: 0,
+            transfer_limit_mbps: 0,
         }
+    }
+}
+
+impl ClientSettings {
+    pub fn effective_stream_limits(&self, host: Option<&HostProfile>) -> oriel_proto::StreamLimits {
+        let max_q = host
+            .and_then(|h| h.max_video_quality)
+            .unwrap_or(self.max_video_quality);
+        let stream_mbps = host
+            .and_then(|h| h.streaming_limit_mbps)
+            .unwrap_or(self.streaming_limit_mbps);
+        let transfer_mbps = host
+            .and_then(|h| h.transfer_limit_mbps)
+            .unwrap_or(self.transfer_limit_mbps);
+        oriel_proto::StreamLimits {
+            max_video_quality: max_q,
+            streaming_bps: mbps_to_bps(stream_mbps),
+            transfer_bps: mbps_to_bps(transfer_mbps),
+        }
+        .sanitized()
     }
 }
 
@@ -170,6 +211,12 @@ pub struct HostProfile {
     pub audio_enabled: bool,
     #[serde(default)]
     pub max_scale: Option<RenderScaleCap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_video_quality: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streaming_limit_mbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_limit_mbps: Option<u32>,
     #[serde(default)]
     pub session_mode: SessionMode,
     /// When `true`, existing remote GUI windows start detached on connect until

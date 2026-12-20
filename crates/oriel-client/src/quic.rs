@@ -314,7 +314,11 @@ pub enum LauncherNetEvent {
         /// Windows and app audio streams receiving at least [`MIN_LISTED_RATE`], busiest
         /// first.
         sources: Vec<SourceRate>,
+        /// Client process CPU/RAM/GPU/VRAM usage sampled this tick.
+        client_usage: oriel_proto::resources::ResourceUsage,
     },
+    /// Server process CPU/RAM/GPU/VRAM usage pushed by `oriel-server`.
+    ServerResources(oriel_proto::resources::ResourceUsage),
     Disconnected(Option<String>),
     /// The server closed the session because another display client took it over.
     TakenOver,
@@ -500,6 +504,7 @@ fn spawn_stats_reporter(
         let mut prev_bytes = (start.udp_rx.bytes, start.udp_tx.bytes);
         let mut prev_moved = std::collections::HashMap::<u64, u64>::new();
         let mut prev_at = std::time::Instant::now();
+        let mut res_sampler = oriel_proto::resources::ResourceSampler::new();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         tick.tick().await;
@@ -554,6 +559,7 @@ fn spawn_stats_reporter(
             prev_source_bytes = totals.iter().map(|t| (t.source, t.bytes)).collect();
             sources.sort_by(|a, b| b.rate.cmp(&a.rate).then_with(|| a.name.cmp(&b.name)));
             sources.truncate(MAX_LISTED_SOURCES);
+            let client_usage = res_sampler.sample();
             let event = LauncherNetEvent::NetStats {
                 rtt_ms,
                 congested,
@@ -561,6 +567,7 @@ fn spawn_stats_reporter(
                 tx_rate,
                 transfers,
                 sources,
+                client_usage,
             };
             if tx.send(event).is_err() {
                 break;
@@ -719,7 +726,8 @@ pub async fn run_client(
         .and_then(|sock_path| spawn_pty_tunnel(&conn, sock_path));
 
     // Serves the server's reads of files this client put on the clipboard.
-    let xfer_task = crate::xfer::spawn_stream_acceptor(conn.clone());
+    let transfer_limiter = Arc::new(oriel_proto::rate_limit::RateLimiter::default());
+    let xfer_task = crate::xfer::spawn_stream_acceptor(conn.clone(), Arc::clone(&transfer_limiter));
 
     // Clipboard updates from the server, applied in order: a file offer takes a moment to
     // set up (the first one mounts the transfer filesystem), and text copied after it must
@@ -746,53 +754,59 @@ pub async fn run_client(
     // Task: forward local input/resize/close/theme/frame-ack messages to server control stream.
     let (ctrl_closed_tx, mut ctrl_closed_rx) = tokio::sync::oneshot::channel::<()>();
     let conn_id = conn.stable_id();
-    let writer_task = tokio::spawn(async move {
-        // Pause and resume requests for outgoing transfers (see `oriel_proto::transfers`),
-        // sent in the order they were queued.
-        let mut requests_queued = oriel_proto::transfers::peer_requests_queued();
-        let mut requests: std::collections::VecDeque<_> =
-            oriel_proto::transfers::take_peer_requests(conn_id).into();
-        loop {
-            if let Some(req) = requests.pop_front() {
-                let oriel_proto::transfers::PeerRequest {
-                    offer_id,
-                    path,
-                    paused,
-                } = req;
-                let msg = ControlMessage::PauseTransfer {
-                    offer_id,
-                    path,
-                    paused,
+    let writer_task = {
+        let transfer_limiter = Arc::clone(&transfer_limiter);
+        tokio::spawn(async move {
+            // Pause and resume requests for outgoing transfers (see `oriel_proto::transfers`),
+            // sent in the order they were queued.
+            let mut requests_queued = oriel_proto::transfers::peer_requests_queued();
+            let mut requests: std::collections::VecDeque<_> =
+                oriel_proto::transfers::take_peer_requests(conn_id).into();
+            loop {
+                if let Some(req) = requests.pop_front() {
+                    let oriel_proto::transfers::PeerRequest {
+                        offer_id,
+                        path,
+                        paused,
+                    } = req;
+                    let msg = ControlMessage::PauseTransfer {
+                        offer_id,
+                        path,
+                        paused,
+                    };
+                    if let Err(err) = write_control_message(&mut send, &msg).await {
+                        warn!(error = %err, "failed to send control message");
+                        break;
+                    }
+                    continue;
+                }
+                let msg = tokio::select! {
+                    m = ctrl_rx.recv() => match m {
+                        Some(m) => m,
+                        None => break,
+                    },
+                    Ok(()) = requests_queued.changed() => {
+                        requests.extend(oriel_proto::transfers::take_peer_requests(conn_id));
+                        continue;
+                    }
+                    Some(msg) = theme_rx.recv() => msg,
+                    Some(msg) = notify_reply_rx.recv() => msg,
+                    Some((window_id, pts_ns)) = frame_ack_rx.recv() => ControlMessage::FrameAck {
+                        window_id,
+                        pts_ns,
+                    },
                 };
+                if let ControlMessage::StreamLimits(limits) = &msg {
+                    transfer_limiter.set_rate_bps(limits.sanitized().transfer_bps);
+                }
                 if let Err(err) = write_control_message(&mut send, &msg).await {
                     warn!(error = %err, "failed to send control message");
                     break;
                 }
-                continue;
             }
-            let msg = tokio::select! {
-                m = ctrl_rx.recv() => match m {
-                    Some(m) => m,
-                    None => break,
-                },
-                Ok(()) = requests_queued.changed() => {
-                    requests.extend(oriel_proto::transfers::take_peer_requests(conn_id));
-                    continue;
-                }
-                Some(msg) = theme_rx.recv() => msg,
-                Some(msg) = notify_reply_rx.recv() => msg,
-                Some((window_id, pts_ns)) = frame_ack_rx.recv() => ControlMessage::FrameAck {
-                    window_id,
-                    pts_ns,
-                },
-            };
-            if let Err(err) = write_control_message(&mut send, &msg).await {
-                warn!(error = %err, "failed to send control message");
-                break;
-            }
-        }
-        let _ = ctrl_closed_tx.send(());
-    });
+            let _ = ctrl_closed_tx.send(());
+        })
+    };
 
     // On-demand host microphone capture: only opened when a remote app requests input audio.
     let mut active_mic: Option<(crate::audio::MicCaptureHandle, tokio::task::JoinHandle<()>)> =
@@ -1045,6 +1059,11 @@ pub async fn run_client(
                     popup_decoders.remove(&window_id);
                     traffic.window_closed(window_id);
                     let _ = ui_tx.send(ClientUiEvent::WindowClosed { window_id });
+                }
+                ControlMessage::ResourceUsage(usage) => {
+                    if let Some(tx) = &launcher_tx {
+                        let _ = tx.send(LauncherNetEvent::ServerResources(usage));
+                    }
                 }
                 ControlMessage::CursorUpdate {
                     window_id,

@@ -127,6 +127,10 @@ pub struct HostSession {
     pub transfers: Vec<TransferStatus>,
     /// Windows and app audio streams using the connection, busiest first.
     pub sources: Vec<SourceRate>,
+    /// Client process CPU/RAM/GPU/VRAM usage sampled every second.
+    pub client_usage: Option<oriel_proto::resources::ResourceUsage>,
+    /// Server process CPU/RAM/GPU/VRAM usage pushed every second.
+    pub server_usage: Option<oriel_proto::resources::ResourceUsage>,
     /// Current state of the host's `org.freedesktop.secrets` service, once reported.
     pub secrets_state: Option<SecretsServiceState>,
     /// Last error returned when starting/stopping the host's hosted secrets service.
@@ -227,6 +231,8 @@ impl HostSession {
         self.rates = None;
         self.transfers.clear();
         self.sources.clear();
+        self.client_usage = None;
+        self.server_usage = None;
         self.secrets_state = None;
         self.secrets_error = None;
     }
@@ -500,6 +506,18 @@ impl SessionManager {
         self.settings.downscale_hidpi
     }
 
+    pub fn max_video_quality(&self) -> u8 {
+        self.settings.max_video_quality.clamp(22, 95)
+    }
+
+    pub fn streaming_limit_mbps(&self) -> u32 {
+        self.settings.streaming_limit_mbps
+    }
+
+    pub fn transfer_limit_mbps(&self) -> u32 {
+        self.settings.transfer_limit_mbps
+    }
+
     fn effective_max_scale(&self, host_override: Option<RenderScaleCap>) -> RenderScaleCap {
         self.cli_max_scale
             .or(host_override)
@@ -608,6 +626,8 @@ impl SessionManager {
                 rates: None,
                 transfers: Vec::new(),
                 sources: Vec::new(),
+                client_usage: None,
+                server_usage: None,
                 secrets_state: None,
                 secrets_error: None,
                 auto_reconnect: is_auto_reconnect && prev_auto,
@@ -709,9 +729,13 @@ impl SessionManager {
             })
             .map_err(|err| format!("failed to spawn Wayland UI thread: {err}"))?;
 
+        let settings = self.settings.clone();
         let _ = ctrl_tx.send(ControlMessage::ServerDownscale {
-            enabled: self.settings.downscale_hidpi,
+            enabled: settings.downscale_hidpi,
         });
+        let _ = ctrl_tx.send(ControlMessage::StreamLimits(
+            settings.effective_stream_limits(host),
+        ));
         let _ = ctrl_tx.send(ControlMessage::ListApps);
         rt.spawn(forward_net_events(
             target.to_string(),
@@ -843,6 +867,7 @@ impl SessionManager {
                 tx_rate,
                 transfers,
                 sources,
+                client_usage,
             } => {
                 let changed = sess.rtt_ms != Some(rtt_ms)
                     || sess.congested != congested
@@ -850,12 +875,20 @@ impl SessionManager {
                 sess.rtt_ms = Some(rtt_ms);
                 sess.congested = congested;
                 sess.rates = Some((rx_rate, tx_rate));
-                let transfers_changed = sess.transfers != transfers || sess.sources != sources;
+                let transfers_changed = sess.transfers != transfers
+                    || sess.sources != sources
+                    || sess.client_usage != Some(client_usage);
                 sess.transfers = transfers;
                 sess.sources = sources;
+                sess.client_usage = Some(client_usage);
                 let status = Changes::STATUS.if_active(is_active && changed);
                 let transfers = Changes::TRANSFERS.if_active(is_active && transfers_changed);
                 status | transfers
+            }
+            LauncherNetEvent::ServerResources(usage) => {
+                let changed = sess.server_usage != Some(usage);
+                sess.server_usage = Some(usage);
+                Changes::TRANSFERS.if_active(is_active && changed)
             }
             LauncherNetEvent::SecretsStatus { state, error } => {
                 let changed =
@@ -1116,6 +1149,57 @@ impl SessionManager {
         }
     }
 
+    pub fn set_max_video_quality(&mut self, quality: u8) {
+        let q = quality.clamp(22, 95);
+        if self.settings.max_video_quality == q {
+            return;
+        }
+        self.settings.max_video_quality = q;
+        self.save_settings();
+        self.send_all_stream_limits();
+    }
+
+    pub fn set_streaming_limit_mbps(&mut self, mbps: u32) {
+        if self.settings.streaming_limit_mbps == mbps {
+            return;
+        }
+        self.settings.streaming_limit_mbps = mbps;
+        self.save_settings();
+        self.send_all_stream_limits();
+    }
+
+    pub fn set_transfer_limit_mbps(&mut self, mbps: u32) {
+        if self.settings.transfer_limit_mbps == mbps {
+            return;
+        }
+        self.settings.transfer_limit_mbps = mbps;
+        self.save_settings();
+        self.send_all_stream_limits();
+    }
+
+    fn send_stream_limits(&self, host: &HostProfile) {
+        if let Some(ctrl_tx) = self
+            .sessions
+            .get(&host.ssh_target)
+            .and_then(|s| s.ctrl_tx.as_ref())
+        {
+            let _ = ctrl_tx.send(ControlMessage::StreamLimits(
+                self.settings.effective_stream_limits(Some(host)),
+            ));
+        }
+    }
+
+    fn send_all_stream_limits(&self) {
+        for (target, sess) in &self.sessions {
+            if let Some(ctrl_tx) = &sess.ctrl_tx {
+                let host = self.hosts.iter().find(|h| &h.ssh_target == target);
+                let _ = ctrl_tx.send(ControlMessage::StreamLimits(
+                    self.settings.effective_stream_limits(host),
+                ));
+            }
+        }
+    }
+
     fn save_settings(&self) {
         if let Err(err) = (self.persistence.save_settings)(&self.settings) {
             tracing::warn!(error = %err, "failed to save client settings");
@@ -1184,6 +1268,7 @@ impl SessionManager {
             }
         } else if let Some(host) = self.host(&new_target) {
             self.send_max_scale(host);
+            self.send_stream_limits(host);
         }
         self.save_hosts();
         Ok(changes)
@@ -1386,6 +1471,9 @@ mod tests {
             ports: None,
             audio_enabled: true,
             max_scale: None,
+            max_video_quality: None,
+            streaming_limit_mbps: None,
+            transfer_limit_mbps: None,
             session_mode: Default::default(),
             start_detached: false,
         }
@@ -1779,6 +1867,7 @@ mod tests {
                 source(Source::Window(7), 7000),
                 source(Source::Audio(1), 1000),
             ],
+            client_usage: Default::default(),
         };
         let changes = mgr.handle_event(net("a@h", attempt, stats));
         assert!(changes.transfers);
@@ -1804,6 +1893,7 @@ mod tests {
             tx_rate: 0,
             transfers: Vec::new(),
             sources: Vec::new(),
+            client_usage: Default::default(),
         };
         assert_eq!(mgr.handle_event(net("b@h", attempt, stats)), Changes::NONE);
         let dc = LauncherNetEvent::Disconnected(None);

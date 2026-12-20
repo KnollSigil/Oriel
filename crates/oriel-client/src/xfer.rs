@@ -339,11 +339,15 @@ pub fn unmount_on_termination_signals() {
 }
 
 /// Serve the server's reads of files this client offered, until the connection closes.
-pub fn spawn_stream_acceptor(conn: quinn::Connection) -> tokio::task::JoinHandle<()> {
+pub fn spawn_stream_acceptor(
+    conn: quinn::Connection,
+    transfer_limiter: std::sync::Arc<oriel_proto::rate_limit::RateLimiter>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut streams = tokio::task::JoinSet::new();
         let conn_id = conn.stable_id();
         while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+            let transfer_limiter = std::sync::Arc::clone(&transfer_limiter);
             streams.spawn(async move {
                 match read_bidi_stream_header(&mut recv).await {
                     Ok(BidiStreamHeader::SelectionData { offer_id, mime }) => {
@@ -354,7 +358,14 @@ pub fn spawn_stream_acceptor(conn: quinn::Connection) -> tokio::task::JoinHandle
                         header @ (BidiStreamHeader::FileList { .. }
                         | BidiStreamHeader::FileRead { .. }),
                     ) => {
-                        oriel_proto::xfer::serve_request(&OWNER, conn_id, &header, &mut send).await;
+                        oriel_proto::xfer::serve_request(
+                            &OWNER,
+                            conn_id,
+                            &header,
+                            &mut send,
+                            Some(transfer_limiter.as_ref()),
+                        )
+                        .await;
                     }
                     Ok(other) => debug!(?other, "ignoring unexpected stream from server"),
                     Err(err) => warn!(error = %err, "failed to read stream header from server"),
