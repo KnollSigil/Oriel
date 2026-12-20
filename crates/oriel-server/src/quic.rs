@@ -3344,12 +3344,20 @@ async fn run_window_video_pipeline(
             .saturating_sub(prev_congestion_events);
         prev_lost_packets = path_stats.lost_packets;
         prev_congestion_events = path_stats.congestion_events;
+        let enc_stats = encoder
+            .as_ref()
+            .map(|e| e.last_frame_stats())
+            .unwrap_or_default();
         tracing::debug!(
             window_id,
             w = frame.width,
             h = frame.height,
             copy_rect = frame.had_copy_rect,
             dirty_tiles = frame.dirty_tiles,
+            gpu_tiles = enc_stats.gpu_tiles,
+            ext_tiles = enc_stats.extract_tiles,
+            part_tiles = enc_stats.partial_border_tiles,
+            settled_tiles = enc_stats.settled_tiles,
             ?damage_rects,
             refresh = do_idle_refresh,
             lossy = frame.used_lossy,

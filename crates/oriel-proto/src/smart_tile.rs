@@ -4323,6 +4323,42 @@ fn ycbcr420_to_bgra_tile_masked(
     }
 }
 
+/// Reusable plane buffers for `write_subblock_masked_dct_inter_tile` so border tiles
+/// avoid zero-initializing 192 KiB on the stack per tile.
+struct SubblockDctScratch {
+    cur_y: [i32; 64 * 64],
+    cur_cb: [i32; 32 * 32],
+    cur_cr: [i32; 32 * 32],
+    cur_a: [i32; 64 * 64],
+    ref_y: [i32; 64 * 64],
+    ref_cb: [i32; 32 * 32],
+    ref_cr: [i32; 32 * 32],
+    ref_a: [i32; 64 * 64],
+    recon_y: [i32; 64 * 64],
+    recon_cb: [i32; 32 * 32],
+    recon_cr: [i32; 32 * 32],
+    recon_a: [i32; 64 * 64],
+}
+
+impl SubblockDctScratch {
+    fn new() -> Self {
+        Self {
+            cur_y: [0; 64 * 64],
+            cur_cb: [0; 32 * 32],
+            cur_cr: [0; 32 * 32],
+            cur_a: [0; 64 * 64],
+            ref_y: [0; 64 * 64],
+            ref_cb: [0; 32 * 32],
+            ref_cr: [0; 32 * 32],
+            ref_a: [0; 64 * 64],
+            recon_y: [0; 64 * 64],
+            recon_cb: [0; 32 * 32],
+            recon_cr: [0; 32 * 32],
+            recon_a: [0; 64 * 64],
+        }
+    }
+}
+
 /// Encodes a partial video-border tile using `MODE_DCT_INTER | MODE_FLAG_SUBBLOCK_MASK`,
 /// updating `ref_bgra` only inside active `16x16` quadrants so adjacent static UI stays bit-exact.
 #[allow(clippy::too_many_arguments)]
@@ -5291,6 +5327,15 @@ pub struct SmartTilePacket {
     pub payload: Vec<u8>,
 }
 
+/// Per-frame diagnostic counters from the VRAM encode path (for server debug logs).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct EncodeFrameStats {
+    pub gpu_tiles: usize,
+    pub extract_tiles: usize,
+    pub partial_border_tiles: usize,
+    pub settled_tiles: usize,
+}
+
 /// Resize a tightly-packed `BGRA` framebuffer from `(old_w, old_h)` to `(new_w, new_h)` while
 /// preserving the 2D overlapping rectangle `(0..old_w.min(new_w), 0..old_h.min(new_h))` and
 /// zero-filling any newly exposed right/bottom strips.
@@ -5636,6 +5681,8 @@ pub struct SmartTileEncoder {
     spectral_pending: HashMap<usize, EncoderSpectralTile>,
     /// Deterministic 512-slot Persistent Tile Cache kept in lockstep with `SmartTileDecoder`.
     tile_cache: Box<TileRingCache>,
+    /// Diagnostic counters from the most recent VRAM encode pass.
+    last_stats: EncodeFrameStats,
     /// Optional deterministic clock for unit tests so unoptimized debug runs never expire
     /// `MOTION_WINDOW` / `FULL_SCREEN_VIDEO_WINDOW` / `SETTLED_REFINE_DELAY` under CPU load.
     #[cfg(test)]
@@ -5645,6 +5692,11 @@ pub struct SmartTileEncoder {
 impl SmartTileEncoder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Diagnostic counters recorded by the most recent VRAM encode call.
+    pub fn last_frame_stats(&self) -> EncodeFrameStats {
+        self.last_stats
     }
 
     #[inline]
@@ -6860,8 +6912,24 @@ impl SmartTileEncoder {
                 self.tiles[tidx].motion_streak >= MOTION_STREAK_THRESHOLD
             });
         let allow_single_frame_scaled = full_screen_video && !has_active_video_tiles;
-        let allow_single_frame_lossy = massive_motion && !has_active_video_tiles;
+        // Allow large bursts of newly-strong tiles (e.g. expanding/maximizing a video or a hard
+        // scene cut covering >= 64 fresh tiles) to enter lossy DCT immediately instead of dumping
+        // 1+ MB of CPU lossless readback tiles while another region of the video is already playing.
+        let new_strong_tiles = if has_active_video_tiles {
+            dirty_tiles
+                .iter()
+                .filter(|&&(_, _, _, _, _, _, tidx, sflags, _)| {
+                    self.tiles[tidx].motion_streak < MOTION_STREAK_THRESHOLD
+                        && (!cur_holds_prev_source || (sflags & vram::SCAN_FLAG_STRONG_MOTION) != 0)
+                })
+                .count()
+        } else {
+            0
+        };
+        let allow_single_frame_lossy =
+            massive_motion && (!has_active_video_tiles || new_strong_tiles >= 64);
         let mut num_settled_s1 = 0usize;
+        let mut num_settled_s2 = 0usize;
         if !is_keyframe {
             let (s1_refine, s2_refine) =
                 Self::settled_refine_candidates(&self.tiles, cols, rows, quality, now);
@@ -6883,9 +6951,11 @@ impl SmartTileEncoder {
                 let flags = scan_words_slice[tidx * 2];
                 let solid_px = scan_words_slice[tidx * 2 + 1];
                 dirty_tiles.push((tx, ty, x0, y0, tw, th, tidx, flags, solid_px));
+                num_settled_s2 += 1;
             }
         }
         let settled_s1_end = num_changed + num_settled_s1;
+        let settled_total = num_settled_s1 + num_settled_s2;
 
         let allow_aq = scale == 1 && !is_keyframe && quality < 82;
         let dirty_tile_count = dirty_tiles.len();
@@ -7010,6 +7080,10 @@ impl SmartTileEncoder {
             if !recon_scatter_rects.is_empty() {
                 vs.scatter_recon_tiles(&recon_scatter_rects, &recon_scatter_pixels);
             }
+            self.last_stats = EncodeFrameStats {
+                extract_tiles: dirty_tile_count,
+                ..EncodeFrameStats::default()
+            };
             let payload = compress_packet_adaptive(&self.scratch_packet, fast_used_lossy);
             return Ok(SmartTilePacket {
                 is_keyframe: false,
@@ -7023,6 +7097,7 @@ impl SmartTileEncoder {
         let mut cmds = Vec::with_capacity(dirty_tile_count);
         let mut num_lossy_opaque = 0usize;
         let mut num_extract = 0usize;
+        let mut num_partial_border = 0usize;
         let mut next_q_word_offset = 0u32;
         for (i, &(_tx, _ty, x0, y0, tw, th, tidx, sflags, _solid_px)) in
             dirty_tiles.iter().enumerate()
@@ -7139,8 +7214,27 @@ impl SmartTileEncoder {
             } else {
                 (1u16 << num_sbs) - 1
             };
-            let is_partial_border =
-                !is_keyframe && wants_lossy && sb_dirty_mask != 0 && sb_dirty_mask != all_sbs_mask;
+            // Only use the CPU 16x16 sub-block masked path when the tile could actually border
+            // non-video / static UI. Interior video tiles (all in-bounds cardinal neighbors actively
+            // streaming video) have no static UI to protect; keeping them on the GPU batch avoids
+            // massive VRAM->CPU readbacks, single-threaded Full-Res DCT spikes (40-65 ms), and
+            // Half-Res <-> Full-Res thrashing whenever one sub-block happens not to change.
+            let all_neighbors_active_video = self.tiles[tidx].motion_streak
+                >= MOTION_STREAK_THRESHOLD
+                && (_tx == 0 || self.tiles[tidx - 1].motion_streak >= MOTION_STREAK_THRESHOLD)
+                && (_tx + 1 == cols
+                    || self.tiles[tidx + 1].motion_streak >= MOTION_STREAK_THRESHOLD)
+                && (_ty == 0 || self.tiles[tidx - cols].motion_streak >= MOTION_STREAK_THRESHOLD)
+                && (_ty + 1 == rows
+                    || self.tiles[tidx + cols].motion_streak >= MOTION_STREAK_THRESHOLD);
+            let is_partial_border = !is_keyframe
+                && wants_lossy
+                && !all_neighbors_active_video
+                && sb_dirty_mask != 0
+                && sb_dirty_mask != all_sbs_mask;
+            if is_partial_border {
+                num_partial_border += 1;
+            }
             if i >= num_changed {
                 cflags |= vram::CMD_FLAG_NO_MV_SKIP;
             }
@@ -7204,6 +7298,7 @@ impl SmartTileEncoder {
                 let mut refine_ref_local: Vec<u8> = Vec::new();
                 let mut refine_samples = Vec::new();
                 let mut row_cache = RowColorCache::new();
+                let mut sb_scratch: Option<Box<SubblockDctScratch>> = None;
                 let resize_active = self.resizing;
 
                 for (cmd_idx, &(tx, ty, x0, y0, tw, th, tidx, sflags, solid_px)) in
@@ -7605,18 +7700,8 @@ impl SmartTileEncoder {
                             row_cache.advance_tile(tx as u32, ty as u32);
                             out_buf.extend_from_slice(&(tx as u16).to_le_bytes());
                             out_buf.extend_from_slice(&(ty as u16).to_le_bytes());
-                            let mut cur_y = [0i32; 64 * 64];
-                            let mut cur_cb = [0i32; 32 * 32];
-                            let mut cur_cr = [0i32; 32 * 32];
-                            let mut cur_a = [0i32; 64 * 64];
-                            let mut ref_y = [0i32; 64 * 64];
-                            let mut ref_cb = [0i32; 32 * 32];
-                            let mut ref_cr = [0i32; 32 * 32];
-                            let mut ref_a = [0i32; 64 * 64];
-                            let mut recon_y = [0i32; 64 * 64];
-                            let mut recon_cb = [0i32; 32 * 32];
-                            let mut recon_cr = [0i32; 32 * 32];
-                            let mut recon_a = [0i32; 64 * 64];
+                            let sb = sb_scratch
+                                .get_or_insert_with(|| Box::new(SubblockDctScratch::new()));
                             write_subblock_masked_dct_inter_tile(
                                 &mut ref_local,
                                 cur_tile,
@@ -7629,18 +7714,18 @@ impl SmartTileEncoder {
                                 eff_mask,
                                 &luma_q,
                                 &chroma_q,
-                                &mut cur_y,
-                                &mut cur_cb,
-                                &mut cur_cr,
-                                &mut cur_a,
-                                &mut ref_y,
-                                &mut ref_cb,
-                                &mut ref_cr,
-                                &mut ref_a,
-                                &mut recon_y,
-                                &mut recon_cb,
-                                &mut recon_cr,
-                                &mut recon_a,
+                                &mut sb.cur_y,
+                                &mut sb.cur_cb,
+                                &mut sb.cur_cr,
+                                &mut sb.cur_a,
+                                &mut sb.ref_y,
+                                &mut sb.ref_cb,
+                                &mut sb.ref_cr,
+                                &mut sb.ref_a,
+                                &mut sb.recon_y,
+                                &mut sb.recon_cb,
+                                &mut sb.recon_cr,
+                                &mut sb.recon_a,
                                 out_buf,
                             );
                             any_lossy = true;
@@ -7718,6 +7803,12 @@ impl SmartTileEncoder {
             self.scratch_packet[1] |= FLAG_PREV_REF;
         }
 
+        self.last_stats = EncodeFrameStats {
+            gpu_tiles: num_lossy_opaque,
+            extract_tiles: num_extract,
+            partial_border_tiles: num_partial_border,
+            settled_tiles: settled_total,
+        };
         let payload = compress_packet_adaptive(&self.scratch_packet, used_lossy);
         Ok(SmartTilePacket {
             is_keyframe,
@@ -22800,5 +22891,109 @@ mod tests {
         apply_cdef_band(&mut frame_st, w, h, cols, 0, rows, 0, &scales, base_pri, 5);
         apply_cdef_video_tiles(&mut frame_mt, w, h, cols, rows, &scales, 50);
         assert_eq!(frame_mt, frame_st, "multi-band CDEF must match single-band");
+    }
+
+    #[cfg(feature = "gpu-encoder")]
+    #[test]
+    fn interior_video_tiles_with_partial_subblocks_stay_on_gpu_batch() {
+        let Some(engine) = gpu::global_gpu_engine_arc() else {
+            return;
+        };
+        let w = 640u32;
+        let h = 448u32;
+        let cols = (w / TILE_SIZE) as usize;
+        let rows = (h / TILE_SIZE) as usize;
+        let total_tiles = cols * rows;
+        let make_frame = |phase: u32, freeze_tl_quad: bool| -> Vec<u8> {
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let ly = y % TILE_SIZE;
+                    let lx = x % TILE_SIZE;
+                    let eff_phase = if freeze_tl_quad && lx < 16 && ly < 16 {
+                        phase.saturating_sub(1)
+                    } else {
+                        phase
+                    };
+                    let off = ((y * w + x) * 4) as usize;
+                    buf[off] = ((x * 3 + eff_phase * 29 + y) % 256) as u8;
+                    buf[off + 1] = ((y * 5 + eff_phase * 17) % 256) as u8;
+                    buf[off + 2] = (((x ^ y) * 7 + eff_phase * 23) % 256) as u8;
+                    buf[off + 3] = 255;
+                }
+            }
+            buf
+        };
+        let upload = |bgra: &[u8]| -> vram::GpuTextureFrame {
+            let tex = engine.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("partial_subblock_test"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            engine.queue().write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bgra,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            vram::GpuTextureFrame {
+                engine: engine.clone(),
+                texture: tex,
+                view,
+                crop_x: 0,
+                crop_y: 0,
+                width: w,
+                height: h,
+                rb_swizzle: false,
+                external_memory: false,
+            }
+        };
+
+        let mut enc = SmartTileEncoder::new();
+        let mut dec = SmartTileDecoder::new();
+        let t0 = Instant::now();
+        for i in 0..5u32 {
+            enc.test_clock = Some(t0 + Duration::from_millis(i as u64 * 16));
+            let freeze_tl = i == 4;
+            let px = make_frame(i + 1, freeze_tl);
+            let gf = upload(&px);
+            let pkt = enc.encode_gpu_texture(&gf, 50).unwrap();
+            let _ = dec.decode(w, h, &pkt.payload).unwrap();
+        }
+        let st = enc.last_frame_stats();
+        assert_eq!(
+            st.partial_border_tiles, 0,
+            "interior video tiles with one unchanged 16x16 quadrant must stay on GPU batch: {st:?}"
+        );
+        assert_eq!(st.extract_tiles, 0, "no CPU tile extract expected: {st:?}");
+        assert_eq!(
+            st.gpu_tiles, total_tiles,
+            "all tiles should use GPU batch: {st:?}"
+        );
     }
 }

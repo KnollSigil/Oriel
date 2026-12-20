@@ -124,6 +124,13 @@ impl WindowVideoEncoder {
         }
     }
 
+    pub fn last_frame_stats(&self) -> oriel_proto::smart_tile::EncodeFrameStats {
+        match self {
+            Self::Lz4Delta(_) => Default::default(),
+            Self::SmartTile(enc) => enc.last_frame_stats(),
+        }
+    }
+
     pub fn has_pending_lossless_refresh(&self) -> bool {
         match self {
             Self::Lz4Delta(_) => false,
