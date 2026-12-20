@@ -15773,83 +15773,44 @@ fn apply_obmc_video_seams(
     }
     let stride = w * 4;
     // Cosine-tapered OBMC neighbor weights (out of 16): d=0 -> 6/16, d=1 -> 4/16, d=2 -> 2/16, d=3 -> 1/16.
+    // Use rounded single-tap motion lookup (instead of 4-tap bilinear) for the display-only feather
+    // so cache misses across `prev_bgra` drop ~4x and avoid 6-8 ms decode spikes at Q <= 72.
     const WEIGHTS: [i32; 4] = [6, 4, 2, 1];
-    let blend_pixel = |dst: &mut [u8], px: usize, py: usize, mv: (i8, i8), weight: i32| {
-        let sx_h = (px as i32) * 2 - mv.0 as i32;
-        let sy_h = (py as i32) * 2 - mv.1 as i32;
-        if sx_h < 0 || sy_h < 0 {
-            return;
-        }
-        let sx = (sx_h as usize) >> 1;
-        let sy = (sy_h as usize) >> 1;
-        let hx = (sx_h as usize) & 1;
-        let hy = (sy_h as usize) & 1;
-        if sx + hx >= w || sy + hy >= h {
-            return;
-        }
-        let d_off = py * stride + px * 4;
-        if dst[d_off + 3] < 255 {
-            return;
-        }
-        let p00 = sy * stride + sx * 4;
-        let (pb, pg, pr, pa) = if hx == 0 && hy == 0 {
-            (
-                prev_bgra[p00] as i32,
-                prev_bgra[p00 + 1] as i32,
-                prev_bgra[p00 + 2] as i32,
-                prev_bgra[p00 + 3],
-            )
-        } else {
-            let p01 = sy * stride + (sx + hx) * 4;
-            let p10 = (sy + hy) * stride + sx * 4;
-            let p11 = (sy + hy) * stride + (sx + hx) * 4;
-            let min_a = prev_bgra[p00 + 3]
-                .min(prev_bgra[p01 + 3])
-                .min(prev_bgra[p10 + 3])
-                .min(prev_bgra[p11 + 3]);
-            (
-                (prev_bgra[p00] as i32
-                    + prev_bgra[p01] as i32
-                    + prev_bgra[p10] as i32
-                    + prev_bgra[p11] as i32
-                    + 2)
-                    >> 2,
-                (prev_bgra[p00 + 1] as i32
-                    + prev_bgra[p01 + 1] as i32
-                    + prev_bgra[p10 + 1] as i32
-                    + prev_bgra[p11 + 1] as i32
-                    + 2)
-                    >> 2,
-                (prev_bgra[p00 + 2] as i32
-                    + prev_bgra[p01 + 2] as i32
-                    + prev_bgra[p10 + 2] as i32
-                    + prev_bgra[p11 + 2] as i32
-                    + 2)
-                    >> 2,
-                min_a,
-            )
+    let blend_pixel =
+        |dst: &mut [u8], px: usize, py: usize, dx_px: i32, dy_px: i32, weight: i32| {
+            let sx = px as i32 - dx_px;
+            let sy = py as i32 - dy_px;
+            if sx < 0 || sy < 0 || sx >= w as i32 || sy >= h as i32 {
+                return;
+            }
+            let d_off = py * stride + px * 4;
+            if dst[d_off + 3] < 255 {
+                return;
+            }
+            let p00 = sy as usize * stride + sx as usize * 4;
+            if prev_bgra[p00 + 3] < 255 {
+                return;
+            }
+            let pb = prev_bgra[p00] as i32;
+            let pg = prev_bgra[p00 + 1] as i32;
+            let pr = prev_bgra[p00 + 2] as i32;
+            let db = (dst[d_off] as i32 - pb).abs();
+            let dg = (dst[d_off + 1] as i32 - pg).abs();
+            let dr = (dst[d_off + 2] as i32 - pr).abs();
+            if db.max(dg).max(dr) >= 36 {
+                return;
+            }
+            let w_own = 16 - weight;
+            dst[d_off] = ((dst[d_off] as i32 * w_own + pb * weight + 8) >> 4) as u8;
+            dst[d_off + 1] = ((dst[d_off + 1] as i32 * w_own + pg * weight + 8) >> 4) as u8;
+            dst[d_off + 2] = ((dst[d_off + 2] as i32 * w_own + pr * weight + 8) >> 4) as u8;
         };
-        if pa < 255 {
-            return;
-        }
-        let db = (dst[d_off] as i32 - pb).abs();
-        let dg = (dst[d_off + 1] as i32 - pg).abs();
-        let dr = (dst[d_off + 2] as i32 - pr).abs();
-        if db.max(dg).max(dr) >= 36 {
-            return;
-        }
-        let w_own = 16 - weight;
-        dst[d_off] = ((dst[d_off] as i32 * w_own + pb * weight + 8) >> 4).clamp(0, 255) as u8;
-        dst[d_off + 1] =
-            ((dst[d_off + 1] as i32 * w_own + pg * weight + 8) >> 4).clamp(0, 255) as u8;
-        dst[d_off + 2] =
-            ((dst[d_off + 2] as i32 * w_own + pr * weight + 8) >> 4).clamp(0, 255) as u8;
-    };
 
     // 1. Vertical 64x64 seams (`x = tx * 64`): top half uses [TR vs TL], bottom half uses [BR vs BL].
     for ty in 0..rows {
         let y0 = ty * TILE_SIZE as usize;
         let y1 = (y0 + TILE_SIZE as usize).min(h);
+        let y_mid = (y0 + 32).min(y1);
         for tx in 1..cols {
             let l_idx = ty * cols + (tx - 1);
             let r_idx = ty * cols + tx;
@@ -15857,19 +15818,27 @@ fn apply_obmc_video_seams(
                 continue;
             }
             let x = tx * TILE_SIZE as usize;
-            for y in y0..y1 {
-                let is_bottom = (y - y0) >= 32;
-                let mv_l = local_mvs[l_idx][if is_bottom { 3 } else { 1 }];
-                let mv_r = local_mvs[r_idx][if is_bottom { 2 } else { 0 }];
+            let right_w = (w - x).min(WEIGHTS.len());
+            let left_w = x.min(WEIGHTS.len());
+            for (ys, ye, slot_l, slot_r) in [(y0, y_mid, 1, 0), (y_mid, y1, 3, 2)] {
+                if ys >= ye {
+                    continue;
+                }
+                let mv_l = local_mvs[l_idx][slot_l];
+                let mv_r = local_mvs[r_idx][slot_r];
                 if mv_l == mv_r {
                     continue;
                 }
-                for (d, &wt) in WEIGHTS.iter().enumerate() {
-                    if x + d < w {
-                        blend_pixel(bgra, x + d, y, mv_l, wt);
+                let l_dx = (mv_l.0 as i32 + 1) >> 1;
+                let l_dy = (mv_l.1 as i32 + 1) >> 1;
+                let r_dx = (mv_r.0 as i32 + 1) >> 1;
+                let r_dy = (mv_r.1 as i32 + 1) >> 1;
+                for y in ys..ye {
+                    for (d, &wt) in WEIGHTS[..right_w].iter().enumerate() {
+                        blend_pixel(bgra, x + d, y, l_dx, l_dy, wt);
                     }
-                    if x > d {
-                        blend_pixel(bgra, x - 1 - d, y, mv_r, wt);
+                    for (d, &wt) in WEIGHTS[..left_w].iter().enumerate() {
+                        blend_pixel(bgra, x - 1 - d, y, r_dx, r_dy, wt);
                     }
                 }
             }
@@ -15879,6 +15848,8 @@ fn apply_obmc_video_seams(
     // 2. Horizontal 64x64 seams (`y = ty * 64`): left half uses [BL vs TL], right half uses [BR vs TR].
     for ty in 1..rows {
         let y = ty * TILE_SIZE as usize;
+        let bot_h = (h - y).min(WEIGHTS.len());
+        let top_h = y.min(WEIGHTS.len());
         for tx in 0..cols {
             let t_idx = (ty - 1) * cols + tx;
             let b_idx = ty * cols + tx;
@@ -15887,19 +15858,28 @@ fn apply_obmc_video_seams(
             }
             let x0 = tx * TILE_SIZE as usize;
             let x1 = (x0 + TILE_SIZE as usize).min(w);
-            for x in x0..x1 {
-                let is_right = (x - x0) >= 32;
-                let mv_t = local_mvs[t_idx][if is_right { 3 } else { 2 }];
-                let mv_b = local_mvs[b_idx][if is_right { 1 } else { 0 }];
+            let x_mid = (x0 + 32).min(x1);
+            for (xs, xe, slot_t, slot_b) in [(x0, x_mid, 2, 0), (x_mid, x1, 3, 1)] {
+                if xs >= xe {
+                    continue;
+                }
+                let mv_t = local_mvs[t_idx][slot_t];
+                let mv_b = local_mvs[b_idx][slot_b];
                 if mv_t == mv_b {
                     continue;
                 }
-                for (d, &wt) in WEIGHTS.iter().enumerate() {
-                    if y + d < h {
-                        blend_pixel(bgra, x, y + d, mv_t, wt);
+                let t_dx = (mv_t.0 as i32 + 1) >> 1;
+                let t_dy = (mv_t.1 as i32 + 1) >> 1;
+                let b_dx = (mv_b.0 as i32 + 1) >> 1;
+                let b_dy = (mv_b.1 as i32 + 1) >> 1;
+                for (d, &wt) in WEIGHTS[..bot_h].iter().enumerate() {
+                    for x in xs..xe {
+                        blend_pixel(bgra, x, y + d, t_dx, t_dy, wt);
                     }
-                    if y > d {
-                        blend_pixel(bgra, x, y - 1 - d, mv_b, wt);
+                }
+                for (d, &wt) in WEIGHTS[..top_h].iter().enumerate() {
+                    for x in xs..xe {
+                        blend_pixel(bgra, x, y - 1 - d, b_dx, b_dy, wt);
                     }
                 }
             }
