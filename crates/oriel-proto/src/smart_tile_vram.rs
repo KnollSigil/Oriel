@@ -1151,14 +1151,14 @@ const BASE_LUMA_Q: array<u32, 64> = array<u32, 64>(
 );
 
 const BASE_CHROMA_Q: array<u32, 64> = array<u32, 64>(
-    17u, 18u, 24u, 47u, 99u, 99u, 99u, 99u,
-    18u, 21u, 26u, 66u, 99u, 99u, 99u, 99u,
-    24u, 26u, 56u, 99u, 99u, 99u, 99u, 99u,
-    47u, 66u, 99u, 99u, 99u, 99u, 99u, 99u,
-    99u, 99u, 99u, 99u, 99u, 99u, 99u, 99u,
-    99u, 99u, 99u, 99u, 99u, 99u, 99u, 99u,
-    99u, 99u, 99u, 99u, 99u, 99u, 99u, 99u,
-    99u, 99u, 99u, 99u, 99u, 99u, 99u, 99u,
+    16u, 16u, 20u, 28u, 36u, 44u, 52u, 56u,
+    16u, 18u, 22u, 32u, 40u, 48u, 56u, 60u,
+    20u, 22u, 28u, 38u, 46u, 54u, 60u, 64u,
+    28u, 32u, 38u, 46u, 54u, 60u, 64u, 68u,
+    36u, 40u, 46u, 54u, 60u, 64u, 68u, 72u,
+    44u, 48u, 54u, 60u, 64u, 68u, 72u, 74u,
+    52u, 56u, 60u, 64u, 68u, 72u, 74u, 76u,
+    56u, 60u, 64u, 68u, 72u, 74u, 76u, 78u,
 );
 
 fn aq_quant_step(is_y: bool, k: u32, q_scale: u32) -> i32 {
@@ -1584,7 +1584,12 @@ fn encode_vram_tiles_batch(
                     aq_quant_step(is_y, k1, aq_q_scale),
                     use_aq_table,
                 );
-                let dz = is_inter && !is_scc_dct;
+                let q0_plane = select(
+                    select(vget_chroma_q(0u), vget_luma_q(0u), is_y),
+                    aq_quant_step(is_y, 0u, aq_q_scale),
+                    use_aq_table,
+                );
+                let dz = is_inter && !is_scc_dct && q0_plane >= 7;
                 let q0 = select(quantize_div(vwg_multi_blk[e0], q0_step), quantize_div_deadzone(vwg_multi_blk[e0], q0_step), dz && k0 > 0u);
                 let q1 = select(quantize_div(vwg_multi_blk[e1], q1_step), quantize_div_deadzone(vwg_multi_blk[e1], q1_step), dz);
                 let packed = (u32(q0) & 0xFFFFu) | ((u32(q1) & 0xFFFFu) << 16u);

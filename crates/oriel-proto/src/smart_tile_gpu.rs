@@ -657,7 +657,8 @@ fn encode_fullres_tiles_batch(
                 let e1 = e0 + 1u;
                 let q0_step = select(get_chroma_q(k0), get_luma_q(k0), is_y);
                 let q1_step = select(get_chroma_q(k1), get_luma_q(k1), is_y);
-                let dz = is_inter && !is_scc_dct;
+                let q0_plane = select(get_chroma_q(0u), get_luma_q(0u), is_y);
+                let dz = is_inter && !is_scc_dct && q0_plane >= 7;
                 let q0 = select(quantize_div(wg_multi_blk[e0], q0_step), quantize_div_deadzone(wg_multi_blk[e0], q0_step), dz && k0 > 0u);
                 let q1 = select(quantize_div(wg_multi_blk[e1], q1_step), quantize_div_deadzone(wg_multi_blk[e1], q1_step), dz);
                 let packed = (u32(q0) & 0xFFFFu) | ((u32(q1) & 0xFFFFu) << 16u);

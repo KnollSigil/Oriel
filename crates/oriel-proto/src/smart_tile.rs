@@ -476,11 +476,12 @@ const BASE_LUMA_QUANT: [u32; 64] = [
     92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
 ];
 
-/// Standard JPEG Annex K chrominance quantization matrix (Q=50 baseline).
+/// Softer chrominance quantization matrix (caps high-frequency rolloff below JPEG Annex K's
+/// `99` wall to reduce sub-tile color blocking at high quality). Must match `smart_tile_vram.rs`.
 const BASE_CHROMA_QUANT: [u32; 64] = [
-    17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99, 99,
-    47, 66, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
-    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+    16, 16, 20, 28, 36, 44, 52, 56, 16, 18, 22, 32, 40, 48, 56, 60, 20, 22, 28, 38, 46, 54, 60, 64,
+    28, 32, 38, 46, 54, 60, 64, 68, 36, 40, 46, 54, 60, 64, 68, 72, 44, 48, 54, 60, 64, 68, 72, 74,
+    52, 56, 60, 64, 68, 72, 74, 76, 56, 60, 64, 68, 72, 74, 76, 78,
 ];
 
 fn build_quant_table(base: &[u32; 64], quality: u8) -> [i32; 64] {
@@ -1757,7 +1758,7 @@ fn encode_and_reconstruct_plane_tx16(
                 for c in 0..16 {
                     let k = r * 16 + c;
                     let step = quant8[(r >> 1) * 8 + (c >> 1)];
-                    let qv = if is_true_inter && k > 0 {
+                    let qv = if is_true_inter && quant8[0] >= 7 && k > 0 {
                         quantize_div_deadzone(dct[k], step)
                     } else {
                         quantize_div(dct[k], step)
@@ -2281,7 +2282,7 @@ fn encode_and_reconstruct_plane_adst(
             let mut dequant = [0i32; 64];
             for k in 0..64 {
                 let step = quant8[k];
-                let qv = if is_true_inter && k > 0 {
+                let qv = if is_true_inter && quant8[0] >= 7 && k > 0 {
                     quantize_div_deadzone(tr[k], step)
                 } else {
                     quantize_div(tr[k], step)
@@ -2513,7 +2514,7 @@ fn encode_and_reconstruct_plane_rect(
                     } else {
                         quant8[(r >> 1) * 8 + c]
                     };
-                    let qv = if is_true_inter && k > 0 {
+                    let qv = if is_true_inter && quant8[0] >= 7 && k > 0 {
                         quantize_div_deadzone(dct[k], step)
                     } else {
                         quantize_div(dct[k], step)
@@ -3031,7 +3032,7 @@ fn encode_and_reconstruct_plane_ext(
     };
     let ref_plane = eff_ref;
     let is_true_inter = ref_plane.is_some() && planar_corners.is_none();
-    let use_deadzone = is_true_inter && apply_loop_filter;
+    let use_deadzone = is_true_inter && apply_loop_filter && quant[0] >= 7;
     let noise_gate = if use_deadzone && quant[0] >= 18 {
         2
     } else if use_deadzone && quant[0] >= 10 {
@@ -4158,7 +4159,11 @@ fn encode_and_reconstruct_plane_masked(
             dequant[0] = q0 * quant[0];
             let mut has_ac = false;
             for i in 1..64 {
-                let qv = quantize_div_deadzone(dct[i], quant[i]);
+                let qv = if quant[0] >= 7 {
+                    quantize_div_deadzone(dct[i], quant[i])
+                } else {
+                    quantize_div(dct[i], quant[i])
+                };
                 q_blk[i] = qv;
                 if qv != 0 {
                     has_ac = true;
@@ -5997,9 +6002,7 @@ impl SmartTileEncoder {
                 self.no_scroll_streak + 1
             };
         }
-        // While real video (>= 4 active video tiles) is playing without a global scroll,
-        // skip subtle +/-1..5 ambient-glow ticks on non-video lossless tiles instead of
-        // encoding 100+ lossless tiles (150-400 KB/frame) on every 30 FPS video frame.
+        // Count active video tiles (used to distinguish single-frame bursts from continuous video).
         let active_video_count = if !is_keyframe {
             dirty_tiles
                 .iter()
@@ -6010,20 +6013,15 @@ impl SmartTileEncoder {
         } else {
             0
         };
-        if active_video_count >= 4 && frame_mv.is_none() {
-            dirty_tiles.retain(|&(_, _, _, _, _, _, tidx)| {
-                tile_strong[tidx]
-                    || self.tiles[tidx].is_dct()
-                    || self.tiles[tidx].motion_streak >= MOTION_STREAK_THRESHOLD
-            });
-        }
         // Large motion/scroll/video updates immediately enter fast progressive lossy mode.
         let massive_motion = !is_keyframe && dirty_tiles.len() >= (total_tiles / 12).clamp(12, 48);
+        let is_single_frame_burst = active_video_count * 2 < dirty_tiles.len();
         // Cap single-frame burst DCT quality at Q64 when >= 120 tiles change at once
         // (e.g. scrolling a fully lossless photo page or starting a large video after idle)
         // so Frame 1 is ~2.5x smaller and never starves priority-100 audio; idle refinement
-        // restores bit-exact lossless 35-120ms later once motion stops.
-        let quality = if massive_motion && dirty_tiles.len() >= 120 {
+        // restores bit-exact lossless 35-120ms later once motion stops. Never cap sustained
+        // video frames, or large HiDPI videos get permanently forced into Half-Res at Q64.
+        let quality = if massive_motion && dirty_tiles.len() >= 120 && is_single_frame_burst {
             quality.min(64)
         } else {
             quality
@@ -6051,12 +6049,16 @@ impl SmartTileEncoder {
 
         // Congestion-driven half-res (with 2-frame motion hysteresis): keep uncongested scrolling
         // and one-shot UI tab/page switches at crisp full-res, and drop to half-res on sustained
-        // full-screen HiDPI video (>= 2 frames), active resizes, or moderate congestion (`quality <= 56`).
+        // full-screen HiDPI video (>= 2 frames) when congested (`quality <= 68`), active resizes,
+        // or moderate congestion (`quality <= 56`). Allow exiting back to full-res at `quality >= 74`
+        // once bandwidth headroom returns even while full-screen video continues playing.
         if !is_hidpi || !allow_scaled_dct {
             self.in_half_res = false;
         } else if quality <= 56 || (sustained_full_screen_lossy && quality <= 68) {
             self.in_half_res = true;
-        } else if quality >= 68 && !sustained_full_screen_lossy {
+        } else if (quality >= 74 && !self.resizing && !lossy_keyframe)
+            || (quality >= 68 && !sustained_full_screen_lossy)
+        {
             self.in_half_res = false;
         }
         let prefer_half_res = self.in_half_res;
@@ -6079,7 +6081,8 @@ impl SmartTileEncoder {
         for &(_, _, _, _, _, _, tidx) in &dirty_tiles {
             self.spectral_pending.remove(&tidx);
         }
-        let allow_spectral = quality < 82 && dirty_tile_count >= SPECTRAL_BURST_MIN_TILES;
+        let allow_spectral =
+            is_single_frame_burst && quality < 82 && dirty_tile_count >= SPECTRAL_BURST_MIN_TILES;
         let allow_aq = !is_keyframe
             && !prefer_half_res
             && !prefer_quarter_res
@@ -6198,6 +6201,7 @@ impl SmartTileEncoder {
             && !is_keyframe
             && !any_cache_hit
             && !allow_spectral
+            && !allow_aq
             && !allow_chroma_444
             && !prefer_half_res
             && !prefer_quarter_res
@@ -6233,6 +6237,7 @@ impl SmartTileEncoder {
         #[cfg(feature = "gpu-encoder")]
         let gpu_batch_window = !is_keyframe
             && !allow_spectral
+            && !allow_aq
             && !allow_chroma_444
             && !prefer_half_res
             && !prefer_quarter_res
@@ -6789,9 +6794,7 @@ impl SmartTileEncoder {
                 self.no_scroll_streak + 1
             };
         }
-        // While real video (>= 4 active video tiles) is playing without a global scroll,
-        // skip subtle +/-1..5 ambient-glow ticks on non-video lossless tiles instead of
-        // extracting and encoding 100+ lossless tiles (150-400 KB/frame) on every video frame.
+        // Count active video tiles (used to distinguish single-frame bursts from continuous video).
         let active_video_count = if !is_keyframe {
             dirty_tiles
                 .iter()
@@ -6802,22 +6805,15 @@ impl SmartTileEncoder {
         } else {
             0
         };
-        if active_video_count >= 4 && frame_mv.is_none() {
-            dirty_tiles.retain(|&(_, _, _, _, _, _, tidx, flags, _)| {
-                let is_strong = (flags & vram::SCAN_FLAG_STRONG_MOTION) != 0;
-                let is_solid = (flags & vram::SCAN_FLAG_SOLID) != 0;
-                let in_video = self.tiles[tidx].is_dct()
-                    || self.tiles[tidx].motion_streak >= MOTION_STREAK_THRESHOLD;
-                is_strong || is_solid || in_video
-            });
-        }
 
         let massive_motion = !is_keyframe && dirty_tiles.len() >= (total_tiles / 12).clamp(12, 48);
+        let is_single_frame_burst = active_video_count * 2 < dirty_tiles.len();
         // Cap single-frame burst DCT quality at Q64 when >= 120 tiles change at once
         // (e.g. scrolling a fully lossless photo page or starting a large video after idle)
         // so Frame 1 is ~2.5x smaller and never starves priority-100 audio; idle refinement
-        // restores bit-exact lossless 35-120ms later once motion stops.
-        let quality = if massive_motion && dirty_tiles.len() >= 120 {
+        // restores bit-exact lossless 35-120ms later once motion stops. Never cap sustained
+        // video frames, or large HiDPI videos get permanently forced into Half-Res at Q64.
+        let quality = if massive_motion && dirty_tiles.len() >= 120 && is_single_frame_burst {
             quality.min(64)
         } else {
             quality
@@ -6847,7 +6843,9 @@ impl SmartTileEncoder {
             self.in_half_res = false;
         } else if quality <= 56 || (sustained_full_screen_lossy && quality <= 68) {
             self.in_half_res = true;
-        } else if quality >= 68 && !sustained_full_screen_lossy {
+        } else if (quality >= 74 && !self.resizing && !lossy_keyframe)
+            || (quality >= 68 && !sustained_full_screen_lossy)
+        {
             self.in_half_res = false;
         }
         let prefer_half_res = self.in_half_res;
@@ -7195,7 +7193,8 @@ impl SmartTileEncoder {
             });
         }
 
-        let allow_spectral = quality < 82 && num_changed >= SPECTRAL_BURST_MIN_TILES;
+        let allow_spectral =
+            is_single_frame_burst && quality < 82 && num_changed >= SPECTRAL_BURST_MIN_TILES;
         let mut alpha_scatter_rects: Vec<vram::TileRect> = Vec::new();
         let mut alpha_scatter_pixels: Vec<u8> = Vec::new();
         let tiles_slice = &mut self.tiles;
@@ -8752,8 +8751,13 @@ fn encode_tiles_with_gpu(
             && quality > 28
             && (items.len() <= 64 || frame_mv.is_some())
             && (tiles[tidx].motion_streak < MOTION_STREAK_THRESHOLD || frame_mv.is_some());
-        let is_strong_tile = prev_src_full
-            .is_none_or(|ps| tile_has_strong_motion(ps, cur_bgra, fb_w, x0, y0, tw, th));
+        let strong_cmp_base: &[u8] = if tiles[tidx].is_lossy() {
+            prev_src_full.unwrap_or(&*ref_bgra)
+        } else {
+            &*ref_bgra
+        };
+        let is_strong_tile =
+            tile_has_strong_motion(strong_cmp_base, cur_bgra, fb_w, x0, y0, tw, th);
         let wants_lossy = !is_solid
             && !scc_exempt_lossy
             && (tiles[tidx].motion_streak >= MOTION_STREAK_THRESHOLD
@@ -19892,6 +19896,166 @@ mod tests {
     }
 
     #[test]
+    fn large_uncongested_video_stays_full_res_and_recovers_from_half_res() {
+        let w = 1600u32;
+        let h = 1024u32; // 25x16 = 400 tiles (>= 120, is_hidpi = true)
+        let make_frame = |phase: u32| -> Vec<u8> {
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            let p = phase as f64;
+            let freq_y = 0.011 + p * 0.008;
+            let freq_x = 0.007 + p * 0.006;
+            for y in 0..h {
+                let fy = y as f64;
+                let row_env = 128.0 + 90.0 * (fy * freq_y + p * 1.9).sin();
+                for x in 0..w {
+                    let fx = x as f64;
+                    let col_env = 128.0 + 90.0 * (fx * freq_x + p * 2.3).cos();
+                    let tex = (((x.wrapping_mul(17) ^ y.wrapping_mul(29) ^ phase.wrapping_mul(53))
+                        & 0x1F) as f64)
+                        - 16.0;
+                    let i = ((y * w + x) * 4) as usize;
+                    buf[i] = (row_env * 0.6 + col_env * 0.4 + tex).clamp(4.0, 250.0) as u8;
+                    buf[i + 1] = (row_env * 0.35 + col_env * 0.65 - tex).clamp(4.0, 250.0) as u8;
+                    buf[i + 2] =
+                        (128.0 + 80.0 * ((fx * 0.013 - fy * 0.009) * (1.0 + p * 0.4)).sin() + tex)
+                            .clamp(4.0, 250.0) as u8;
+                    buf[i + 3] = 255;
+                }
+            }
+            buf
+        };
+
+        let frames: Vec<Vec<u8>> = (0..6).map(make_frame).collect();
+        let assert_all_full_res = |enc: &SmartTileEncoder, label: &str| {
+            assert!(!enc.in_half_res, "{label}: must stay out of Half-Res");
+            assert!(!enc.in_quarter_res, "{label}: must stay out of Quarter-Res");
+            for (idx, tile) in enc.tiles.iter().enumerate() {
+                assert!(
+                    !matches!(
+                        tile.fidelity,
+                        TileFidelity::HalfDct { .. }
+                            | TileFidelity::QuarterDct { .. }
+                            | TileFidelity::SpectralBase { .. }
+                    ),
+                    "{label}: tile {idx} dropped fidelity unexpectedly: {:?}",
+                    tile.fidelity
+                );
+            }
+        };
+
+        // CPU path: sustained Q80 full-screen video stays full-res across frames,
+        // enters Half-Res under Q64 congestion, and exits back to full-res at Q80.
+        let mut enc = SmartTileEncoder::new();
+        enc.enable_test_clock();
+        let mut dec = SmartTileDecoder::new();
+        let p0 = enc.encode(w, h, &frames[0], 80);
+        assert_eq!(dec.decode(w, h, &p0.payload).unwrap(), enc.ref_bgra);
+
+        enc.advance_test_clock(Duration::from_millis(16));
+        let p1 = enc.encode(w, h, &frames[1], 80);
+        assert_eq!(dec.decode(w, h, &p1.payload).unwrap(), enc.ref_bgra);
+        assert!(!enc.in_half_res, "frame 1 at Q80 must stay full-res");
+
+        enc.advance_test_clock(Duration::from_millis(16));
+        let p2 = enc.encode(w, h, &frames[2], 80);
+        assert_eq!(dec.decode(w, h, &p2.payload).unwrap(), enc.ref_bgra);
+        assert_all_full_res(&enc, "CPU frame 2 at Q80");
+
+        enc.advance_test_clock(Duration::from_millis(16));
+        let p3 = enc.encode(w, h, &frames[3], 80);
+        assert_eq!(dec.decode(w, h, &p3.payload).unwrap(), enc.ref_bgra);
+        assert_all_full_res(&enc, "CPU frame 3 at Q80");
+
+        // Temporary congestion drop at Q64 enters Half-Res on sustained video.
+        enc.advance_test_clock(Duration::from_millis(16));
+        let p4 = enc.encode(w, h, &frames[4], 64);
+        assert_eq!(dec.decode(w, h, &p4.payload).unwrap(), enc.ref_bgra);
+        assert!(
+            enc.in_half_res,
+            "CPU Q64 sustained video should enter Half-Res"
+        );
+
+        // Recovery to Q80 exits Half-Res even while full-screen video continues.
+        enc.advance_test_clock(Duration::from_millis(16));
+        let p5 = enc.encode(w, h, &frames[5], 80);
+        assert_eq!(dec.decode(w, h, &p5.payload).unwrap(), enc.ref_bgra);
+        assert_all_full_res(&enc, "CPU recovery frame 5 at Q80");
+
+        // VRAM path: mirror the same uncongested playback + recovery check when a GPU exists.
+        #[cfg(feature = "gpu-encoder")]
+        if let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) {
+            let tex = engine.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("large_video_full_res_vram_tex"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let gframe = vram::GpuTextureFrame {
+                engine: Arc::clone(&engine),
+                texture: tex.clone(),
+                view,
+                width: w,
+                height: h,
+                crop_x: 0,
+                crop_y: 0,
+                rb_swizzle: false,
+                external_memory: false,
+            };
+            let upload = |src: &[u8]| {
+                engine.queue().write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    src,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 4),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            };
+            let mut venc = SmartTileEncoder::new();
+            venc.enable_test_clock();
+            let mut vdec = SmartTileDecoder::new();
+            for (i, frame) in frames.iter().enumerate() {
+                upload(frame);
+                let q = if i == 4 { 64 } else { 80 };
+                if i > 0 {
+                    venc.advance_test_clock(Duration::from_millis(16));
+                }
+                let pkt = venc.encode_gpu_texture(&gframe, q).unwrap();
+                let _ = vdec.decode(w, h, &pkt.payload).unwrap();
+                match i {
+                    2 | 3 => assert_all_full_res(&venc, &format!("VRAM frame {i} at Q80")),
+                    4 => assert!(
+                        venc.in_half_res,
+                        "VRAM Q64 sustained video should enter Half-Res"
+                    ),
+                    5 => assert_all_full_res(&venc, "VRAM recovery frame 5 at Q80"),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
     fn smooth_scroll_antialiased_text_stays_crisp_with_near_mv_skip_and_converges_losslessly() {
         let w = 640u32;
         let h = 512u32;
@@ -20832,6 +20996,142 @@ mod tests {
                 external_memory: false,
             };
             run_ambient(
+                "VRAM",
+                Box::new(move |enc, bgra, q| {
+                    engine.queue().write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        bgra,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(w * 4),
+                            rows_per_image: Some(h),
+                        },
+                        wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    enc.encode_gpu_texture(&gframe, q).unwrap()
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn panning_blurred_interior_video_tile_is_not_dropped_by_ambient_filter() {
+        let (w, h) = (1280u32, 768u32);
+        let cols = (w / TILE_SIZE) as usize;
+
+        // Active video covers cols 4..16, rows 2..10; interior tile (9, 5) changes subtly
+        // (+/-3 per frame, below the strong-motion threshold of 6) like a blurred panning wall.
+        let make_frame = |phase: u32| -> Vec<u8> {
+            let mut fb = vec![0u8; (w * h * 4) as usize];
+            let drift = (phase * 3) as u8;
+            for y in 0..h {
+                for x in 0..w {
+                    let o = ((y * w + x) * 4) as usize;
+                    let tx = x / TILE_SIZE;
+                    let ty = y / TILE_SIZE;
+                    let in_video = (4..16).contains(&tx) && (2..10).contains(&ty);
+                    let in_blurred_tile = tx == 9 && ty == 5;
+                    let in_outside_glow = tx == 9 && ty == 1;
+                    if in_blurred_tile {
+                        let base = 100u8.saturating_add(drift);
+                        let grad = (((x % 64) / 16) as u8) + (((y % 64) / 16) as u8);
+                        fb[o..o + 4].copy_from_slice(&[base + grad, base + grad, base + grad, 255]);
+                    } else if in_outside_glow {
+                        let glow = ((phase % 2) * 3) as u8;
+                        let grad = (((x % 64) / 16) as u8) + (((y % 64) / 16) as u8);
+                        fb[o..o + 4].copy_from_slice(&[
+                            100 + glow + grad,
+                            100 + glow + grad,
+                            100 + glow + grad,
+                            255,
+                        ]);
+                    } else if in_video {
+                        let fx = (x as f64 + phase as f64 * 17.0) / 28.0;
+                        let fy = (y as f64 + phase as f64 * 13.0) / 25.0;
+                        fb[o] = (128.0 + 90.0 * (fx + fy).sin()).clamp(8.0, 248.0) as u8;
+                        fb[o + 1] = (120.0 + 85.0 * fy.cos()).clamp(8.0, 248.0) as u8;
+                        fb[o + 2] = (130.0 + 95.0 * fx.sin()).clamp(8.0, 248.0) as u8;
+                        fb[o + 3] = 255;
+                    } else {
+                        fb[o..o + 4].copy_from_slice(&[24, 24, 28, 255]);
+                    }
+                }
+            }
+            fb
+        };
+
+        let check_path = |label: &str,
+                          mut encode_step: Box<
+            dyn FnMut(&mut SmartTileEncoder, &[u8], u8) -> SmartTilePacket,
+        >| {
+            let mut enc = SmartTileEncoder::new();
+            enc.enable_test_clock();
+            let mut dec = SmartTileDecoder::new();
+            let interior_off = (((5 * 64 + 32) * w + (9 * 64 + 32)) * 4) as usize;
+            for step in 0..=4u32 {
+                if step > 0 {
+                    enc.advance_test_clock(Duration::from_millis(16));
+                }
+                let f = make_frame(step);
+                let pkt = encode_step(&mut enc, &f, 84);
+                let decoded = dec.decode(w, h, &pkt.payload).unwrap();
+                let got = decoded[interior_off];
+                let want = f[interior_off];
+                assert!(
+                    got.abs_diff(want) <= 2,
+                    "{label}: blurred interior video tile froze on step {step} (got {got}, want {want})"
+                );
+            }
+            let outside_fid = enc.tiles[cols + 9].fidelity;
+            assert!(
+                matches!(outside_fid, TileFidelity::Lossless | TileFidelity::TextRamp),
+                "{label}: external ambient-glow tile promoted to DCT: {outside_fid:?}"
+            );
+        };
+
+        check_path(
+            "CPU",
+            Box::new(move |enc, bgra, q| enc.encode(w, h, bgra, q)),
+        );
+
+        #[cfg(feature = "gpu-encoder")]
+        if let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) {
+            let tex = engine.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("blurred_pan_vram_tex"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let gframe = vram::GpuTextureFrame {
+                engine: Arc::clone(&engine),
+                texture: tex.clone(),
+                view,
+                width: w,
+                height: h,
+                crop_x: 0,
+                crop_y: 0,
+                rb_swizzle: false,
+                external_memory: false,
+            };
+            check_path(
                 "VRAM",
                 Box::new(move |enc, bgra, q| {
                     engine.queue().write_texture(
