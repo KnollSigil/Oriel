@@ -2657,15 +2657,122 @@ fn build_external_memory_barrier_cmd(device: &wgpu::Device) -> Option<wgpu::Comm
 }
 
 impl GpuTextureFrame {
-    /// Read the cropped `GpuTextureFrame` back into tightly-packed CPU `BGRA` bytes.
+    /// Read the cropped `GpuTextureFrame` back into tightly-packed CPU `BGRA` bytes
+    /// via a single `copy_texture_to_buffer` staging transfer (no temporary `VramWindowState`).
     /// Used only for startup zero-copy probing and rare cold fallbacks (`Snapshot`, `Lz4Delta`, etc.).
     pub fn read_to_cpu_bgra(&self) -> Option<Vec<u8>> {
         if self.width == 0 || self.height == 0 {
             return None;
         }
-        let mut win = VramWindowState::new(Arc::clone(&self.engine));
-        let _ = win.ingest_and_scan(self, true, false, false)?;
-        win.download_cur_bgra()
+        if !self.texture.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+            return None;
+        }
+        let tex_size = self.texture.size();
+        if self.crop_x.checked_add(self.width)? > tex_size.width
+            || self.crop_y.checked_add(self.height)? > tex_size.height
+        {
+            return None;
+        }
+        let dev = self.engine.device();
+        let queue = self.engine.queue();
+        let row_bytes = (self.width as usize).checked_mul(4)?;
+        let total_bytes = row_bytes.checked_mul(self.height as usize)?;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+        let padded_row_bytes = row_bytes.checked_add(align - 1)? & !(align - 1);
+        let staging_size = (padded_row_bytes as u64).checked_mul(self.height as u64)?;
+        if staging_size == 0 || staging_size > dev.limits().max_buffer_size {
+            return None;
+        }
+
+        let staging = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu_frame_readback_staging"),
+            size: staging_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gpu_frame_readback_enc"),
+        });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: self.crop_x,
+                    y: self.crop_y,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(u32::try_from(padded_row_bytes).ok()?),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        if self.external_memory {
+            if let Some(barrier_cmd) = build_external_memory_barrier_cmd(dev) {
+                queue.submit([barrier_cmd, enc.finish()]);
+            } else {
+                queue.submit(Some(enc.finish()));
+            }
+        } else {
+            queue.submit(Some(enc.finish()));
+        }
+
+        let slice = staging.slice(0..staging_size);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let poll_ok = dev.poll(wgpu::PollType::wait_indefinitely()).is_ok();
+        let map_res = if poll_ok {
+            rx.recv().ok().and_then(|r| r.ok())
+        } else {
+            rx.try_recv().ok().and_then(|r| r.ok())
+        };
+        if map_res.is_none() {
+            drop(staging);
+            let _ = dev.poll(wgpu::PollType::Poll);
+            return None;
+        }
+        let mut out = vec![0u8; total_bytes];
+        let ok = match slice.get_mapped_range() {
+            Ok(mapped) => {
+                if padded_row_bytes == row_bytes {
+                    out.copy_from_slice(&mapped[..total_bytes]);
+                } else {
+                    for y in 0..self.height as usize {
+                        let src_off = y * padded_row_bytes;
+                        let dst_off = y * row_bytes;
+                        out[dst_off..dst_off + row_bytes]
+                            .copy_from_slice(&mapped[src_off..src_off + row_bytes]);
+                    }
+                }
+                true
+            }
+            Err(_) => false,
+        };
+        staging.unmap();
+        drop(staging);
+        let _ = dev.poll(wgpu::PollType::Poll);
+        if !ok {
+            return None;
+        }
+        if self.rb_swizzle {
+            for px in out.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+        }
+        Some(out)
     }
 }
 
@@ -2835,7 +2942,9 @@ impl VramWindowState {
 
         let dev = self.engine.device();
         let frame_u64 = frame_bytes as u64;
-        if self.frame_capacity < frame_u64 {
+        let shrink_frame = self.frame_capacity > 4 * 1024 * 1024
+            && frame_u64.saturating_mul(4) <= self.frame_capacity;
+        if self.frame_capacity < frame_u64 || shrink_frame {
             let cap = frame_u64.next_power_of_two().max(4 * 1024 * 1024);
             let usage = wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_SRC
@@ -2859,9 +2968,25 @@ impl VramWindowState {
                 mapped_at_creation: false,
             }));
             self.frame_capacity = cap;
+            if shrink_frame {
+                // Drop oversized tile-batch buffers grown for the larger resolution.
+                self.lossy_capacity = 0;
+                self.qblocks_byte_capacity = 0;
+                self.descs_buf = None;
+                self.qblocks_buf = None;
+                self.qblocks_staging = None;
+                self.extract_capacity = 0;
+                self.extract_buf = None;
+                self.extract_staging = None;
+                self.rects_capacity = 0;
+                self.rects_buf = None;
+                self.scatter_buf = None;
+            }
         }
 
-        if self.tiles_capacity < total_tiles {
+        let shrink_tiles =
+            self.tiles_capacity > 256 && total_tiles.saturating_mul(4) <= self.tiles_capacity;
+        if self.tiles_capacity < total_tiles || shrink_tiles {
             let cap = total_tiles.next_power_of_two().max(256);
             let bytes = ((2 + cap * 2) * 4) as u64;
             self.scan_buf = Some(dev.create_buffer(&wgpu::BufferDescriptor {
@@ -2882,7 +3007,9 @@ impl VramWindowState {
         }
 
         let scroll_u32 = (width as usize + height as usize) * 4;
-        if self.scroll_capacity_u32 < scroll_u32 {
+        let shrink_scroll = self.scroll_capacity_u32 > 4096
+            && scroll_u32.saturating_mul(4) <= self.scroll_capacity_u32;
+        if self.scroll_capacity_u32 < scroll_u32 || shrink_scroll {
             let cap = scroll_u32.next_power_of_two().max(4096);
             let bytes = (cap * 4) as u64;
             self.scroll_buf = Some(dev.create_buffer(&wgpu::BufferDescriptor {
@@ -3017,6 +3144,9 @@ impl VramWindowState {
         copy_2d(&mut enc, &old_ref, new_ref, scratch);
         copy_2d(&mut enc, &old_cur, new_cur, scratch);
         self.engine.queue().submit(Some(enc.finish()));
+        drop(old_ref);
+        drop(old_cur);
+        let _ = self.engine.device().poll(wgpu::PollType::Poll);
         true
     }
 
@@ -3029,6 +3159,8 @@ impl VramWindowState {
             return false;
         };
         self.engine.queue().write_buffer(ref_buf, 0, ref_bgra);
+        self.engine.queue().submit(std::iter::empty());
+        let _ = self.engine.device().poll(wgpu::PollType::Poll);
         true
     }
 
@@ -3981,6 +4113,7 @@ impl VramWindowState {
             cpass.dispatch_workgroups(rects.len() as u32, 1, 1);
         }
         queue.submit(Some(enc.finish()));
+        let _ = dev.poll(wgpu::PollType::Poll);
     }
 
     /// Upload reconstructed pixels for rare semi-transparent alpha tiles back into `ref_buf` in VRAM.
@@ -4061,6 +4194,36 @@ impl VramWindowState {
             cpass.dispatch_workgroups(rects.len() as u32, 1, 1);
         }
         queue.submit(Some(enc.finish()));
+        let _ = dev.poll(wgpu::PollType::Poll);
+    }
+}
+
+impl Drop for VramWindowState {
+    fn drop(&mut self) {
+        // Release all buffers and cached texture views before polling so wgpu can reclaim
+        // deferred destroys immediately instead of waiting for another window's next encode.
+        self.cur_buf = None;
+        self.ref_buf = None;
+        self.prev_ref_buf = None;
+        self.ingest_bg_cache.clear();
+        self.scroll_bg_cache = None;
+        self.scan_buf = None;
+        self.scan_staging = None;
+        self.scroll_buf = None;
+        self.scroll_staging = None;
+        self.cmds_buf = None;
+        self.mv_res_buf = None;
+        self.mv_res_staging = None;
+        self.descs_buf = None;
+        self.qblocks_buf = None;
+        self.qblocks_staging = None;
+        self.extract_buf = None;
+        self.extract_staging = None;
+        self.rects_buf = None;
+        self.scatter_buf = None;
+        let _ = self.engine.device().poll(wgpu::PollType::Poll);
+        self.engine
+            .trim_idle_scratch(std::time::Duration::from_secs(30));
     }
 }
 

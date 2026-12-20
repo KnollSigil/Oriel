@@ -515,7 +515,6 @@ fn pick_preferred_text_mime(mime_types: &[String]) -> Option<String> {
 
 fn spawn_write_fd(fd: OwnedFd, bytes: Vec<u8>) {
     std::thread::spawn(move || {
-        let mut file = std::fs::File::from(fd);
-        let _ = file.write_all(&bytes);
+        crate::compositor::write_fd_idle(fd.as_raw_fd(), &bytes, SELECTION_IO_TIMEOUT);
     });
 }

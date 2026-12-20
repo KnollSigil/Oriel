@@ -320,8 +320,12 @@ fn run_attach_loop(
             None
         }
     };
-    let (frame_tx, frame_rx) = calloop::channel::channel::<CapturedFrame>();
-    let capture = match PipewireCapture::start(config.pipewire_socket.clone(), gpu_mode, frame_tx) {
+    let (frame_mailbox, frame_ping_source) = pipewire_capture::FrameMailbox::new()?;
+    let capture = match PipewireCapture::start(
+        config.pipewire_socket.clone(),
+        gpu_mode,
+        frame_mailbox.clone(),
+    ) {
         Ok(c) => c,
         Err(err) => {
             let _ = ready_tx.send(Err(err));
@@ -409,12 +413,12 @@ fn run_attach_loop(
         .map_err(|e| anyhow::anyhow!("insert command channel failed: {e}"))?;
 
     handle
-        .insert_source(frame_rx, |ev, _, state| {
-            if let calloop::channel::Event::Msg(frame) = ev {
+        .insert_source(frame_ping_source, move |_, _, state| {
+            for frame in frame_mailbox.drain() {
                 state.handle_captured_frame(frame);
             }
         })
-        .map_err(|e| anyhow::anyhow!("insert frame channel failed: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("insert frame mailbox failed: {e}"))?;
 
     let mut state = AttachState {
         config,

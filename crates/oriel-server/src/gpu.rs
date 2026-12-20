@@ -15,6 +15,7 @@ use std::fs::OpenOptions;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use oriel_proto::smart_tile::gpu::{drm_dev_priority, engine_for_drm_dev, SmartTileGpuEngine};
@@ -114,7 +115,14 @@ void main() {
 pub const MAX_BOX_RATIO: f64 = 7.0;
 
 /// Maximum idle pooled zero-copy Vulkan/GLES DMABUF slots retained across window sizes.
-const MAX_IDLE_ZERO_COPY_SLOTS: usize = 16;
+const MAX_IDLE_ZERO_COPY_SLOTS: usize = 6;
+
+/// Maximum total VRAM retained by idle pooled zero-copy slots (6 x 1080p or 2 x 4K).
+const MAX_IDLE_ZERO_COPY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// How long unused pooled zero-copy DMABUF slots, readback targets, and idle GPU scratch buffers
+/// are retained before being released back to Vulkan/GLES.
+pub const GPU_IDLE_TTL: Duration = Duration::from_secs(15);
 
 /// How the compositor picks the GPU that clients render on.
 #[derive(Debug, Clone, Default)]
@@ -136,11 +144,33 @@ struct ZeroCopySlot {
     exported: ExportedDmabufTexture,
     dmabuf: Dmabuf,
     rb_swizzle: bool,
+    last_used: Instant,
+}
+
+impl ZeroCopySlot {
+    fn byte_size(&self) -> u64 {
+        u64::from(self.exported.stride).saturating_mul(u64::from(self.exported.height))
+    }
 }
 
 #[derive(Default)]
 struct ZeroCopyPoolInner {
     free_slots: Vec<ZeroCopySlot>,
+}
+
+impl ZeroCopyPoolInner {
+    fn evict_expired(&mut self, now: Instant, max_idle: Duration) -> Vec<ZeroCopySlot> {
+        let mut evicted = Vec::new();
+        let mut i = 0;
+        while i < self.free_slots.len() {
+            if now.saturating_duration_since(self.free_slots[i].last_used) >= max_idle {
+                evicted.push(self.free_slots.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        evicted
+    }
 }
 
 struct CheckedOutSlot {
@@ -150,12 +180,35 @@ struct CheckedOutSlot {
 
 impl Drop for CheckedOutSlot {
     fn drop(&mut self) {
-        if let Some(slot) = self.slot.take() {
-            if let Ok(mut guard) = self.pool.lock() {
-                if guard.free_slots.len() < MAX_IDLE_ZERO_COPY_SLOTS {
-                    guard.free_slots.push(slot);
-                }
+        let Some(mut slot) = self.slot.take() else {
+            return;
+        };
+        let now = Instant::now();
+        slot.last_used = now;
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let mut evicted = guard.evict_expired(now, GPU_IDLE_TTL);
+        let new_bytes = slot.byte_size();
+        if new_bytes > MAX_IDLE_ZERO_COPY_BYTES {
+            evicted.push(slot);
+        } else {
+            let mut pooled_bytes: u64 = guard.free_slots.iter().map(ZeroCopySlot::byte_size).sum();
+            // Evict oldest (LRU) slots so stale resize dimensions cannot pin VRAM
+            // or block newly active sizes from being pooled.
+            while !guard.free_slots.is_empty()
+                && (guard.free_slots.len() >= MAX_IDLE_ZERO_COPY_SLOTS
+                    || pooled_bytes.saturating_add(new_bytes) > MAX_IDLE_ZERO_COPY_BYTES)
+            {
+                let old = guard.free_slots.remove(0);
+                pooled_bytes = pooled_bytes.saturating_sub(old.byte_size());
+                evicted.push(old);
             }
+            guard.free_slots.push(slot);
+        }
+        drop(guard);
+        if let Some(engine) = evicted.first().map(|s| Arc::clone(&s.exported.engine)) {
+            drop(evicted);
+            engine.poll_device();
+            engine.trim_idle_scratch(GPU_IDLE_TTL);
         }
     }
 }
@@ -301,7 +354,7 @@ pub struct GpuImporter {
     /// Zero-copy Vulkan <-> GLES DMABUF pool when supported on this render node.
     zero_copy: Option<ZeroCopyConfig>,
     /// Reusable CPU-readback render targets keyed by size (fallback path).
-    targets: HashMap<(i32, i32), GlesTexture>,
+    targets: HashMap<(i32, i32), (GlesTexture, Instant)>,
     /// Whether the driver reads back `GL_BGRA` directly; otherwise read RGBA and swizzle.
     bgra_readback: bool,
     /// Textures of CPU surface frames uploaded for [`GpuImporter::composite`], keyed by
@@ -457,18 +510,23 @@ impl GpuImporter {
             return Ok(zc_res);
         }
 
+        let now = Instant::now();
         let key = (size.w, size.h);
         if !self.targets.contains_key(&key) && self.targets.len() >= MAX_CACHED_TARGETS {
             self.targets.clear();
         }
         let target = match self.targets.entry(key) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Occupied(e) => {
+                let entry = e.into_mut();
+                entry.1 = now;
+                &mut entry.0
+            }
             std::collections::hash_map::Entry::Vacant(e) => {
                 let texture: GlesTexture = self
                     .renderer
                     .create_buffer(Fourcc::Abgr8888, size)
                     .map_err(|e| anyhow!("failed to allocate readback texture: {e:?}"))?;
-                e.insert(texture)
+                &mut e.insert((texture, now)).0
             }
         };
 
@@ -585,6 +643,9 @@ impl GpuImporter {
         })();
 
         if let Err(err) = blit_ok {
+            let engine = Arc::clone(&slot.exported.engine);
+            drop(slot);
+            engine.poll_device();
             debug!(error = %format!("{err:#}"), "zero-copy dmabuf blit failed; falling back to CPU readback");
             return None;
         }
@@ -619,8 +680,8 @@ impl GpuImporter {
             let pos = guard
                 .free_slots
                 .iter()
-                .position(|s| s.exported.width == width && s.exported.height == height)?;
-            Some(guard.free_slots.swap_remove(pos))
+                .rposition(|s| s.exported.width == width && s.exported.height == height)?;
+            Some(guard.free_slots.remove(pos))
         });
         match pooled {
             Some(slot) => Some(slot),
@@ -776,6 +837,9 @@ impl GpuImporter {
             Ok(())
         })();
         if let Err(err) = drawn {
+            let engine = Arc::clone(&slot.exported.engine);
+            drop(slot);
+            engine.poll_device();
             debug!(error = %format!("{err:#}"), "GPU composite failed; compositing on the CPU");
             return None;
         }
@@ -816,6 +880,50 @@ impl GpuImporter {
         }
         self.uploads.push((weak, texture.clone()));
         Ok(texture)
+    }
+
+    /// Returns whether this importer currently holds any cached idle GPU resources
+    /// (fallback readback targets, uploaded CPU textures, or pooled zero-copy DMABUF slots).
+    pub fn has_idle_caches(&self) -> bool {
+        if !self.targets.is_empty() || !self.uploads.is_empty() {
+            return true;
+        }
+        self.zero_copy.as_ref().is_some_and(|zc| {
+            !zc.pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .free_slots
+                .is_empty()
+        })
+    }
+
+    /// Release idle pooled zero-copy DMABUF slots, fallback readback targets, dead upload
+    /// references, and idle shared GPU scratch buffers older than `max_idle`.
+    /// Returns the total number of evicted zero-copy slots and fallback cache entries.
+    pub fn trim_idle(&mut self, max_idle: Duration) -> usize {
+        let now = Instant::now();
+        let targets_before = self.targets.len();
+        self.targets
+            .retain(|_, (_, last_used)| now.saturating_duration_since(*last_used) < max_idle);
+        let uploads_before = self.uploads.len();
+        self.uploads.retain(|(weak, _)| weak.strong_count() > 0);
+        let fallback_evicted =
+            (targets_before - self.targets.len()) + (uploads_before - self.uploads.len());
+        let Some(zc) = self.zero_copy.as_ref() else {
+            return fallback_evicted;
+        };
+        let evicted = zc
+            .pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .evict_expired(now, max_idle);
+        let evicted_count = evicted.len();
+        drop(evicted);
+        if evicted_count > 0 {
+            zc.engine.poll_device();
+        }
+        zc.engine.trim_idle_scratch(max_idle);
+        evicted_count + fallback_evicted
     }
 
     /// Block until a polled [`EGLFence`] from [`Readback::Polled`] signals.
@@ -902,6 +1010,7 @@ fn allocate_zero_copy_slot(
         exported,
         dmabuf,
         rb_swizzle,
+        last_used: Instant::now(),
     })
 }
 
@@ -1456,5 +1565,33 @@ mod tests {
             ((ui_imp_us + ui_enc_us) as f64 / iters as f64) / 1000.0,
             ui_bytes,
         );
+    }
+
+    #[test]
+    fn trim_idle_evicts_aged_zero_copy_slots() {
+        let Some(mut gpu) = GpuImporter::new(&GpuMode::Auto).ok().flatten() else {
+            return;
+        };
+        let Some(slot) = gpu.checkout_zero_copy_slot(64, 64) else {
+            return;
+        };
+        let pool = Arc::clone(&gpu.zero_copy.as_ref().unwrap().pool);
+        // Drop into the idle pool and confirm a long TTL keeps it.
+        drop(CheckedOutSlot {
+            slot: Some(slot),
+            pool: Arc::clone(&pool),
+        });
+        assert_eq!(pool.lock().unwrap().free_slots.len(), 1);
+        assert_eq!(gpu.trim_idle(Duration::from_secs(60)), 0);
+        assert_eq!(pool.lock().unwrap().free_slots.len(), 1);
+
+        // Backdate the slot past the TTL and verify trim_idle drops it.
+        if let Some(aged) = Instant::now().checked_sub(GPU_IDLE_TTL + Duration::from_secs(1)) {
+            pool.lock().unwrap().free_slots[0].last_used = aged;
+            assert_eq!(gpu.trim_idle(GPU_IDLE_TTL), 1);
+        } else {
+            assert_eq!(gpu.trim_idle(Duration::ZERO), 1);
+        }
+        assert_eq!(pool.lock().unwrap().free_slots.len(), 0);
     }
 }

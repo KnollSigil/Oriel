@@ -976,17 +976,17 @@ pub async fn run_client(
                         .or_insert_with(|| WindowVideoDecoder::new(selected_codec));
                     match decoder.decode(width, height, is_keyframe, &bgra) {
                         Ok(frame) => {
-                            let _ = ui_tx.send(ClientUiEvent::PopupFrame {
+                            ui_tx.push_frame(
                                 window_id,
-                                width: frame.width,
-                                height: frame.height,
+                                frame.width,
+                                frame.height,
                                 logical_width,
                                 logical_height,
                                 geometry,
                                 input_bounds,
-                                bgra: frame.bgra,
-                                damage: frame.damage,
-                            });
+                                frame.bgra,
+                                frame.damage,
+                            );
                         }
                         Err(err) => warn!(window_id, error = %err, "popup decode error"),
                     }

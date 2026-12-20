@@ -807,20 +807,35 @@ mod tests {
         fn start() -> Option<Self> {
             let dir = TestDir::new("bus");
             let conf = dir.path().join("bus.conf");
+            let sock_dir = if dir.path().as_os_str().len() + 16 <= 107 {
+                dir.path()
+            } else {
+                Path::new("/tmp")
+            };
+            let escaped_dir = sock_dir
+                .display()
+                .to_string()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace(',', "%2C")
+                .replace(';', "%3B");
             std::fs::write(
                 &conf,
-                r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+                format!(
+                    r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
 <busconfig>
   <type>session</type>
-  <listen>unix:tmpdir=/tmp</listen>
+  <listen>unix:tmpdir={escaped_dir}</listen>
   <policy context="default">
     <allow send_destination="*" eavesdrop="true"/>
     <allow eavesdrop="true"/>
     <allow own="*"/>
   </policy>
 </busconfig>
-"#,
+"#
+                ),
             )
             .ok()?;
             let mut child = StdCommand::new("dbus-daemon")
@@ -831,9 +846,18 @@ mod tests {
                 .stderr(Stdio::null())
                 .spawn()
                 .ok()?;
-            let mut reader = std::io::BufReader::new(child.stdout.take()?);
+            let Some(stdout) = child.stdout.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            };
+            let mut reader = std::io::BufReader::new(stdout);
             let mut address = String::new();
-            reader.read_line(&mut address).ok()?;
+            if reader.read_line(&mut address).is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
             let address = address.trim().to_owned();
             if address.is_empty() {
                 let _ = child.kill();
@@ -852,6 +876,14 @@ mod tests {
         fn drop(&mut self) {
             let _ = self.child.kill();
             let _ = self.child.wait();
+            // SIGKILL prevents dbus-daemon from unlinking its socket when placed under /tmp.
+            if let Some(path) = self
+                .address
+                .strip_prefix("unix:path=")
+                .and_then(|s| s.split(',').next())
+            {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 

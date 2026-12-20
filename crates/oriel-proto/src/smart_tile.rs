@@ -5824,6 +5824,7 @@ impl SmartTileEncoder {
                 }
             }
             self.vram_resident = false;
+            self.vram_state = None;
         }
 
         let old_w = self.width;
@@ -5855,6 +5856,10 @@ impl SmartTileEncoder {
             self.width = width;
             self.height = height;
             self.vram_resident = false;
+            #[cfg(feature = "gpu-encoder")]
+            {
+                self.vram_state = None;
+            }
             if preserve_overlap {
                 self.ref_bgra =
                     resize_bgra_preserve_overlap(&self.ref_bgra, old_w, old_h, width, height);
@@ -6600,6 +6605,8 @@ impl SmartTileEncoder {
             bail!("empty GpuTextureFrame");
         }
         if !use_gpu() {
+            self.vram_resident = false;
+            self.vram_state = None;
             let cpu_bgra = frame
                 .read_to_cpu_bgra()
                 .context("failed to read GpuTextureFrame for CPU fallback")?;
@@ -6707,6 +6714,7 @@ impl SmartTileEncoder {
             .ingest_and_scan(frame, force_all_dirty, probe_scroll, enable_fast_ui)
         else {
             self.vram_resident = false;
+            self.vram_state = None;
             let cpu_bgra = frame
                 .read_to_cpu_bgra()
                 .context("failed to read GpuTextureFrame after VRAM scan failure")?;
@@ -8388,6 +8396,9 @@ impl SmartTileEncoder {
             self.no_scroll_streak = 0;
             self.full_screen_video_streak = 0;
             self.last_full_screen_motion = None;
+            if !self.source_bgra.is_empty() {
+                self.source_bgra = Vec::new();
+            }
         }
 
         let payload = match ready_payload {

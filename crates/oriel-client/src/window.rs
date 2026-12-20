@@ -145,17 +145,6 @@ pub enum ClientUiEvent {
         width: u32,
         height: u32,
     },
-    PopupFrame {
-        window_id: WindowId,
-        width: u32,
-        height: u32,
-        logical_width: u32,
-        logical_height: u32,
-        geometry: FrameRect,
-        input_bounds: FrameRect,
-        bgra: Arc<Vec<u8>>,
-        damage: Vec<(i32, i32, i32, i32)>,
-    },
     StartMove {
         window_id: WindowId,
     },
@@ -1311,55 +1300,6 @@ impl ClientApp {
                     }
                 }
             }
-            ClientUiEvent::PopupFrame {
-                window_id,
-                width,
-                height,
-                logical_width,
-                logical_height,
-                geometry,
-                input_bounds,
-                bgra,
-                damage,
-            } => {
-                if let Some(rp) = self.popups.get_mut(&window_id) {
-                    if !rp.configured {
-                        rp.pending_frame = Some(PendingFrame {
-                            width,
-                            height,
-                            logical_width,
-                            logical_height,
-                            geometry,
-                            input_bounds,
-                            bgra,
-                            damage,
-                        });
-                    } else {
-                        apply_frame_rects(
-                            rp.popup.xdg_surface(),
-                            rp.popup.wl_surface(),
-                            &self.compositor_state,
-                            (logical_width, logical_height),
-                            geometry,
-                            input_bounds,
-                            &mut rp.input_bounds,
-                        );
-                        let surf = rp.popup.wl_surface().clone();
-                        draw_shm_surface(
-                            &mut self.pool,
-                            &surf,
-                            rp.viewport.as_ref(),
-                            width,
-                            height,
-                            logical_width,
-                            logical_height,
-                            &bgra,
-                            &damage,
-                            wl_shm::Format::Argb8888,
-                        );
-                    }
-                }
-            }
             ClientUiEvent::StartMove { window_id } => {
                 self.release_pressed_buttons(window_id);
                 if let (Some(seat), Some(win)) = (&self.seat, self.windows.get(&window_id)) {
@@ -1528,6 +1468,42 @@ impl ClientApp {
                             height,
                             lw,
                             lh,
+                            &bgra,
+                            &damage,
+                            wl_shm::Format::Argb8888,
+                        );
+                    }
+                } else if let Some(rp) = self.popups.get_mut(&window_id) {
+                    if !rp.configured {
+                        rp.pending_frame = Some(PendingFrame {
+                            width,
+                            height,
+                            logical_width,
+                            logical_height,
+                            geometry,
+                            input_bounds,
+                            bgra,
+                            damage,
+                        });
+                    } else {
+                        apply_frame_rects(
+                            rp.popup.xdg_surface(),
+                            rp.popup.wl_surface(),
+                            &self.compositor_state,
+                            (logical_width, logical_height),
+                            geometry,
+                            input_bounds,
+                            &mut rp.input_bounds,
+                        );
+                        let surf = rp.popup.wl_surface().clone();
+                        draw_shm_surface(
+                            &mut self.pool,
+                            &surf,
+                            rp.viewport.as_ref(),
+                            width,
+                            height,
+                            logical_width,
+                            logical_height,
                             &bgra,
                             &damage,
                             wl_shm::Format::Argb8888,

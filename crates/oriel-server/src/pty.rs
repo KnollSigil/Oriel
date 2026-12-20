@@ -22,7 +22,7 @@ use oriel_proto::{
     read_pty_message, write_pty_message, LaunchState, PtyMessage, PTY_LAUNCH_ID_BASE,
 };
 use quinn::{RecvStream, SendStream};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::compositor::CompositorEvent;
@@ -65,11 +65,11 @@ pub struct PtyManager {
     next_id: AtomicU64,
     next_gen: AtomicU64,
     sessions: Mutex<HashMap<u64, Arc<ManagedPty>>>,
-    event_tx: broadcast::Sender<CompositorEvent>,
+    event_tx: mpsc::UnboundedSender<CompositorEvent>,
 }
 
 impl PtyManager {
-    pub fn new(event_tx: broadcast::Sender<CompositorEvent>) -> Arc<Self> {
+    pub fn new(event_tx: mpsc::UnboundedSender<CompositorEvent>) -> Arc<Self> {
         Arc::new(Self {
             next_id: AtomicU64::new(1),
             next_gen: AtomicU64::new(1),
@@ -840,7 +840,7 @@ mod tests {
 
     #[test]
     fn terminate_kills_bash_while_loop_in_pty() {
-        let (tx, _rx) = broadcast::channel(16);
+        let (tx, _rx) = mpsc::unbounded_channel();
         let mgr = PtyManager::new(tx);
         let shell = if std::path::Path::new("/bin/bash").exists() {
             "/bin/bash"

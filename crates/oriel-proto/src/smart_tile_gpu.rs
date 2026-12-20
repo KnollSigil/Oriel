@@ -1238,6 +1238,7 @@ pub struct SmartTileGpuEngine {
 
 #[derive(Default)]
 struct GpuScratchBuffers {
+    last_used: Option<std::time::Instant>,
     frame_capacity_bytes: u64,
     ref_buf: Option<wgpu::Buffer>,
     cur_buf: Option<wgpu::Buffer>,
@@ -1397,6 +1398,28 @@ impl SmartTileGpuEngine {
         self.supports_dmabuf
     }
 
+    /// Drive pending `wgpu` resource reclamation without blocking.
+    #[inline]
+    pub fn poll_device(&self) {
+        let _ = self.device.poll(wgpu::PollType::Poll);
+    }
+
+    /// Release shared CPU-path GPU scratch buffers if they have been idle for at least `max_idle`.
+    pub fn trim_idle_scratch(&self, max_idle: std::time::Duration) {
+        let Ok(mut sc) = self.buffers.try_lock() else {
+            return;
+        };
+        let has_buffers = sc.frame_capacity_bytes > 0
+            || sc.blocks_capacity > 0
+            || sc.tile_batch_capacity > 0
+            || sc.flags_capacity_u32 > 0;
+        if has_buffers && sc.last_used.is_some_and(|t| t.elapsed() >= max_idle) {
+            *sc = GpuScratchBuffers::default();
+            drop(sc);
+            self.poll_device();
+        }
+    }
+
     #[inline]
     pub(crate) fn vram_pipelines(&self) -> &super::vram::VramPipelines {
         self.vram_pipelines
@@ -1496,6 +1519,9 @@ impl SmartTileGpuEngine {
             label: Some("SmartTileGpuEngine"),
             required_features,
             required_limits,
+            // Smaller slab blocks (8-64 MiB device, 4-32 MiB host) prevent wgpu from
+            // pinning 128-256 MiB VRAM + 64-128 MiB host slabs per memory type for life.
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
         .ok()?;
@@ -1778,6 +1804,7 @@ impl SmartTileGpuEngine {
         }
 
         let mut sc = self.buffers.lock().ok()?;
+        sc.last_used = Some(std::time::Instant::now());
         let frame_u64 = byte_len as u64;
         if sc.frame_capacity_bytes < frame_u64 {
             let cap = frame_u64.next_power_of_two().max(4 * 1024 * 1024);
@@ -1968,6 +1995,7 @@ impl SmartTileGpuEngine {
         let Ok(mut sc) = self.buffers.lock() else {
             return false;
         };
+        sc.last_used = Some(std::time::Instant::now());
         self.ensure_dct_buffers(&mut sc, num_blocks);
 
         let byte_len = (num_blocks * 64 * std::mem::size_of::<i32>()) as u64;
@@ -2080,6 +2108,7 @@ impl SmartTileGpuEngine {
         let Ok(mut sc) = self.buffers.lock() else {
             return false;
         };
+        sc.last_used = Some(std::time::Instant::now());
         self.ensure_dct_buffers(&mut sc, num_blocks);
 
         let byte_len = (num_blocks * 64 * std::mem::size_of::<i32>()) as u64;
@@ -2196,6 +2225,7 @@ impl SmartTileGpuEngine {
         }
 
         let mut sc = self.buffers.lock().ok()?;
+        sc.last_used = Some(std::time::Instant::now());
         let frame_u64 = frame_bytes as u64;
         if sc.frame_capacity_bytes < frame_u64 {
             let cap = frame_u64.next_power_of_two().max(4 * 1024 * 1024);

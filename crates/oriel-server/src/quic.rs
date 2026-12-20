@@ -475,6 +475,206 @@ impl Drop for PendingAuth {
     }
 }
 
+/// Event carried over the server's bounded broadcast ring buffer.
+///
+/// Frames are stored indirectly in a per-window slot so the 256-entry ring buffer
+/// never pins superseded, consumed, closed, or disconnected GPU/CPU framebuffers.
+#[derive(Clone, Debug)]
+enum BusEvent {
+    Event(CompositorEvent),
+    Frame(Arc<std::sync::Mutex<Option<CompositorEvent>>>),
+}
+
+type FrameKey = (bool, WindowId);
+type FrameSlot = Arc<std::sync::Mutex<Option<CompositorEvent>>>;
+
+/// Broadcast hub that keeps control events ordered in a bounded ring buffer while
+/// coalescing unread window/popup frames to at most one latest frame per window.
+struct EventBus {
+    tx: broadcast::Sender<BusEvent>,
+    pending_frames: std::sync::Mutex<HashMap<FrameKey, FrameSlot>>,
+}
+
+impl EventBus {
+    fn new(capacity: usize) -> Arc<Self> {
+        let (tx, _) = broadcast::channel(capacity);
+        Arc::new(Self {
+            tx,
+            pending_frames: std::sync::Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn subscribe(self: &Arc<Self>) -> EventSubscription {
+        EventSubscription {
+            rx: Some(self.tx.subscribe()),
+            bus: Arc::clone(self),
+        }
+    }
+
+    fn clear_pending_if_idle(&self) {
+        if self.tx.receiver_count() != 0 {
+            return;
+        }
+        let slots: Vec<FrameSlot> = self
+            .pending_frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, slot)| slot)
+            .collect();
+        for slot in slots {
+            let _ = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+    }
+
+    fn prune_orphaned_frames(&self) {
+        let evicted: Vec<FrameSlot> = {
+            let mut map = self
+                .pending_frames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut evicted = Vec::new();
+            map.retain(|_, slot| {
+                // `strong_count == 1` means neither the broadcast ring buffer nor a
+                // subscriber holds this slot (it was evicted during `RecvError::Lagged`).
+                if Arc::strong_count(slot) == 1 {
+                    evicted.push(Arc::clone(slot));
+                    false
+                } else {
+                    true
+                }
+            });
+            evicted
+        };
+        for slot in evicted {
+            let _ = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+    }
+
+    fn publish(&self, ev: CompositorEvent) {
+        let frame_key = match &ev {
+            CompositorEvent::FrameCommitted { window_id, .. } => Some((false, *window_id)),
+            CompositorEvent::PopupFrame { window_id, .. } => Some((true, *window_id)),
+            _ => None,
+        };
+        if let Some(key) = frame_key {
+            if self.tx.receiver_count() == 0 {
+                self.clear_pending_if_idle();
+                return;
+            }
+            let (new_slot, evicted_orphan) = {
+                let mut map = self
+                    .pending_frames
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut replaced_old = None;
+                if let Some(existing) = map.get(&key) {
+                    // Only coalesce in place when the slot is still reachable by a subscriber.
+                    if Arc::strong_count(existing) > 1 {
+                        let mut guard = existing.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(old) = guard.take() {
+                            // Subscriber hasn't read the previous frame yet: coalesce in place
+                            // and drop the old VRAM/CPU buffer after releasing all locks.
+                            *guard = Some(merge_superseded_frame(&old, ev));
+                            replaced_old = Some(old);
+                            drop(guard);
+                            drop(map);
+                            drop(replaced_old);
+                            return;
+                        }
+                    }
+                }
+                let _ = replaced_old;
+                let slot = Arc::new(std::sync::Mutex::new(Some(ev)));
+                let evicted = map.insert(key, Arc::clone(&slot));
+                (slot, evicted)
+            };
+            if let Some(old) = evicted_orphan {
+                let _ = old.lock().unwrap_or_else(|e| e.into_inner()).take();
+            }
+            if self.tx.send(BusEvent::Frame(new_slot)).is_err() {
+                self.clear_pending_if_idle();
+            }
+            return;
+        }
+
+        if let CompositorEvent::WindowClosed { window_id } = &ev {
+            let removed_slots: Vec<FrameSlot> = {
+                let mut map = self
+                    .pending_frames
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                [false, true]
+                    .into_iter()
+                    .filter_map(|is_popup| map.remove(&(is_popup, *window_id)))
+                    .collect()
+            };
+            for slot in removed_slots {
+                let _ = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            }
+        }
+        let _ = self.tx.send(BusEvent::Event(ev));
+    }
+}
+
+struct EventSubscription {
+    rx: Option<broadcast::Receiver<BusEvent>>,
+    bus: Arc<EventBus>,
+}
+
+impl EventSubscription {
+    async fn recv(&mut self) -> std::result::Result<CompositorEvent, broadcast::error::RecvError> {
+        let Some(rx) = self.rx.as_mut() else {
+            return Err(broadcast::error::RecvError::Closed);
+        };
+        loop {
+            match rx.recv().await? {
+                BusEvent::Event(ev) => return Ok(ev),
+                BusEvent::Frame(slot) => {
+                    if let Some(ev) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        return Ok(ev);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for EventSubscription {
+    fn drop(&mut self) {
+        // Release the receiver before checking `receiver_count() == 0`.
+        drop(self.rx.take());
+        self.bus.clear_pending_if_idle();
+    }
+}
+
+fn merge_superseded_frame(old: &CompositorEvent, mut new: CompositorEvent) -> CompositorEvent {
+    if let (
+        CompositorEvent::FrameCommitted {
+            width: old_w,
+            height: old_h,
+            damage: old_damage,
+            ..
+        },
+        CompositorEvent::FrameCommitted {
+            width: new_w,
+            height: new_h,
+            damage: new_damage,
+            ..
+        },
+    ) = (old, &mut new)
+    {
+        if (*old_w, *old_h) == (*new_w, *new_h) {
+            let mut merged = old_damage.clone();
+            merged.merge(std::mem::take(new_damage));
+            *new_damage = merged;
+        } else {
+            *new_damage = FrameDamage::Full;
+        }
+    }
+    new
+}
+
 /// State shared by every connection to this server.
 struct Shared {
     valid_tokens: TokenMap,
@@ -482,7 +682,7 @@ struct Shared {
     pending_auth: Arc<std::sync::Mutex<PendingCounts>>,
     auth_limits: AuthLimits,
     cmd_tx: calloop::channel::Sender<CompositorCommand>,
-    events: broadcast::Sender<CompositorEvent>,
+    events: Arc<EventBus>,
     pty_mgr: Arc<crate::pty::PtyManager>,
     display: Arc<Mutex<DisplaySlot>>,
     /// Files this server offered on the clipboard, served to the display client.
@@ -537,11 +737,23 @@ pub async fn run_server_with_limits(
     // server's own output; `oriel-server attach` mints one on request.
     info!(%actual_addr, cert_sha256 = %creds.cert_sha256_hex, "Oriel server listening");
 
-    let (bcast_tx, _) = broadcast::channel::<CompositorEvent>(256);
-    let bcast_tx_clone = bcast_tx.clone();
+    let event_bus = EventBus::new(256);
+    let bus_for_drain = Arc::clone(&event_bus);
+    let (pty_event_tx, mut pty_event_rx) = mpsc::unbounded_channel::<CompositorEvent>();
     tokio::spawn(async move {
-        while let Some(ev) = event_rx.recv().await {
-            let _ = bcast_tx_clone.send(ev);
+        let mut comp_open = true;
+        let mut pty_open = true;
+        while comp_open || pty_open {
+            tokio::select! {
+                ev = event_rx.recv(), if comp_open => match ev {
+                    Some(ev) => bus_for_drain.publish(ev),
+                    None => comp_open = false,
+                },
+                ev = pty_event_rx.recv(), if pty_open => match ev {
+                    Some(ev) => bus_for_drain.publish(ev),
+                    None => pty_open = false,
+                },
+            }
         }
     });
 
@@ -550,8 +762,8 @@ pub async fn run_server_with_limits(
         pending_auth: Arc::default(),
         auth_limits,
         cmd_tx: comp_handle.cmd_tx.clone(),
-        pty_mgr: crate::pty::PtyManager::new(bcast_tx.clone()),
-        events: bcast_tx,
+        pty_mgr: crate::pty::PtyManager::new(pty_event_tx),
+        events: event_bus,
         display: Arc::new(Mutex::new(DisplaySlot::default())),
         xfer_owner: Arc::new(XferOwner::new()),
         clipboard_offer: Arc::default(),
@@ -1335,8 +1547,9 @@ async fn run_display_session(
                     Ok(ev) => fwd.forward(&mut send, ev).await?,
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         // Dropped events may include windows or programs that opened or
-                        // closed; bring the client back in line from a fresh snapshot.
+                        // closed; prune orphaned frame slots and resync from a snapshot.
                         warn!(skipped, "compositor event receiver lagged; resyncing client");
+                        shared.events.prune_orphaned_frames();
                         pending_snapshot = Some(request_snapshot(&cmd_tx)?);
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -1581,6 +1794,7 @@ async fn run_display_session(
 
     // Tear down before releasing the slot, so a client taking over never overlaps with
     // this one's input or audio bridge.
+    drop(ev_rx);
     ctrl_reader_task.abort();
     fwd.shutdown();
     let _ = cmd_tx.send(CompositorCommand::ReleaseInput);
@@ -1817,23 +2031,7 @@ impl EventForwarder {
         if let Some(pipeline) = self.video_pipelines.remove(&window_id) {
             pipeline.task.abort();
         }
-        let child_popups: Vec<WindowId> = self
-            .popup_parents
-            .iter()
-            .filter_map(|(&pid, &parent)| (parent == window_id).then_some(pid))
-            .collect();
-        for popup_id in child_popups {
-            self.popup_encoders.remove(&popup_id);
-            if self.announced_windows.remove(&popup_id) {
-                write_control_message(
-                    send,
-                    &ControlMessage::WindowClosed {
-                        window_id: popup_id,
-                    },
-                )
-                .await?;
-            }
-        }
+        self.close_child_popups(send, window_id).await?;
         if self.announced_windows.remove(&window_id) {
             write_control_message(send, &ControlMessage::WindowClosed { window_id }).await?;
         }
@@ -1845,6 +2043,36 @@ impl EventForwarder {
             },
         )
         .await
+    }
+
+    async fn close_child_popups(
+        &mut self,
+        send: &mut quinn::SendStream,
+        root_parent_id: WindowId,
+    ) -> Result<()> {
+        let mut parents = vec![root_parent_id];
+        while let Some(parent_id) = parents.pop() {
+            let child_popups: Vec<WindowId> = self
+                .popup_parents
+                .iter()
+                .filter_map(|(&pid, &parent)| (parent == parent_id).then_some(pid))
+                .collect();
+            for popup_id in child_popups {
+                self.popup_parents.remove(&popup_id);
+                self.popup_encoders.remove(&popup_id);
+                if self.announced_windows.remove(&popup_id) {
+                    write_control_message(
+                        send,
+                        &ControlMessage::WindowClosed {
+                            window_id: popup_id,
+                        },
+                    )
+                    .await?;
+                }
+                parents.push(popup_id);
+            }
+        }
+        Ok(())
     }
 
     /// Reattach a previously detached remote GUI window and replay its current state and
@@ -2045,10 +2273,10 @@ impl EventForwarder {
                 width,
                 height,
             } => {
-                self.popup_parents.insert(window_id, parent_id);
                 if self.is_detached(parent_id) || !self.announced_windows.contains(&parent_id) {
                     return Ok(());
                 }
+                self.popup_parents.insert(window_id, parent_id);
                 self.announced_windows.insert(window_id);
                 write_control_message(
                     send,
@@ -2299,6 +2527,7 @@ impl EventForwarder {
                     write_control_message(send, &ControlMessage::WindowClosed { window_id })
                         .await?;
                 }
+                self.close_child_popups(send, window_id).await?;
             }
             CompositorEvent::CursorUpdate {
                 window_id,
@@ -2459,6 +2688,8 @@ impl EventForwarder {
         for (_, pipeline) in self.video_pipelines.drain() {
             pipeline.task.abort();
         }
+        self.popup_encoders.clear();
+        self.popup_parents.clear();
     }
 }
 
@@ -3269,5 +3500,142 @@ mod tests {
 
         prune_acked_pts(&mut q, 100);
         assert!(q.is_empty());
+    }
+
+    fn test_frame_event(window_id: WindowId, bytes: Arc<Vec<u8>>) -> CompositorEvent {
+        let rect = FrameRect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        };
+        CompositorEvent::FrameCommitted {
+            window_id,
+            width: 4,
+            height: 4,
+            logical_width: 4,
+            logical_height: 4,
+            geometry: rect,
+            input_bounds: rect,
+            pixels: crate::gpu::FramePixels::Cpu(bytes),
+            damage: FrameDamage::Full,
+        }
+    }
+
+    #[tokio::test]
+    async fn event_bus_drops_superseded_closed_and_idle_frames() {
+        let bus = EventBus::new(256);
+
+        // No subscriber: frames are dropped immediately.
+        let idle = Arc::new(vec![0u8; 64]);
+        let idle_weak = Arc::downgrade(&idle);
+        bus.publish(test_frame_event(1, idle));
+        assert!(idle_weak.upgrade().is_none());
+
+        // With a subscriber: unread frames coalesce in place and drop the older buffer.
+        let mut sub = bus.subscribe();
+        let f1 = Arc::new(vec![1u8; 64]);
+        let f1_weak = Arc::downgrade(&f1);
+        let f2 = Arc::new(vec![2u8; 64]);
+        let f2_weak = Arc::downgrade(&f2);
+        bus.publish(test_frame_event(1, f1));
+        bus.publish(test_frame_event(1, f2));
+        assert!(f1_weak.upgrade().is_none());
+        assert!(f2_weak.upgrade().is_some());
+
+        // Consuming clears the slot immediately rather than pinning it in the ring buffer.
+        match sub.recv().await.unwrap() {
+            CompositorEvent::FrameCommitted {
+                pixels: crate::gpu::FramePixels::Cpu(got),
+                ..
+            } => assert_eq!(got[0], 2),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(f2_weak.upgrade().is_none());
+
+        // WindowClosed drops any unread frame for that window immediately.
+        let f3 = Arc::new(vec![3u8; 64]);
+        let f3_weak = Arc::downgrade(&f3);
+        bus.publish(test_frame_event(1, f3));
+        assert!(f3_weak.upgrade().is_some());
+        bus.publish(CompositorEvent::WindowClosed { window_id: 1 });
+        assert!(f3_weak.upgrade().is_none());
+        assert!(matches!(
+            sub.recv().await.unwrap(),
+            CompositorEvent::WindowClosed { window_id: 1 }
+        ));
+
+        // Dropping the last subscriber releases any unread frames immediately.
+        let f4 = Arc::new(vec![4u8; 64]);
+        let f4_weak = Arc::downgrade(&f4);
+        bus.publish(test_frame_event(2, f4));
+        assert!(f4_weak.upgrade().is_some());
+        drop(sub);
+        assert!(f4_weak.upgrade().is_none());
+
+        // Lagged eviction must not freeze a window or keep its evicted frame pinned.
+        let bus = EventBus::new(4);
+        let mut sub = bus.subscribe();
+        let evicted = Arc::new(vec![10u8; 64]);
+        let evicted_weak = Arc::downgrade(&evicted);
+        bus.publish(test_frame_event(9, evicted));
+        for i in 0..8 {
+            bus.publish(CompositorEvent::AppState {
+                launch_id: i,
+                name: "x".into(),
+                state: LaunchState::Running,
+            });
+        }
+        assert!(matches!(
+            sub.recv().await,
+            Err(broadcast::error::RecvError::Lagged(_))
+        ));
+        bus.prune_orphaned_frames();
+        assert!(evicted_weak.upgrade().is_none());
+        // Drain the 4 remaining buffered AppState messages before testing recovery.
+        for _ in 0..4 {
+            assert!(matches!(
+                sub.recv().await.unwrap(),
+                CompositorEvent::AppState { .. }
+            ));
+        }
+        let recovered = Arc::new(vec![11u8; 64]);
+        bus.publish(test_frame_event(9, recovered));
+        match sub.recv().await.unwrap() {
+            CompositorEvent::FrameCommitted {
+                window_id: 9,
+                pixels: crate::gpu::FramePixels::Cpu(got),
+                ..
+            } => assert_eq!(got[0], 11),
+            other => panic!("expected recovered frame, got: {other:?}"),
+        }
+
+        // PopupFrame coalescing also drops superseded buffers immediately.
+        let rect = FrameRect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        };
+        let popup_ev = |v: u8| CompositorEvent::PopupFrame {
+            window_id: 42,
+            width: 4,
+            height: 4,
+            logical_width: 4,
+            logical_height: 4,
+            geometry: rect,
+            input_bounds: rect,
+            bgra: vec![v; 64],
+        };
+        bus.publish(popup_ev(1));
+        bus.publish(popup_ev(2));
+        match sub.recv().await.unwrap() {
+            CompositorEvent::PopupFrame {
+                window_id: 42,
+                bgra,
+                ..
+            } => assert_eq!(bgra[0], 2),
+            other => panic!("expected coalesced popup frame, got: {other:?}"),
+        }
     }
 }

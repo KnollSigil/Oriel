@@ -1151,6 +1151,8 @@ struct AppState {
     dmabuf_global: Option<DmabufGlobal>,
     /// Offscreen GPU renderer reading client dmabufs back into CPU frames.
     gpu: Option<GpuImporter>,
+    /// Whether the on-demand idle GPU trim timer is currently armed.
+    gpu_trim_timer_armed: bool,
     /// `wp_linux_drm_syncobj_v1` (explicit sync), when the GPU's kernel driver supports it.
     syncobj_state: Option<DrmSyncobjState>,
     /// Dmabuf readbacks for commits not yet applied, by job id.
@@ -1989,9 +1991,69 @@ impl AppState {
         crate::session::clear_x11_env();
         self.xwm = None;
         self.x11_display = None;
+        self.xwayland_client = None;
+        if self
+            .outgoing_drag
+            .as_ref()
+            .is_some_and(|d| matches!(d.data, DragData::X11(_)))
+        {
+            self.outgoing_drag = None;
+        }
         let x11_wins: Vec<X11Window> = self.x11_id_by_win.keys().copied().collect();
         for win in x11_wins {
             self.remove_x11_window(win);
+        }
+    }
+
+    fn close_child_wayland_popups(&mut self, root_parent_id: WindowId) {
+        let mut parents = vec![root_parent_id];
+        while let Some(parent_id) = parents.pop() {
+            let children: Vec<WindowId> = self
+                .popup_windows
+                .values()
+                .filter(|p| p.parent_id == parent_id)
+                .map(|p| p.window_id)
+                .collect();
+            for popup_id in children {
+                if let Some(popup) = self.popup_windows.remove(&popup_id) {
+                    let surf_id = popup.surface.wl_surface().id();
+                    self.surface_to_window.remove(&surf_id);
+                    self.forget_surface_buffer(&surf_id);
+                    if popup.announced {
+                        let _ = self.event_tx.send(CompositorEvent::WindowClosed {
+                            window_id: popup_id,
+                        });
+                    }
+                    parents.push(popup_id);
+                }
+            }
+        }
+    }
+
+    fn close_child_x11_popups(&mut self, root_parent_id: WindowId) {
+        let mut parents = vec![root_parent_id];
+        while let Some(parent_id) = parents.pop() {
+            let children: Vec<WindowId> = self
+                .x11_popups
+                .values()
+                .filter(|p| p.parent_id == parent_id)
+                .map(|p| p.window_id)
+                .collect();
+            for popup_id in children {
+                if let Some(xpop) = self.x11_popups.remove(&popup_id) {
+                    self.x11_id_by_win.retain(|_, id| *id != popup_id);
+                    if let Some(wl) = xpop.surface.wl_surface() {
+                        self.surface_to_window.remove(&wl.id());
+                        self.forget_surface_buffer(&wl.id());
+                    }
+                    if xpop.announced {
+                        let _ = self.event_tx.send(CompositorEvent::WindowClosed {
+                            window_id: popup_id,
+                        });
+                    }
+                    parents.push(popup_id);
+                }
+            }
         }
     }
 
@@ -2300,6 +2362,36 @@ impl AppState {
                     }
                 }
             }
+        }
+    }
+
+    fn ensure_gpu_trim_timer(&mut self) {
+        if self.gpu_trim_timer_armed || self.gpu.is_none() {
+            return;
+        }
+        const GPU_IDLE_TRIM_INTERVAL: Duration = Duration::from_secs(10);
+        if let Err(err) = self.loop_handle.insert_source(
+            Timer::from_duration(GPU_IDLE_TRIM_INTERVAL),
+            |_, _, state| {
+                let Some(gpu) = state.gpu.as_mut() else {
+                    state.gpu_trim_timer_armed = false;
+                    return TimeoutAction::Drop;
+                };
+                let evicted = gpu.trim_idle(crate::gpu::GPU_IDLE_TTL);
+                if evicted > 0 {
+                    debug!(evicted, "trimmed idle zero-copy GPU slots");
+                }
+                if gpu.has_idle_caches() {
+                    TimeoutAction::ToDuration(GPU_IDLE_TRIM_INTERVAL)
+                } else {
+                    state.gpu_trim_timer_armed = false;
+                    TimeoutAction::Drop
+                }
+            },
+        ) {
+            warn!(error = %err, "failed to register GPU idle trim timer");
+        } else {
+            self.gpu_trim_timer_armed = true;
         }
     }
 
@@ -3279,6 +3371,7 @@ impl AppState {
             .any(|(pixels, ..)| matches!(pixels, FramePixels::Gpu(_)));
         if let Some(gpu) = self.gpu.as_mut().filter(|_| any_in_vram) {
             if let Some(handle) = gpu.composite(width, height, layers) {
+                self.ensure_gpu_trim_timer();
                 return FramePixels::Gpu(handle);
             }
         }
@@ -4020,9 +4113,14 @@ impl CompositorHandler for AppState {
 
     fn destroyed(&mut self, surface: &WlSurface) {
         self.forget_surface_buffer(&surface.id());
+        self.pending_kde_decorations.remove(&surface.id());
         if let Some(jobs) = self.surface_readbacks.remove(&surface.id()) {
             for id in jobs {
-                self.readback_jobs.remove(&id);
+                if let Some(mut job) = self.readback_jobs.remove(&id) {
+                    if let Some(token) = job.source_token.take() {
+                        self.loop_handle.remove(token);
+                    }
+                }
             }
         }
     }
@@ -4054,6 +4152,9 @@ impl Cacheable for ReadbackJobState {
 struct ReadbackJob {
     /// The frame, once the GPU blit or readback succeeded.
     frame: Option<ImportedFrame>,
+    /// Active calloop source token for the fence/blocker wait, so destroyed or superseded
+    /// surfaces cancel pending waits instead of leaking fds and VRAM slots indefinitely.
+    source_token: Option<calloop::RegistrationToken>,
 }
 
 /// State carried through the stages of one readback.
@@ -4131,7 +4232,13 @@ impl AppState {
         with_states(surface, |states| {
             states.cached_state.get::<ReadbackJobState>().pending().job = Some(id);
         });
-        self.readback_jobs.insert(id, ReadbackJob { frame: None });
+        self.readback_jobs.insert(
+            id,
+            ReadbackJob {
+                frame: None,
+                source_token: None,
+            },
+        );
         self.surface_readbacks
             .entry(surface.id())
             .or_default()
@@ -4163,6 +4270,9 @@ impl AppState {
                         Generic::new(fd, Interest::READ, Mode::OneShot),
                         move |_, _, state| {
                             if let Some(ctx) = waiting_ctx.take() {
+                                if let Some(job) = state.readback_jobs.get_mut(&ctx.id) {
+                                    job.source_token = None;
+                                }
                                 state.run_readback(ctx);
                             }
                             Ok(PostAction::Remove)
@@ -4171,28 +4281,46 @@ impl AppState {
                     .map_err(|err| anyhow::anyhow!("{err}")),
                 Err(err) => Err(err.into()),
             };
-            if let Err(err) = inserted {
-                warn!(
-                    error = %err,
-                    "cannot wait for explicit-sync acquire point; skipping frame"
-                );
-                if let Some(ctx) = ctx.take() {
-                    self.complete_readback(ctx, None);
+            match inserted {
+                Ok(token) => {
+                    if let Some(job) = self.readback_jobs.get_mut(&id) {
+                        job.source_token = Some(token);
+                    }
                 }
-                return;
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "cannot wait for explicit-sync acquire point; skipping frame"
+                    );
+                    if let Some(ctx) = ctx.take() {
+                        self.complete_readback(ctx, None);
+                    }
+                    return;
+                }
             }
             true
         } else {
             match dmabuf.generate_blocker(Interest::READ) {
-                Ok((_blocker, source)) => self
-                    .loop_handle
-                    .insert_source(source, move |_, _, state| {
+                Ok((_blocker, source)) => match self.loop_handle.insert_source(
+                    source,
+                    move |_, _, state| {
                         if let Some(ctx) = waiting_ctx.take() {
+                            if let Some(job) = state.readback_jobs.get_mut(&ctx.id) {
+                                job.source_token = None;
+                            }
                             state.run_readback(ctx);
                         }
                         Ok(())
-                    })
-                    .is_ok(),
+                    },
+                ) {
+                    Ok(token) => {
+                        if let Some(job) = self.readback_jobs.get_mut(&id) {
+                            job.source_token = Some(token);
+                        }
+                        true
+                    }
+                    Err(_) => false,
+                },
                 // The client's rendering already finished.
                 Err(_) => false,
             }
@@ -4206,11 +4334,15 @@ impl AppState {
 
     /// Stage 2: queue the GPU copy, then (stage 3) map it once its fence signals.
     fn run_readback(&mut self, ctx: ReadbackContext) {
-        let Some(gpu) = self.gpu.as_mut() else {
-            self.complete_readback(ctx, None);
-            return;
+        let readback_res = {
+            let Some(gpu) = self.gpu.as_mut() else {
+                self.complete_readback(ctx, None);
+                return;
+            };
+            gpu.start_readback(&ctx.dmabuf, ctx.crop)
         };
-        let (readback, fence) = match gpu.start_readback(&ctx.dmabuf, ctx.crop) {
+        self.ensure_gpu_trim_timer();
+        let (readback, fence) = match readback_res {
             Ok(Readback::Ready(frame)) => {
                 self.complete_readback(ctx, Some(frame));
                 return;
@@ -4227,21 +4359,32 @@ impl AppState {
             }
         };
 
+        let job_id = ctx.id;
         let job = Rc::new(Cell::new(Some((ctx, readback))));
         let fenced_job = Rc::clone(&job);
         let inserted = self.loop_handle.insert_source(
             Generic::new(fence, Interest::READ, Mode::OneShot),
             move |_, _, state| {
                 if let Some((ctx, readback)) = fenced_job.take() {
+                    if let Some(entry) = state.readback_jobs.get_mut(&ctx.id) {
+                        entry.source_token = None;
+                    }
                     state.finish_readback(ctx, readback);
                 }
                 Ok(PostAction::Remove)
             },
         );
-        if let Err(err) = inserted {
-            warn!(error = %err, "failed to watch readback fence; mapping synchronously");
-            if let Some((ctx, readback)) = job.take() {
-                self.finish_readback(ctx, readback);
+        match inserted {
+            Ok(token) => {
+                if let Some(entry) = self.readback_jobs.get_mut(&job_id) {
+                    entry.source_token = Some(token);
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to watch readback fence; mapping synchronously");
+                if let Some((ctx, readback)) = job.take() {
+                    self.finish_readback(ctx, readback);
+                }
             }
         }
     }
@@ -4249,24 +4392,47 @@ impl AppState {
     /// Without an exportable fence, check it on a short timer instead of blocking the loop.
     fn poll_readback(&mut self, ctx: ReadbackContext, readback: PendingReadback, fence: EGLFence) {
         const POLL_INTERVAL: Duration = Duration::from_millis(1);
+        const MAX_POLL_DURATION: Duration = Duration::from_secs(5);
+        let job_id = ctx.id;
+        let deadline = Instant::now() + MAX_POLL_DURATION;
         let job = Rc::new(Cell::new(Some((ctx, readback))));
         let polled_job = Rc::clone(&job);
         let inserted = self.loop_handle.insert_source(
             Timer::from_duration(POLL_INTERVAL),
             move |_, _, state| {
                 if !fence.is_signaled() {
-                    return TimeoutAction::ToDuration(POLL_INTERVAL);
+                    if Instant::now() < deadline {
+                        return TimeoutAction::ToDuration(POLL_INTERVAL);
+                    }
+                    warn!("timed out waiting for EGL readback fence; dropping frame");
+                    if let Some((ctx, _readback)) = polled_job.take() {
+                        if let Some(entry) = state.readback_jobs.get_mut(&ctx.id) {
+                            entry.source_token = None;
+                        }
+                        state.complete_readback(ctx, None);
+                    }
+                    return TimeoutAction::Drop;
                 }
                 if let Some((ctx, readback)) = polled_job.take() {
+                    if let Some(entry) = state.readback_jobs.get_mut(&ctx.id) {
+                        entry.source_token = None;
+                    }
                     state.finish_readback(ctx, readback);
                 }
                 TimeoutAction::Drop
             },
         );
-        if let Err(err) = inserted {
-            warn!(error = %err, "failed to poll readback fence; mapping synchronously");
-            if let Some((ctx, readback)) = job.take() {
-                self.finish_readback(ctx, readback);
+        match inserted {
+            Ok(token) => {
+                if let Some(entry) = self.readback_jobs.get_mut(&job_id) {
+                    entry.source_token = Some(token);
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to poll readback fence; mapping synchronously");
+                if let Some((ctx, readback)) = job.take() {
+                    self.finish_readback(ctx, readback);
+                }
             }
         }
     }
@@ -4297,17 +4463,30 @@ impl AppState {
     /// Take the readback for the commit being applied. Earlier jobs of the surface belong to
     /// commits that were applied or merged away, so they are dropped too.
     fn take_readback(&mut self, surface: &WlSurface, id: u64) -> Option<ImportedFrame> {
+        let mut empty = false;
         if let Some(queue) = self.surface_readbacks.get_mut(&surface.id()) {
             while queue.front().is_some_and(|&queued| queued < id) {
                 if let Some(stale) = queue.pop_front() {
-                    self.readback_jobs.remove(&stale);
+                    if let Some(mut job) = self.readback_jobs.remove(&stale) {
+                        if let Some(token) = job.source_token.take() {
+                            self.loop_handle.remove(token);
+                        }
+                    }
                 }
             }
             if queue.front() == Some(&id) {
                 queue.pop_front();
             }
+            empty = queue.is_empty();
         }
-        self.readback_jobs.remove(&id)?.frame
+        if empty {
+            self.surface_readbacks.remove(&surface.id());
+        }
+        let mut job = self.readback_jobs.remove(&id)?;
+        if let Some(token) = job.source_token.take() {
+            self.loop_handle.remove(token);
+        }
+        job.frame
     }
 
     /// Add one commit's damage to what `surface` has pending for its next composite. A frame
@@ -4574,6 +4753,7 @@ impl XdgShellHandler for AppState {
                     }
                 }
             }
+            self.close_child_wayland_popups(window_id);
             self.resync_dialogs();
             debug!(window_id, "xdg_toplevel destroyed");
         }
@@ -4736,6 +4916,7 @@ impl XdgShellHandler for AppState {
                         .event_tx
                         .send(CompositorEvent::WindowClosed { window_id });
                 }
+                self.close_child_wayland_popups(window_id);
             }
         }
     }
@@ -5232,7 +5413,8 @@ pub(crate) fn write_fd_idle(raw: std::os::fd::RawFd, bytes: &[u8], idle: Duratio
             events: libc::POLLOUT,
             revents: 0,
         };
-        let rc = unsafe { libc::poll(&mut pfd, 1, rem.as_millis().min(i32::MAX as u128) as i32) };
+        let timeout_ms = rem.as_millis().max(1).min(i32::MAX as u128) as i32;
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
         if rc < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
@@ -5636,6 +5818,7 @@ impl AppState {
                     .event_tx
                     .send(CompositorEvent::WindowClosed { window_id });
             }
+            self.close_child_x11_popups(window_id);
             self.resync_dialogs();
         } else if let Some(xpop) = self.x11_popups.remove(&window_id) {
             debug!(
@@ -5653,6 +5836,7 @@ impl AppState {
                     .event_tx
                     .send(CompositorEvent::WindowClosed { window_id });
             }
+            self.close_child_x11_popups(window_id);
         }
     }
 }
@@ -7510,6 +7694,7 @@ fn run_compositor_loop(
         dmabuf_state,
         dmabuf_global,
         gpu,
+        gpu_trim_timer_armed: false,
         syncobj_state,
         readback_jobs: HashMap::new(),
         next_readback_job: 0,

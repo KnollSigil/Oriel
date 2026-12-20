@@ -12,7 +12,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
@@ -41,6 +41,59 @@ pub struct CapturedFrame {
     pub pixels: FramePixels,
 }
 
+/// Latest-wins per-window mailbox from the PipeWire capture thread to the attach loop.
+/// Keeps at most one unread `CapturedFrame` (and its VRAM slot) per window.
+#[derive(Clone)]
+pub struct FrameMailbox {
+    frames: Arc<Mutex<HashMap<WindowId, CapturedFrame>>>,
+    ping: calloop::ping::Ping,
+}
+
+impl FrameMailbox {
+    pub fn new() -> Result<(Self, calloop::ping::PingSource)> {
+        let (ping, source) = calloop::ping::make_ping()
+            .context("failed to create calloop ping for KWin frame mailbox")?;
+        Ok((
+            Self {
+                frames: Arc::new(Mutex::new(HashMap::new())),
+                ping,
+            },
+            source,
+        ))
+    }
+
+    pub fn push(&self, frame: CapturedFrame) {
+        let (replaced, should_ping) = {
+            let mut map = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+            let was_empty = map.is_empty();
+            let replaced = map.insert(frame.window_id, frame);
+            (replaced, was_empty)
+        };
+        drop(replaced);
+        if should_ping {
+            self.ping.ping();
+        }
+    }
+
+    pub fn remove(&self, window_id: WindowId) {
+        let removed = self
+            .frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&window_id);
+        drop(removed);
+    }
+
+    pub fn drain(&self) -> Vec<CapturedFrame> {
+        self.frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, frame)| frame)
+            .collect()
+    }
+}
+
 enum CaptureCmd {
     AddStream { window_id: WindowId, node_id: u32 },
     RemoveStream { window_id: WindowId },
@@ -50,24 +103,32 @@ enum CaptureCmd {
 /// Handle to the background PipeWire capture thread.
 pub struct PipewireCapture {
     cmd_tx: pw::channel::Sender<CaptureCmd>,
+    frames: FrameMailbox,
     thread: Option<JoinHandle<()>>,
 }
 
 impl PipewireCapture {
     /// Start the PipeWire capture thread connected to `pipewire_socket` (typically
-    /// `<attached_runtime_dir>/pipewire-0`). Captured frames are sent to `frame_tx`.
+    /// `<attached_runtime_dir>/pipewire-0`). Captured frames are published to `frames`.
     pub fn start(
         pipewire_socket: PathBuf,
         gpu_mode: GpuMode,
-        frame_tx: calloop::channel::Sender<CapturedFrame>,
+        frames: FrameMailbox,
     ) -> Result<Self> {
         let (cmd_tx, cmd_rx) = pw::channel::channel::<CaptureCmd>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
+        let frames_for_thread = frames.clone();
 
         let thread = std::thread::Builder::new()
             .name("oriel-kwin-pw".into())
             .spawn(move || {
-                run_pw_thread(pipewire_socket, gpu_mode, cmd_rx, frame_tx, ready_tx);
+                run_pw_thread(
+                    pipewire_socket,
+                    gpu_mode,
+                    cmd_rx,
+                    frames_for_thread,
+                    ready_tx,
+                );
             })
             .context("failed to spawn KWin PipeWire capture thread")?;
 
@@ -77,6 +138,7 @@ impl PipewireCapture {
 
         Ok(Self {
             cmd_tx,
+            frames,
             thread: Some(thread),
         })
     }
@@ -88,6 +150,7 @@ impl PipewireCapture {
     }
 
     pub fn remove_stream(&self, window_id: WindowId) {
+        self.frames.remove(window_id);
         let _ = self.cmd_tx.send(CaptureCmd::RemoveStream { window_id });
     }
 }
@@ -109,7 +172,7 @@ struct ActiveStream {
 struct StreamUserData {
     window_id: WindowId,
     gpu: Rc<RefCell<Option<GpuImporter>>>,
-    frame_tx: calloop::channel::Sender<CapturedFrame>,
+    frame_tx: FrameMailbox,
     cur_format: Option<NegotiatedFormat>,
 }
 
@@ -125,7 +188,7 @@ fn run_pw_thread(
     pipewire_socket: PathBuf,
     gpu_mode: GpuMode,
     cmd_rx: pw::channel::Receiver<CaptureCmd>,
-    frame_tx: calloop::channel::Sender<CapturedFrame>,
+    frame_tx: FrameMailbox,
     ready_tx: std::sync::mpsc::Sender<Result<()>>,
 ) {
     pw::init();
@@ -213,9 +276,21 @@ fn run_pw_thread(
         }
         CaptureCmd::RemoveStream { window_id } => {
             streams_for_cmds.borrow_mut().remove(&window_id);
+            let is_empty = streams_for_cmds.borrow().is_empty();
+            if let Some(gpu) = gpu_for_cmds.borrow_mut().as_mut() {
+                let ttl = if is_empty {
+                    std::time::Duration::ZERO
+                } else {
+                    crate::gpu::GPU_IDLE_TTL
+                };
+                gpu.trim_idle(ttl);
+            }
         }
         CaptureCmd::Quit => {
             streams_for_cmds.borrow_mut().clear();
+            if let Some(gpu) = gpu_for_cmds.borrow_mut().as_mut() {
+                gpu.trim_idle(std::time::Duration::ZERO);
+            }
             ml_quit.quit();
         }
     });
@@ -247,7 +322,7 @@ fn create_window_stream(
     window_id: WindowId,
     node_id: u32,
     gpu: Rc<RefCell<Option<GpuImporter>>>,
-    frame_tx: calloop::channel::Sender<CapturedFrame>,
+    frame_tx: FrameMailbox,
     offered_modifiers: &[u64],
 ) -> Result<ActiveStream> {
     let stream = pw::stream::StreamRc::new(
@@ -371,11 +446,11 @@ fn create_window_stream(
             let first_type = datas[0].type_();
             if first_type == DataType::DmaBuf {
                 if let Some(frame) = import_dmabuf_frame(ud, fmt, datas) {
-                    let _ = ud.frame_tx.send(frame);
+                    ud.frame_tx.push(frame);
                 }
             } else if first_type == DataType::MemFd || first_type == DataType::MemPtr {
                 if let Some(frame) = import_shm_frame(ud.window_id, fmt, &mut datas[0]) {
-                    let _ = ud.frame_tx.send(frame);
+                    ud.frame_tx.push(frame);
                 }
             }
         })
