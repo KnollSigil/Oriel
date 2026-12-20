@@ -835,19 +835,29 @@ impl ClientApp {
     }
 
     fn apply_tablet_tool_cursor(&mut self, tool_id: u32) {
-        let Some(tool) = self.tablet_tools.get(&tool_id) else {
+        let Self {
+            tablet_tools,
+            pool,
+            compositor_state,
+            qh,
+            viewporter,
+            ..
+        } = self;
+        let Some(tool) = tablet_tools.get_mut(&tool_id) else {
             return;
         };
+        if tool.current_window_id.is_none() || tool.last_proximity_in_serial == 0 {
+            return;
+        }
         let serial = tool.last_proximity_in_serial;
-        let proxy = tool.proxy.clone();
-        let cursor_shape_dev = tool.cursor_shape_device.clone();
-        let cursor = match &tool.last_cursor {
+        let (w, h, lw, lh, hotspot_x, hotspot_y, bgra) = match &tool.last_cursor {
             ActiveCursor::Hidden => {
-                proxy.set_cursor(serial, None, 0, 0);
+                tool.proxy.set_cursor(serial, None, 0, 0);
                 return;
             }
             ActiveCursor::Named(icon) => {
-                if let Some(dev) = cursor_shape_dev {
+                // Named tablet cursors require `wp_cursor_shape_manager_v1`.
+                if let Some(dev) = &tool.cursor_shape_device {
                     dev.set_shape(serial, cursor_icon_to_wp_shape(*icon, dev.version()));
                 }
                 return;
@@ -867,10 +877,9 @@ impl ClientApp {
                 (*logical_height).max(1),
                 *hotspot_x,
                 *hotspot_y,
-                bgra.clone(),
+                bgra.as_slice(),
             ),
         };
-        let (w, h, lw, lh, hotspot_x, hotspot_y, bgra) = cursor;
         let Some(byte_len) = w
             .checked_mul(h)
             .and_then(|px| px.checked_mul(4))
@@ -881,12 +890,6 @@ impl ClientApp {
         if w == 0 || h == 0 || w > MAX_CURSOR_DIM || h > MAX_CURSOR_DIM || bgra.len() < byte_len {
             return;
         }
-        let compositor_state = &self.compositor_state;
-        let qh = &self.qh;
-        let viewporter = &self.viewporter;
-        let Some(tool) = self.tablet_tools.get_mut(&tool_id) else {
-            return;
-        };
         let surf = tool
             .cursor_surface
             .get_or_insert_with(|| compositor_state.create_surface(qh))
@@ -898,8 +901,7 @@ impl ClientApp {
         }
         let stride = (w * 4) as i32;
         if let Ok((buffer, canvas)) =
-            self.pool
-                .create_buffer(w as i32, h as i32, stride, wl_shm::Format::Argb8888)
+            pool.create_buffer(w as i32, h as i32, stride, wl_shm::Format::Argb8888)
         {
             canvas[..byte_len].copy_from_slice(&bgra[..byte_len]);
             if let Some(vp) = &tool.cursor_viewport {
@@ -910,8 +912,9 @@ impl ClientApp {
             } else {
                 surf.set_buffer_scale(1);
             }
-            proxy.set_cursor(serial, Some(&surf), hotspot_x, hotspot_y);
             if buffer.attach_to(&surf).is_ok() {
+                tool.proxy
+                    .set_cursor(serial, Some(&surf), hotspot_x, hotspot_y);
                 surf.damage_buffer(0, 0, w as i32, h as i32);
                 surf.commit();
             }
@@ -922,6 +925,9 @@ impl ClientApp {
         let Some(tool) = self.tablet_tools.get(&tool_id) else {
             return;
         };
+        if tool.current_window_id.is_none() || tool.last_proximity_in_serial == 0 {
+            return;
+        }
         if let Some(dev) = &tool.cursor_shape_device {
             dev.set_shape(
                 tool.last_proximity_in_serial,
@@ -1396,6 +1402,15 @@ impl ClientApp {
                 if let Some(rp) = self.popups.remove(&window_id) {
                     self.surface_to_remote
                         .remove(&rp.popup.wl_surface().id().protocol_id());
+                }
+                for tool in self.tablet_tools.values_mut() {
+                    if tool.current_window_id == Some(window_id) {
+                        tool.current_window_id = None;
+                        tool.border_resize_active = false;
+                        tool.tip_down = false;
+                        tool.pressed_buttons.clear();
+                        tool.last_pos = None;
+                    }
                 }
                 self.latest_frames.lock().unwrap().remove(&window_id);
                 self.apply_waiting_dialog_parents();
@@ -3919,8 +3934,10 @@ impl Dispatch2<ZwpTabletToolV2, ClientApp> for () {
             }
             zwp_tablet_tool_v2::Event::ProximityOut => {
                 if let Some(tool) = state.tablet_tools.get_mut(&tool_id) {
+                    tool.pending.window_id = tool.pending.window_id.or(tool.current_window_id);
                     tool.border_resize_active = false;
                     tool.last_cursor = ActiveCursor::Named(CursorIcon::Default);
+                    tool.last_proximity_in_serial = 0;
                     tool.tip_down = false;
                     tool.pressed_buttons.clear();
                     tool.current_window_id = None;

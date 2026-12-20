@@ -1266,6 +1266,8 @@ struct ServerTabletTool {
     emulating_pointer: bool,
     emulated_tip_down: bool,
     emulated_buttons: HashSet<u32>,
+    native_tip_down: bool,
+    native_buttons: HashSet<u32>,
     cursor_surface: Option<WlSurface>,
     last_cursor_bitmap: Option<(u32, u32, u32, u32, i32, i32, Vec<u8>)>,
 }
@@ -2019,6 +2021,7 @@ impl AppState {
                     let surf_id = popup.surface.wl_surface().id();
                     self.surface_to_window.remove(&surf_id);
                     self.forget_surface_buffer(&surf_id);
+                    self.release_tools_for_window(popup_id);
                     if popup.announced {
                         let _ = self.event_tx.send(CompositorEvent::WindowClosed {
                             window_id: popup_id,
@@ -2046,6 +2049,7 @@ impl AppState {
                         self.surface_to_window.remove(&wl.id());
                         self.forget_surface_buffer(&wl.id());
                     }
+                    self.release_tools_for_window(popup_id);
                     if xpop.announced {
                         let _ = self.event_tx.send(CompositorEvent::WindowClosed {
                             window_id: popup_id,
@@ -2395,24 +2399,16 @@ impl AppState {
         }
     }
 
-    /// Press or release `button` over `window_id`; a press focuses and raises the window.
-    fn pointer_button(
-        &mut self,
-        serial: Serial,
-        time_ms: u32,
-        window_id: WindowId,
-        button: u32,
-        pressed: bool,
-    ) {
-        self.focused_window_id = window_id;
-        if pressed {
-            self.focus_window_on_press(window_id, serial);
-        }
-        if pressed {
-            self.pressed_buttons.insert(button);
-        } else {
-            self.pressed_buttons.remove(&button);
-        }
+    fn any_emulated_tool_holds(&self, exclude_tool: Option<u32>, button: u32) -> bool {
+        self.tablet_tools.iter().any(|(&tid, t)| {
+            Some(tid) != exclude_tool
+                && t.emulating_pointer
+                && (t.emulated_buttons.contains(&button)
+                    || (button == BTN_LEFT && t.emulated_tip_down))
+        })
+    }
+
+    fn emit_raw_pointer_button(&mut self, serial: Serial, time_ms: u32, button: u32, pressed: bool) {
         if let Some(pointer) = self.seat.get_pointer() {
             let state = if pressed {
                 smithay::backend::input::ButtonState::Pressed
@@ -2429,6 +2425,30 @@ impl AppState {
                 },
             );
             pointer.frame(self);
+        }
+    }
+
+    /// Press or release `button` over `window_id`; a press focuses and raises the window.
+    fn pointer_button(
+        &mut self,
+        serial: Serial,
+        time_ms: u32,
+        window_id: WindowId,
+        button: u32,
+        pressed: bool,
+    ) {
+        self.focused_window_id = window_id;
+        if pressed {
+            self.focus_window_on_press(window_id, serial);
+        }
+        let other_held = self.any_emulated_tool_holds(None, button);
+        let emit = if pressed {
+            self.pressed_buttons.insert(button) && !other_held
+        } else {
+            self.pressed_buttons.remove(&button) && !other_held
+        };
+        if emit {
+            self.emit_raw_pointer_button(serial, time_ms, button, pressed);
         }
     }
 
@@ -4754,6 +4774,7 @@ impl XdgShellHandler for AppState {
                 }
             }
             self.close_child_wayland_popups(window_id);
+            self.release_tools_for_window(window_id);
             self.resync_dialogs();
             debug!(window_id, "xdg_toplevel destroyed");
         }
@@ -4917,6 +4938,7 @@ impl XdgShellHandler for AppState {
                         .send(CompositorEvent::WindowClosed { window_id });
                 }
                 self.close_child_wayland_popups(window_id);
+                self.release_tools_for_window(window_id);
             }
         }
     }
@@ -5819,6 +5841,7 @@ impl AppState {
                     .send(CompositorEvent::WindowClosed { window_id });
             }
             self.close_child_x11_popups(window_id);
+            self.release_tools_for_window(window_id);
             self.resync_dialogs();
         } else if let Some(xpop) = self.x11_popups.remove(&window_id) {
             debug!(
@@ -5837,6 +5860,7 @@ impl AppState {
                     .send(CompositorEvent::WindowClosed { window_id });
             }
             self.close_child_x11_popups(window_id);
+            self.release_tools_for_window(window_id);
         }
     }
 }
@@ -6617,6 +6641,10 @@ impl AppState {
         // NOTE: Smithay's `WpTabletHandle::new_instance` emits `wp_tablet.id(usb_id.0, usb_id.1)`
         // and the `zwp_tablet_v2::id` protocol event takes `(vid, pid)`, so keep `(vid, pid)` order
         // here despite Smithay's doc comment on `TabletDescriptor::usb_id`.
+        let name = oriel_proto::sanitize_tablet_string(name);
+        let path = path
+            .map(oriel_proto::sanitize_tablet_string)
+            .filter(|s| !s.is_empty());
         let mut desc = TabletDescriptor {
             name,
             usb_id,
@@ -6691,6 +6719,8 @@ impl AppState {
                 emulating_pointer: false,
                 emulated_tip_down: false,
                 emulated_buttons: HashSet::new(),
+                native_tip_down: false,
+                native_buttons: HashSet::new(),
                 cursor_surface: None,
                 last_cursor_bitmap: None,
             },
@@ -6704,12 +6734,18 @@ impl AppState {
         if !tool.emulating_pointer {
             return;
         }
-        let window_id = tool.current_window_id.unwrap_or(self.focused_window_id);
-        let held: Vec<u32> = tool.emulated_buttons.drain().collect();
-        tool.emulated_tip_down = false;
+        let mut held: Vec<u32> = tool.emulated_buttons.drain().collect();
+        let was_tip = std::mem::take(&mut tool.emulated_tip_down);
+        if was_tip && !held.contains(&BTN_LEFT) {
+            held.push(BTN_LEFT);
+        }
         tool.emulating_pointer = false;
         for button in held {
-            self.pointer_button(serial, time_ms, window_id, button, false);
+            if !self.pressed_buttons.contains(&button)
+                && !self.any_emulated_tool_holds(Some(tool_id), button)
+            {
+                self.emit_raw_pointer_button(serial, time_ms, button, false);
+            }
         }
         if let Some(pointer) = self.seat.get_pointer() {
             let location = pointer.current_location();
@@ -6744,6 +6780,43 @@ impl AppState {
         self.tablet_tools.remove(&tool_id);
         self.seat.tablet_seat().remove_tool(&desc);
         debug!(tool_id, "tablet tool removed");
+    }
+
+    fn release_tools_for_window(&mut self, window_id: WindowId) {
+        let matching: Vec<u32> = self
+            .tablet_tools
+            .iter()
+            .filter_map(|(&tid, t)| (t.current_window_id == Some(window_id)).then_some(tid))
+            .collect();
+        if matching.is_empty() {
+            return;
+        }
+        let serial = SERIAL_COUNTER.next_serial();
+        let time_ms = self.start_time.elapsed().as_millis() as u32;
+        let time = InputTime::from_millis(time_ms);
+        for tool_id in matching {
+            let Some((handle, was_emulating, was_in_prox)) = self
+                .tablet_tools
+                .get(&tool_id)
+                .map(|t| (t.handle.clone(), t.emulating_pointer, t.in_proximity))
+            else {
+                continue;
+            };
+            if was_emulating {
+                self.release_tablet_emulation(tool_id, serial, time_ms);
+            } else if was_in_prox {
+                handle.proximity_out(self, &ProximityOutEvent { serial, time });
+                handle.frame(self, time);
+            }
+            if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+                t.in_proximity = false;
+                t.native_tip_down = false;
+                t.native_buttons.clear();
+                t.current_window_id = None;
+                t.active_tablet_id = None;
+                t.last_pos = None;
+            }
+        }
     }
 
     fn release_all_tablets_and_tools(&mut self, serial: Serial, time_ms: u32) {
@@ -6827,6 +6900,8 @@ impl AppState {
                     in_proximity = false;
                     if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
                         t.in_proximity = false;
+                        t.native_tip_down = false;
+                        t.native_buttons.clear();
                     }
                 }
                 emulating_pointer = true;
@@ -6859,45 +6934,73 @@ impl AppState {
                     pointer.frame(self);
                 }
             }
-            for &tip_down in &frame.tip_events {
+            for &tip_down in frame
+                .tip_events
+                .iter()
+                .take(oriel_proto::MAX_TABLET_EVENTS_PER_FRAME)
+            {
                 if let Some(wid) = window_id {
-                    let prev_down = self
-                        .tablet_tools
-                        .get(&tool_id)
-                        .is_some_and(|t| t.emulated_tip_down);
-                    if tip_down != prev_down {
-                        if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
-                            t.emulated_tip_down = tip_down;
-                            if tip_down {
-                                t.emulated_buttons.insert(BTN_LEFT);
-                            } else {
-                                t.emulated_buttons.remove(&BTN_LEFT);
-                            }
+                    let emit = self.tablet_tools.get_mut(&tool_id).and_then(|t| {
+                        oriel_proto::apply_tablet_emulated_tip(
+                            &mut t.emulated_tip_down,
+                            &t.emulated_buttons,
+                            tip_down,
+                        )
+                    });
+                    if let Some(pressed) = emit {
+                        if pressed {
+                            self.focused_window_id = wid;
+                            self.focus_window_on_press(wid, serial);
                         }
-                        self.pointer_button(serial, time.millis(), wid, BTN_LEFT, tip_down);
+                        if !self.pressed_buttons.contains(&BTN_LEFT)
+                            && !self.any_emulated_tool_holds(Some(tool_id), BTN_LEFT)
+                        {
+                            self.emit_raw_pointer_button(serial, time.millis(), BTN_LEFT, pressed);
+                        }
                     }
                 }
             }
-            for &(button, pressed) in &frame.buttons {
+            for &(button, pressed) in frame
+                .buttons
+                .iter()
+                .take(oriel_proto::MAX_TABLET_EVENTS_PER_FRAME)
+            {
                 if let (Some(wid), Some(ptr_btn)) =
                     (window_id, oriel_proto::map_stylus_button_to_pointer(button))
                 {
-                    if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+                    let should_emit = self.tablet_tools.get_mut(&tool_id).is_some_and(|t| {
+                        oriel_proto::apply_tablet_emulated_button(
+                            t.emulated_tip_down,
+                            &mut t.emulated_buttons,
+                            ptr_btn,
+                            pressed,
+                        )
+                    });
+                    if should_emit {
                         if pressed {
-                            t.emulated_buttons.insert(ptr_btn);
-                        } else {
-                            t.emulated_buttons.remove(&ptr_btn);
+                            self.focused_window_id = wid;
+                            self.focus_window_on_press(wid, serial);
+                        }
+                        if !self.pressed_buttons.contains(&ptr_btn)
+                            && !self.any_emulated_tool_holds(Some(tool_id), ptr_btn)
+                        {
+                            self.emit_raw_pointer_button(serial, time.millis(), ptr_btn, pressed);
                         }
                     }
-                    self.pointer_button(serial, time.millis(), wid, ptr_btn, pressed);
                 }
             }
-            if let Some((degrees, _clicks)) = frame.wheel {
-                if degrees.is_finite() && degrees != 0.0 {
+            if let Some((degrees, clicks)) = frame.wheel {
+                let has_deg = degrees.is_finite() && degrees != 0.0;
+                if has_deg || clicks != 0 {
                     if let Some(pointer) = self.seat.get_pointer() {
-                        let axis_frame = AxisFrame::new(time)
-                            .source(AxisSource::Wheel)
-                            .value(Axis::Vertical, degrees);
+                        let mut axis_frame = AxisFrame::new(time).source(AxisSource::Wheel);
+                        if has_deg {
+                            axis_frame = axis_frame.value(Axis::Vertical, degrees);
+                        }
+                        if clicks != 0 {
+                            axis_frame =
+                                axis_frame.v120(Axis::Vertical, clicks.saturating_mul(120));
+                        }
                         pointer.axis(self, axis_frame);
                         pointer.frame(self);
                     }
@@ -6955,10 +7058,25 @@ impl AppState {
         let mut did_proximity_in = false;
         if frame.proximity_in.is_some() || (!in_proximity && focus.is_some() && !frame.proximity_out)
         {
+            if in_proximity && frame.proximity_in.is_some() && prev_window_id != window_id {
+                handle.proximity_out(self, &ProximityOutEvent { serial, time });
+                handle.frame(self, time);
+                in_proximity = false;
+                if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+                    t.in_proximity = false;
+                    t.native_tip_down = false;
+                    t.native_buttons.clear();
+                }
+            }
             let tablet = tablet_id
                 .and_then(|tid| self.tablets.get(&tid))
                 .map(|(_, t)| t.clone())
-                .or_else(|| self.tablets.values().next().map(|(_, t)| t.clone()));
+                .or_else(|| {
+                    self.tablets
+                        .iter()
+                        .min_by_key(|(&id, _)| id)
+                        .map(|(_, (_, t))| t.clone())
+                });
             if let Some(tablet) = tablet {
                 handle.proximity_in(
                     self,
@@ -6996,7 +7114,19 @@ impl AppState {
                     handle.axis(self, ax);
                 }
             }
-            for &tip_down in &frame.tip_events {
+            for &tip_down in frame
+                .tip_events
+                .iter()
+                .take(oriel_proto::MAX_TABLET_EVENTS_PER_FRAME)
+            {
+                let changed = self.tablet_tools.get_mut(&tool_id).is_some_and(|t| {
+                    let diff = t.native_tip_down != tip_down;
+                    t.native_tip_down = tip_down;
+                    diff
+                });
+                if !changed {
+                    continue;
+                }
                 if tip_down {
                     if let Some(wid) = window_id {
                         self.focus_window_on_press(wid, serial);
@@ -7006,7 +7136,25 @@ impl AppState {
                     handle.up(self, &TabletUpEvent { serial, time });
                 }
             }
-            for &(button, pressed) in &frame.buttons {
+            for &(button, pressed) in frame
+                .buttons
+                .iter()
+                .take(oriel_proto::MAX_TABLET_EVENTS_PER_FRAME)
+            {
+                let changed = self.tablet_tools.get_mut(&tool_id).is_some_and(|t| {
+                    if pressed {
+                        if t.native_buttons.len() >= oriel_proto::MAX_TABLET_BUTTONS {
+                            false
+                        } else {
+                            t.native_buttons.insert(button)
+                        }
+                    } else {
+                        t.native_buttons.remove(&button)
+                    }
+                });
+                if !changed {
+                    continue;
+                }
                 if pressed {
                     if let Some(wid) = window_id {
                         self.focus_window_on_press(wid, serial);
@@ -7031,12 +7179,21 @@ impl AppState {
                 handle.proximity_out(self, &ProximityOutEvent { serial, time });
                 if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
                     t.in_proximity = false;
-                    t.current_window_id = None;
-                    t.active_tablet_id = None;
-                    t.last_pos = None;
+                    t.native_tip_down = false;
+                    t.native_buttons.clear();
                 }
             }
             handle.frame(self, time);
+        }
+        if frame.proximity_out {
+            if let Some(t) = self.tablet_tools.get_mut(&tool_id) {
+                t.in_proximity = false;
+                t.native_tip_down = false;
+                t.native_buttons.clear();
+                t.current_window_id = None;
+                t.active_tablet_id = None;
+                t.last_pos = None;
+            }
         }
     }
 }
@@ -8943,5 +9100,4 @@ mod tests {
         // Still held afterwards, so the final release from the client lifts it.
         assert!(keyboard.pressed_keys().contains(&Keycode::from(KEY_A + 8)));
     }
-
 }

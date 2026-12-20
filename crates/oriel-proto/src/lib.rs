@@ -226,6 +226,68 @@ pub const MAX_TABLETS: usize = 32;
 /// Maximum number of graphics tablet tools tracked per session.
 pub const MAX_TABLET_TOOLS: usize = 64;
 
+/// Maximum number of tip or button transitions accepted in a single [`TabletToolFrame`].
+pub const MAX_TABLET_EVENTS_PER_FRAME: usize = 64;
+
+/// Maximum number of simultaneously held native buttons tracked per tablet tool.
+pub const MAX_TABLET_BUTTONS: usize = 32;
+
+/// Linux `evdev` code for `BTN_LEFT`, shared by stylus tip contact and mapped left-click buttons.
+pub const TABLET_BTN_LEFT: u32 = 0x110;
+
+/// Apply a stylus tip transition to `(tip_down, buttons)` and return `Some(pressed)` when the
+/// unified [`TABLET_BTN_LEFT`] state changes.
+pub fn apply_tablet_emulated_tip(
+    tip_down: &mut bool,
+    buttons: &std::collections::HashSet<u32>,
+    pressed: bool,
+) -> Option<bool> {
+    let prev = *tip_down || buttons.contains(&TABLET_BTN_LEFT);
+    *tip_down = pressed;
+    let next = *tip_down || buttons.contains(&TABLET_BTN_LEFT);
+    (prev != next).then_some(next)
+}
+
+/// Apply a mapped pointer button transition to `(tip_down, buttons)` and return `true` when a
+/// pointer button event should be emitted.
+pub fn apply_tablet_emulated_button(
+    tip_down: bool,
+    buttons: &mut std::collections::HashSet<u32>,
+    ptr_btn: u32,
+    pressed: bool,
+) -> bool {
+    if ptr_btn == TABLET_BTN_LEFT {
+        let prev = tip_down || buttons.contains(&TABLET_BTN_LEFT);
+        if pressed {
+            buttons.insert(TABLET_BTN_LEFT);
+        } else {
+            buttons.remove(&TABLET_BTN_LEFT);
+        }
+        let next = tip_down || buttons.contains(&TABLET_BTN_LEFT);
+        prev != next
+    } else if pressed {
+        buttons.insert(ptr_btn)
+    } else {
+        buttons.remove(&ptr_btn)
+    }
+}
+
+/// Maximum UTF-8 byte length accepted for tablet metadata strings (`name`, `path`).
+pub const MAX_TABLET_STR_LEN: usize = 256;
+
+/// Strip embedded NUL bytes and truncate `s` on a UTF-8 char boundary to [`MAX_TABLET_STR_LEN`].
+pub fn sanitize_tablet_string(mut s: String) -> String {
+    s.retain(|c| c != '\0');
+    if s.len() > MAX_TABLET_STR_LEN {
+        let mut end = MAX_TABLET_STR_LEN;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+    s
+}
+
 /// Tablet tool capability bitmask matching `zwp_tablet_tool_v2::Capability`.
 pub const TABLET_CAP_TILT: u32 = 1 << 0;
 pub const TABLET_CAP_PRESSURE: u32 = 1 << 1;
@@ -1762,5 +1824,25 @@ mod tests {
             (tablet_i16_to_signed_unit_f64(-70000) * 65535.0) as i32,
             -65535
         );
+
+        assert_eq!(sanitize_tablet_string("Wa\0com\0 Pro".into()), "Wacom Pro");
+        let long_utf8 = "é".repeat(MAX_TABLET_STR_LEN);
+        let sanitized = sanitize_tablet_string(long_utf8);
+        assert!(sanitized.len() <= MAX_TABLET_STR_LEN);
+        assert_eq!(sanitized.len() % 2, 0);
+        assert!(std::str::from_utf8(sanitized.as_bytes()).is_ok());
+
+        // Unified tip + BTN_LEFT state machine.
+        let mut tip = false;
+        let mut buttons = std::collections::HashSet::new();
+        assert_eq!(apply_tablet_emulated_tip(&mut tip, &buttons, true), Some(true));
+        assert_eq!(apply_tablet_emulated_tip(&mut tip, &buttons, true), None);
+        assert!(!apply_tablet_emulated_button(tip, &mut buttons, TABLET_BTN_LEFT, true));
+        assert_eq!(apply_tablet_emulated_tip(&mut tip, &buttons, false), None);
+        assert!(apply_tablet_emulated_button(tip, &mut buttons, TABLET_BTN_LEFT, false));
+        assert!(!apply_tablet_emulated_button(tip, &mut buttons, TABLET_BTN_LEFT, false));
+        assert!(apply_tablet_emulated_button(tip, &mut buttons, 0x111, true));
+        assert!(!apply_tablet_emulated_button(tip, &mut buttons, 0x111, true));
+        assert!(apply_tablet_emulated_button(tip, &mut buttons, 0x111, false));
     }
 }

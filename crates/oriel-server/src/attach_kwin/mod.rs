@@ -701,12 +701,71 @@ impl AttachState {
         }
     }
 
+    fn any_other_tablet_tool_holds(&self, exclude_tool: u32, button: u32) -> bool {
+        self.tablet_tools.iter().any(|(&tid, t)| {
+            tid != exclude_tool
+                && (t.buttons.contains(&button)
+                    || (button == oriel_proto::TABLET_BTN_LEFT && t.tip_down))
+        })
+    }
+
+    fn release_kwin_tablet_tool_with_map(
+        eis: &mut KwinEisInput,
+        tablet_tools: &mut HashMap<u32, KwinTabletToolState>,
+        tool_id: u32,
+        remove: bool,
+    ) {
+        let mut tool = if remove {
+            let Some(t) = tablet_tools.remove(&tool_id) else {
+                return;
+            };
+            t
+        } else {
+            let Some(t) = tablet_tools.get_mut(&tool_id) else {
+                return;
+            };
+            std::mem::take(t)
+        };
+        let was_tip = std::mem::take(&mut tool.tip_down);
+        let mut had_left = false;
+        for button in tool.buttons.drain() {
+            if button == oriel_proto::TABLET_BTN_LEFT {
+                had_left = true;
+            }
+            let still_held = tablet_tools.iter().any(|(&tid, t)| {
+                tid != tool_id
+                    && (t.buttons.contains(&button)
+                        || (button == oriel_proto::TABLET_BTN_LEFT && t.tip_down))
+            });
+            if !still_held {
+                eis.pointer_button(button, false);
+            }
+        }
+        if was_tip && !had_left {
+            let still_held = tablet_tools.iter().any(|(&tid, t)| {
+                tid != tool_id
+                    && (t.buttons.contains(&oriel_proto::TABLET_BTN_LEFT) || t.tip_down)
+            });
+            if !still_held {
+                eis.pointer_button(oriel_proto::TABLET_BTN_LEFT, false);
+            }
+        }
+    }
+
     fn on_window_closed(&mut self, uuid: &str) {
         let Some(win) = self.windows_by_uuid.remove(uuid) else {
             return;
         };
         self.uuid_by_id.remove(&win.window_id);
         self.last_pointer_local.remove(&win.window_id);
+        let matching_tools: Vec<u32> = self
+            .tablet_tools
+            .iter()
+            .filter_map(|(&tid, t)| (t.window_id == Some(win.window_id)).then_some(tid))
+            .collect();
+        for tid in matching_tools {
+            Self::release_kwin_tablet_tool_with_map(&mut self.eis, &mut self.tablet_tools, tid, false);
+        }
         if win.streaming {
             self.capture.remove_stream(win.window_id);
         }
@@ -843,94 +902,128 @@ impl AttachState {
                 self.eis.pointer_scroll(dx, dy);
             }
             CompositorCommand::TabletAdded { .. }
-            | CompositorCommand::TabletRemoved { .. }
-            | CompositorCommand::TabletToolAdded { .. } => {}
-            CompositorCommand::TabletToolRemoved { tool_id } => {
-                if let Some(tool) = self.tablet_tools.remove(&tool_id) {
-                    for button in tool.buttons {
-                        self.eis.pointer_button(button, false);
-                    }
-                    if tool.tip_down {
-                        self.eis.pointer_button(0x110, false);
-                    }
+            | CompositorCommand::TabletRemoved { .. } => {}
+            CompositorCommand::TabletToolAdded { tool_id, .. } => {
+                if self.tablet_tools.contains_key(&tool_id) {
+                    Self::release_kwin_tablet_tool_with_map(
+                        &mut self.eis,
+                        &mut self.tablet_tools,
+                        tool_id,
+                        true,
+                    );
+                }
+                if self.tablet_tools.len() < oriel_proto::MAX_TABLET_TOOLS {
+                    self.tablet_tools
+                        .insert(tool_id, KwinTabletToolState::default());
                 }
             }
+            CompositorCommand::TabletToolRemoved { tool_id } => {
+                Self::release_kwin_tablet_tool_with_map(
+                    &mut self.eis,
+                    &mut self.tablet_tools,
+                    tool_id,
+                    true,
+                );
+            }
             CompositorCommand::TabletToolFrame(frame) => {
-                const BTN_LEFT: u32 = 0x110;
-                let tool = self.tablet_tools.entry(frame.tool_id).or_default();
-                let window_id = frame
-                    .proximity_in
-                    .map(|(_, wid)| wid)
-                    .or(frame.window_id)
-                    .or(tool.window_id);
-                tool.window_id = window_id;
+                let Some(window_id) = self.tablet_tools.get_mut(&frame.tool_id).map(|tool| {
+                    let wid = frame
+                        .proximity_in
+                        .map(|(_, wid)| wid)
+                        .or(frame.window_id)
+                        .or(tool.window_id);
+                    tool.window_id = wid;
+                    wid
+                }) else {
+                    return;
+                };
 
-                if let Some((x, y)) = frame.motion.filter(|(x, y)| x.is_finite() && y.is_finite()) {
-                    if let Some(wid) = window_id {
-                        self.last_pointer_local.insert(wid, (x, y));
-                        if let Some((gx, gy)) = self.to_screen_coords(wid, x, y) {
-                            self.eis.pointer_motion_abs(gx, gy);
-                        }
+                if let (Some((x, y)), Some(wid)) = (
+                    frame.motion.filter(|(x, y)| x.is_finite() && y.is_finite()),
+                    window_id,
+                ) {
+                    self.last_pointer_local.insert(wid, (x, y));
+                    if let Some((gx, gy)) = self.to_screen_coords(wid, x, y) {
+                        self.eis.pointer_motion_abs(gx, gy);
                     }
                 }
-                for tip_down in frame.tip_events {
-                    let prev_down = self
-                        .tablet_tools
-                        .get(&frame.tool_id)
-                        .is_some_and(|t| t.tip_down);
-                    if tip_down == prev_down {
+                for tip_down in frame
+                    .tip_events
+                    .into_iter()
+                    .take(oriel_proto::MAX_TABLET_EVENTS_PER_FRAME)
+                {
+                    let Some(wid) = window_id else {
+                        break;
+                    };
+                    let Some(next_left) = self.tablet_tools.get_mut(&frame.tool_id).and_then(|t| {
+                        oriel_proto::apply_tablet_emulated_tip(&mut t.tip_down, &t.buttons, tip_down)
+                    }) else {
+                        break;
+                    };
+                    if next_left {
+                        self.ensure_window_active(wid);
+                        if let Some(&(lx, ly)) = self.last_pointer_local.get(&wid) {
+                            if let Some((gx, gy)) = self.to_screen_coords(wid, lx, ly) {
+                                self.eis.pointer_motion_abs(gx, gy);
+                            }
+                        }
+                    }
+                    if !self.any_other_tablet_tool_holds(frame.tool_id, oriel_proto::TABLET_BTN_LEFT)
+                    {
+                        self.eis
+                            .pointer_button(oriel_proto::TABLET_BTN_LEFT, next_left);
+                    }
+                }
+                for (button, pressed) in frame
+                    .buttons
+                    .into_iter()
+                    .take(oriel_proto::MAX_TABLET_EVENTS_PER_FRAME)
+                {
+                    let (Some(wid), Some(ptr_btn)) =
+                        (window_id, oriel_proto::map_stylus_button_to_pointer(button))
+                    else {
+                        continue;
+                    };
+                    let Some(should_emit) = self.tablet_tools.get_mut(&frame.tool_id).map(|t| {
+                        oriel_proto::apply_tablet_emulated_button(
+                            t.tip_down,
+                            &mut t.buttons,
+                            ptr_btn,
+                            pressed,
+                        )
+                    }) else {
+                        break;
+                    };
+                    if !should_emit {
                         continue;
                     }
-                    if tip_down {
-                        if let Some(wid) = window_id {
-                            self.ensure_window_active(wid);
-                            if let Some(&(lx, ly)) = self.last_pointer_local.get(&wid) {
-                                if let Some((gx, gy)) = self.to_screen_coords(wid, lx, ly) {
-                                    self.eis.pointer_motion_abs(gx, gy);
-                                }
-                            }
-                        }
+                    if pressed {
+                        self.ensure_window_active(wid);
                     }
-                    if let Some(t) = self.tablet_tools.get_mut(&frame.tool_id) {
-                        t.tip_down = tip_down;
-                    }
-                    self.eis.pointer_button(BTN_LEFT, tip_down);
-                }
-                for (button, pressed) in frame.buttons {
-                    if let Some(ptr_btn) = oriel_proto::map_stylus_button_to_pointer(button) {
-                        if pressed {
-                            if let Some(wid) = window_id {
-                                self.ensure_window_active(wid);
-                            }
-                            if let Some(t) = self.tablet_tools.get_mut(&frame.tool_id) {
-                                t.buttons.insert(ptr_btn);
-                            }
-                        } else if let Some(t) = self.tablet_tools.get_mut(&frame.tool_id) {
-                            t.buttons.remove(&ptr_btn);
-                        }
+                    if !self.any_other_tablet_tool_holds(frame.tool_id, ptr_btn) {
                         self.eis.pointer_button(ptr_btn, pressed);
                     }
                 }
-                if let Some((degrees, _clicks)) = frame.wheel {
-                    if degrees.is_finite() && degrees != 0.0 {
-                        if let Some(wid) = window_id {
-                            self.ensure_window_active(wid);
-                        }
-                        self.eis.pointer_scroll(0.0, degrees);
+                if let Some((degrees, clicks)) = frame.wheel {
+                    let delta = if degrees.is_finite() && degrees != 0.0 {
+                        Some(degrees)
+                    } else if clicks != 0 {
+                        Some(f64::from(clicks.saturating_mul(15)))
+                    } else {
+                        None
+                    };
+                    if let (Some(dy), Some(wid)) = (delta, window_id) {
+                        self.ensure_window_active(wid);
+                        self.eis.pointer_scroll(0.0, dy);
                     }
                 }
                 if frame.proximity_out {
-                    if let Some(tool) = self.tablet_tools.get_mut(&frame.tool_id) {
-                        let held: Vec<u32> = tool.buttons.drain().collect();
-                        let was_tip_down = std::mem::take(&mut tool.tip_down);
-                        tool.window_id = None;
-                        for button in held {
-                            self.eis.pointer_button(button, false);
-                        }
-                        if was_tip_down {
-                            self.eis.pointer_button(BTN_LEFT, false);
-                        }
-                    }
+                    Self::release_kwin_tablet_tool_with_map(
+                        &mut self.eis,
+                        &mut self.tablet_tools,
+                        frame.tool_id,
+                        false,
+                    );
                 }
             }
             CompositorCommand::KeyEvent {

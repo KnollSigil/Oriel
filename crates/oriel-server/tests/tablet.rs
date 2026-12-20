@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use oriel_proto::{
-    TabletToolFrame, TabletToolType, TABLET_CAP_DISTANCE, TABLET_CAP_PRESSURE, TABLET_CAP_ROTATION,
-    TABLET_CAP_SLIDER, TABLET_CAP_TILT, TABLET_CAP_WHEEL,
+    TabletToolFrame, TabletToolType, MAX_TABLET_EVENTS_PER_FRAME, MAX_TABLET_STR_LEN,
+    TABLET_CAP_DISTANCE, TABLET_CAP_PRESSURE, TABLET_CAP_ROTATION, TABLET_CAP_SLIDER,
+    TABLET_CAP_TILT, TABLET_CAP_WHEEL,
 };
 use oriel_server::compositor::{start_compositor, CompositorCommand, CompositorEvent};
 use oriel_server::gpu::GpuMode;
@@ -504,6 +505,22 @@ fn tablet_native_delivery_cursor_and_pointer_fallback() {
             out
         };
 
+    fn roundtrip_until(
+        queue: &mut wayland_client::EventQueue<TabletTestClient>,
+        client: &mut TabletTestClient,
+        timeout_ms: u64,
+        mut pred: impl FnMut(&TabletTestClient) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            queue.roundtrip(client).unwrap();
+            if pred(client) || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     // --- Part 1: Native zwp_tablet_manager_v2 client ---
     {
         let stream = std::os::unix::net::UnixStream::connect(&sock_path).unwrap();
@@ -580,8 +597,10 @@ fn tablet_native_delivery_cursor_and_pointer_fallback() {
                     | TABLET_CAP_WHEEL,
             })
             .unwrap();
-        std::thread::sleep(Duration::from_millis(40));
-        queue.roundtrip(&mut client).unwrap();
+        roundtrip_until(&mut queue, &mut client, 500, |c| {
+            c.tablet_events.iter().any(|e| e == "tablet_done")
+                && c.tablet_events.iter().any(|e| e == "tool_done")
+        });
 
         assert!(client
             .tablet_events
@@ -634,8 +653,9 @@ fn tablet_native_delivery_cursor_and_pointer_fallback() {
                 time_ms: 100,
             }))
             .unwrap();
-        std::thread::sleep(Duration::from_millis(40));
-        queue.roundtrip(&mut client).unwrap();
+        roundtrip_until(&mut queue, &mut client, 500, |c| {
+            c.tablet_events.iter().any(|e| e == "frame")
+        });
 
         for expected in [
             "prox_in",
@@ -691,11 +711,91 @@ fn tablet_native_delivery_cursor_and_pointer_fallback() {
             "expected crosshair cursor update, got: {cursor_evs:?}"
         );
 
+        // Oversized/NUL tablet metadata is sanitized, and duplicate/excess transitions are bounded.
+        client.tablet_events.clear();
+        let long_name = format!("Pad\0{}", "x".repeat(MAX_TABLET_STR_LEN + 50));
+        handle
+            .cmd_tx
+            .send(CompositorCommand::TabletAdded {
+                tablet_id: 9,
+                name: long_name,
+                usb_id: None,
+                path: Some("\0".into()),
+            })
+            .unwrap();
+        roundtrip_until(&mut queue, &mut client, 500, |c| {
+            c.tablet_events.iter().any(|e| e == "tablet_done")
+        });
+        let added_name = client
+            .tablet_events
+            .iter()
+            .find_map(|e| e.strip_prefix("tablet_name(")?.strip_suffix(')'))
+            .expect("sanitized tablet_name expected");
+        assert!(!added_name.is_empty());
+        assert!(!added_name.contains('\0'));
+        assert!(added_name.len() == MAX_TABLET_STR_LEN);
+        assert!(added_name.starts_with("Padx"));
+        assert!(
+            !client.tablet_events.iter().any(|e| e.starts_with("tablet_path(")),
+            "empty NUL-only path must be dropped, got: {:?}",
+            client.tablet_events
+        );
+
+        client.tablet_events.clear();
+        let flood_tips: Vec<bool> = (0..(MAX_TABLET_EVENTS_PER_FRAME + 20))
+            .map(|i| i % 2 == 0)
+            .collect();
+        handle
+            .cmd_tx
+            .send(CompositorCommand::TabletToolFrame(TabletToolFrame {
+                tool_id: 2,
+                tip_events: flood_tips,
+                buttons: vec![(0x14b, true), (0x14b, true), (0x14b, false), (0x14b, false)],
+                time_ms: 150,
+                ..Default::default()
+            }))
+            .unwrap();
+        roundtrip_until(&mut queue, &mut client, 500, |c| {
+            c.tablet_events.iter().any(|e| e == "frame")
+        });
+        let tip_count = client
+            .tablet_events
+            .iter()
+            .filter(|e| *e == "down" || *e == "up")
+            .count();
+        assert_eq!(
+            tip_count, MAX_TABLET_EVENTS_PER_FRAME,
+            "alternating tip events must be capped to exactly {MAX_TABLET_EVENTS_PER_FRAME}, got {tip_count}"
+        );
+        assert_eq!(
+            client
+                .tablet_events
+                .iter()
+                .filter(|e| *e == "button(0x14b,true)")
+                .count(),
+            1,
+            "duplicate native button press must be deduplicated: {:?}",
+            client.tablet_events
+        );
+        assert_eq!(
+            client
+                .tablet_events
+                .iter()
+                .filter(|e| *e == "button(0x14b,false)")
+                .count(),
+            1,
+            "duplicate native button release must be deduplicated: {:?}",
+            client.tablet_events
+        );
+
         // ReleaseInput sends proximity_out, tool.removed, and tablet.removed.
         client.tablet_events.clear();
         handle.cmd_tx.send(CompositorCommand::ReleaseInput).unwrap();
-        std::thread::sleep(Duration::from_millis(40));
-        queue.roundtrip(&mut client).unwrap();
+        roundtrip_until(&mut queue, &mut client, 500, |c| {
+            c.tablet_events.iter().any(|e| e == "prox_out")
+                && c.tablet_events.iter().any(|e| e == "tool_removed")
+                && c.tablet_events.iter().any(|e| e == "tablet_removed")
+        });
         assert!(
             client.tablet_events.iter().any(|e| e == "prox_out"),
             "expected prox_out on ReleaseInput, got: {:?}",
@@ -797,8 +897,9 @@ fn tablet_native_delivery_cursor_and_pointer_fallback() {
                 ..Default::default()
             }))
             .unwrap();
-        std::thread::sleep(Duration::from_millis(50));
-        queue.roundtrip(&mut client).unwrap();
+        roundtrip_until(&mut queue, &mut client, 500, |c| {
+            c.pointer_events.iter().any(|e| e == "leave")
+        });
 
         for expected in [
             "enter(40.0,50.0)",
@@ -814,5 +915,72 @@ fn tablet_native_delivery_cursor_and_pointer_fallback() {
                 client.pointer_events
             );
         }
+
+        // Emulated tip_events + BTN_LEFT overlap must emit a single press and single release.
+        client.pointer_events.clear();
+        handle
+            .cmd_tx
+            .send(CompositorCommand::TabletToolFrame(TabletToolFrame {
+                tool_id: 3,
+                proximity_in: Some((1, wid)),
+                window_id: Some(wid),
+                motion: Some((45.0, 55.0)),
+                tip_events: vec![true],
+                buttons: vec![(0x110, true)],
+                time_ms: 220,
+                ..Default::default()
+            }))
+            .unwrap();
+        handle
+            .cmd_tx
+            .send(CompositorCommand::TabletToolFrame(TabletToolFrame {
+                tool_id: 3,
+                motion: Some((46.0, 56.0)),
+                tip_events: vec![false],
+                time_ms: 230,
+                ..Default::default()
+            }))
+            .unwrap();
+        roundtrip_until(&mut queue, &mut client, 500, |c| {
+            c.pointer_events.iter().any(|e| e == "motion(46.0,56.0)")
+        });
+        assert_eq!(
+            client
+                .pointer_events
+                .iter()
+                .filter(|e| *e == "button(0x110,true)")
+                .count(),
+            1,
+            "tip+BTN_LEFT overlap must emit only one press: {:?}",
+            client.pointer_events
+        );
+        assert_eq!(
+            client
+                .pointer_events
+                .iter()
+                .filter(|e| *e == "button(0x110,false)")
+                .count(),
+            0,
+            "releasing tip while BTN_LEFT is still held must not release BTN_LEFT: {:?}",
+            client.pointer_events
+        );
+
+        // Closing the window mid-stroke releases BTN_LEFT cleanly once.
+        _toplevel.destroy();
+        xdg_surf.destroy();
+        surf.destroy();
+        roundtrip_until(&mut queue, &mut client, 500, |c| {
+            c.pointer_events.iter().any(|e| e == "button(0x110,false)")
+        });
+        assert_eq!(
+            client
+                .pointer_events
+                .iter()
+                .filter(|e| *e == "button(0x110,false)")
+                .count(),
+            1,
+            "window close mid-stroke must release BTN_LEFT once: {:?}",
+            client.pointer_events
+        );
     }
 }
