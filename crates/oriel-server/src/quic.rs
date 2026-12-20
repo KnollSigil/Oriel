@@ -2717,6 +2717,7 @@ impl EventForwarder {
                     )
                 });
                 pipeline.push_frame(RawVideoFrame {
+                    captured_pts_ns: session_start.elapsed().as_nanos() as u64,
                     width,
                     height,
                     logical_width,
@@ -2788,6 +2789,8 @@ const MAX_IN_FLIGHT_FRAMES: usize = 3;
 const FRAME_ACK_TIMEOUT: Duration = Duration::from_millis(400);
 
 struct RawVideoFrame {
+    /// Monotonic session-relative capture timestamp stamped when the frame arrives from the compositor.
+    captured_pts_ns: u64,
     width: u32,
     height: u32,
     logical_width: u32,
@@ -3235,6 +3238,7 @@ async fn run_window_video_pipeline(
                 .clamp(MIN_VIDEO_QUALITY, 95);
             qstate.apply_max_quality(max_q);
             last_motion_frame_at = Instant::now();
+            let pts_ns = raw.captured_pts_ns.max(last_pts_ns.saturating_add(1));
             last_pts_ns = pts_ns;
             let logical_width = raw.logical_width;
             let logical_height = raw.logical_height;

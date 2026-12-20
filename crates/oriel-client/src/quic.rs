@@ -598,6 +598,47 @@ fn spawn_uni_stream_acceptor(
     })
 }
 
+/// Lightweight capture-timestamp pacer that smooths encode/decode jitter on active video
+/// streams without adding latency to interactive frames or stalling `FrameAck`.
+#[derive(Default)]
+struct VideoFramePacer {
+    anchor: Option<(std::time::Instant, u64)>,
+    last_pts_ns: Option<u64>,
+}
+
+impl VideoFramePacer {
+    fn pace_delay(&mut self, pts_ns: u64, is_keyframe: bool, now: std::time::Instant) -> Duration {
+        const MIN_STREAM_DT_NS: u64 = 8_000_000; // 8 ms (<= 125 fps)
+        const MAX_STREAM_DT_NS: u64 = 55_000_000; // 55 ms (>= ~18 fps)
+        const MAX_WAIT: Duration = Duration::from_millis(24);
+        const LATE_RESET: Duration = Duration::from_millis(16);
+
+        let prev_pts = self.last_pts_ns.replace(pts_ns);
+        let Some(prev) = prev_pts else {
+            self.anchor = Some((now, pts_ns));
+            return Duration::ZERO;
+        };
+        let dt_ns = pts_ns.saturating_sub(prev);
+        if is_keyframe || !(MIN_STREAM_DT_NS..=MAX_STREAM_DT_NS).contains(&dt_ns) {
+            self.anchor = Some((now, pts_ns));
+            return Duration::ZERO;
+        }
+        let Some((anchor_time, anchor_pts)) = self.anchor else {
+            self.anchor = Some((now, pts_ns));
+            return Duration::ZERO;
+        };
+        let target = anchor_time + Duration::from_nanos(pts_ns.saturating_sub(anchor_pts));
+        if now >= target {
+            if now.saturating_duration_since(target) > LATE_RESET {
+                self.anchor = Some((now, pts_ns));
+            }
+            Duration::ZERO
+        } else {
+            target.saturating_duration_since(now).min(MAX_WAIT)
+        }
+    }
+}
+
 /// Serve one unidirectional stream from the server by its [`StreamHeader`]: decode and show a
 /// window's video, or play an audio stream.
 async fn serve_uni_stream(
@@ -609,6 +650,7 @@ async fn serve_uni_stream(
     match read_stream_header(&mut recv_uni).await {
         Ok(StreamHeader::Video { window_id, codec }) => {
             let mut decoder = Some(WindowVideoDecoder::new(codec));
+            let mut pacer = VideoFramePacer::default();
             while let Ok(Some((hdr, payload))) = read_video_frame(&mut recv_uni).await {
                 traffic.add_window(window_id, payload.len());
                 let mut dec = decoder.take().unwrap();
@@ -627,6 +669,17 @@ async fn serve_uni_stream(
                 decoder = Some(dec);
                 match frame_res {
                     Ok(frame) => {
+                        // Ack immediately after decode so presentation pacing never stalls
+                        // the server's in-flight pipeline.
+                        let _ = ack_tx.send((window_id, hdr.pts_ns));
+                        let wait = pacer.pace_delay(
+                            hdr.pts_ns,
+                            hdr.is_keyframe,
+                            std::time::Instant::now(),
+                        );
+                        if !wait.is_zero() {
+                            tokio::time::sleep(wait).await;
+                        }
                         tx.push_frame(
                             window_id,
                             frame.width,
@@ -638,7 +691,6 @@ async fn serve_uni_stream(
                             frame.bgra,
                             frame.damage,
                         );
-                        let _ = ack_tx.send((window_id, hdr.pts_ns));
                     }
                     Err(err) => warn!(window_id, error = %err, "video decode error"),
                 }
@@ -1996,5 +2048,28 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(died, "settings monitor {pid} outlived the client");
+    }
+
+    #[test]
+    fn video_frame_pacer_smooths_jitter_and_resets_on_idle_or_late_frames() {
+        let mut pacer = VideoFramePacer::default();
+        let t0 = std::time::Instant::now();
+        // First frame anchors immediately.
+        assert_eq!(pacer.pace_delay(0, false, t0), Duration::ZERO);
+        // Second 30fps frame arrives 10ms early -> waits ~23ms? Wait: 33ms - 10ms = 23ms.
+        assert_eq!(
+            pacer.pace_delay(33_000_000, false, t0 + Duration::from_millis(10)),
+            Duration::from_millis(23)
+        );
+        // Third 30fps frame arrives 15ms late (>16ms after 66ms? no, at 85ms) -> 0ms and resets anchor.
+        assert_eq!(
+            pacer.pace_delay(66_000_000, false, t0 + Duration::from_millis(85)),
+            Duration::ZERO
+        );
+        // Fourth frame after idle gap (>55ms) resets immediately with zero latency.
+        assert_eq!(
+            pacer.pace_delay(300_000_000, false, t0 + Duration::from_millis(320)),
+            Duration::ZERO
+        );
     }
 }

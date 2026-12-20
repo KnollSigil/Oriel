@@ -13718,9 +13718,11 @@ pub struct SmartTileDecoder {
     width: u32,
     height: u32,
     bgra: Arc<Vec<u8>>,
-    /// Display-only post-filtered framebuffer (allocated lazily only when adjacent lossy video
-    /// tiles are present; `bgra` itself remains 100% bit-exact for temporal Inter/residual decode).
-    display_bgra: Arc<Vec<u8>>,
+    /// Display-only post-filtered framebuffer ring (3 slots so the decoder can reuse a buffer
+    /// while the UI thread holds the previous frame instead of allocating/freeing 8+ MB per frame;
+    /// `bgra` itself remains 100% bit-exact for temporal Inter/residual decode).
+    display_bgra_ring: [Arc<Vec<u8>>; 3],
+    display_ring_idx: usize,
     /// Per-tile non-SCC video lossy scale (`0` = lossless/SCC/TextRamp, `1` = Full-Res DCT,
     /// `2` = Half-Res DCT, `4` = Quarter-Res DCT) used to gate cross-tile `64x64` deblocking.
     tile_video_scale: Vec<u8>,
@@ -15517,13 +15519,18 @@ impl SmartTileDecoder {
             if !run_obmc && !run_deblock && !run_cdef {
                 return Ok((Arc::clone(&self.bgra), damage));
             }
-            let disp = if let Some(existing) = Arc::get_mut(&mut self.display_bgra) {
+            let slot_idx = (0..self.display_bgra_ring.len())
+                .map(|off| (self.display_ring_idx + off) % self.display_bgra_ring.len())
+                .find(|&i| Arc::strong_count(&self.display_bgra_ring[i]) == 1)
+                .unwrap_or(self.display_ring_idx);
+            self.display_ring_idx = (slot_idx + 1) % self.display_bgra_ring.len();
+            let disp = if let Some(existing) = Arc::get_mut(&mut self.display_bgra_ring[slot_idx]) {
                 existing.resize(expected_len, 0);
                 existing.copy_from_slice(&self.bgra);
                 existing
             } else {
-                self.display_bgra = Arc::new((*self.bgra).clone());
-                Arc::get_mut(&mut self.display_bgra).expect("fresh Arc is unique")
+                self.display_bgra_ring[slot_idx] = Arc::new((*self.bgra).clone());
+                Arc::get_mut(&mut self.display_bgra_ring[slot_idx]).expect("fresh Arc is unique")
             };
             if run_obmc {
                 apply_obmc_video_seams(
@@ -15559,7 +15566,7 @@ impl SmartTileDecoder {
                     deblock_q,
                 );
             }
-            Ok((Arc::clone(&self.display_bgra), damage))
+            Ok((Arc::clone(&self.display_bgra_ring[slot_idx]), damage))
         } else {
             Ok((Arc::clone(&self.bgra), damage))
         }
