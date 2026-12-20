@@ -71,8 +71,8 @@ mod cli_ui {
                     audio_enabled: true,
                     max_scale: None,
                     max_video_quality: None,
-                    streaming_limit_mbps: None,
-                    transfer_limit_mbps: None,
+                    streaming_limit_mbs: None,
+                    transfer_limit_mbs: None,
                     session_mode: Default::default(),
                     start_detached: false,
                 };

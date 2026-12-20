@@ -2504,14 +2504,14 @@ fn open_preferences_dialog(window: &adw::ApplicationWindow, state: Rc<RefCell<Ap
     });
     display_group.add(&max_quality_row);
     let streaming_limit_row = adw::SpinRow::builder()
-        .title("Streaming Bandwidth Limit (Mbps)")
+        .title("Streaming Bandwidth Limit (MB/s)")
         .subtitle("0 means unlimited")
         .adjustment(&gtk::Adjustment::new(
-            f64::from(state.borrow().sessions.streaming_limit_mbps()),
+            f64::from(state.borrow().sessions.streaming_limit_mbs()),
             0.0,
-            10_000.0,
+            1_000.0,
+            1.0,
             5.0,
-            25.0,
             0.0,
         ))
         .build();
@@ -2521,19 +2521,19 @@ fn open_preferences_dialog(window: &adw::ApplicationWindow, state: Rc<RefCell<Ap
             state
                 .borrow_mut()
                 .sessions
-                .set_streaming_limit_mbps(row.value().round() as u32);
+                .set_streaming_limit_mbs(row.value().round() as u32);
         }
     });
     display_group.add(&streaming_limit_row);
     let transfer_limit_row = adw::SpinRow::builder()
-        .title("File Transfer Bandwidth Limit (Mbps)")
+        .title("File Transfer Bandwidth Limit (MB/s)")
         .subtitle("Separate cap for clipboard and file transfers; 0 means unlimited")
         .adjustment(&gtk::Adjustment::new(
-            f64::from(state.borrow().sessions.transfer_limit_mbps()),
+            f64::from(state.borrow().sessions.transfer_limit_mbs()),
             0.0,
-            10_000.0,
+            1_000.0,
+            1.0,
             5.0,
-            25.0,
             0.0,
         ))
         .build();
@@ -2543,7 +2543,7 @@ fn open_preferences_dialog(window: &adw::ApplicationWindow, state: Rc<RefCell<Ap
             state
                 .borrow_mut()
                 .sessions
-                .set_transfer_limit_mbps(row.value().round() as u32);
+                .set_transfer_limit_mbs(row.value().round() as u32);
         }
     });
     display_group.add(&transfer_limit_row);
@@ -2733,24 +2733,26 @@ const HOST_QUALITY_LABELS: &[&str] = &["Use Default", "60", "70", "75", "80", "8
 const HOST_BW_PRESETS: &[Option<u32>] = &[
     None,
     Some(0),
+    Some(1),
+    Some(2),
+    Some(5),
     Some(10),
     Some(25),
     Some(50),
     Some(100),
     Some(250),
-    Some(500),
-    Some(1000),
 ];
 const HOST_BW_LABELS: &[&str] = &[
     "Use Default",
     "Unlimited",
-    "10 Mbps",
-    "25 Mbps",
-    "50 Mbps",
-    "100 Mbps",
-    "250 Mbps",
-    "500 Mbps",
-    "1000 Mbps",
+    "1 MB/s",
+    "2 MB/s",
+    "5 MB/s",
+    "10 MB/s",
+    "25 MB/s",
+    "50 MB/s",
+    "100 MB/s",
+    "250 MB/s",
 ];
 
 fn format_resource_usage(usage: Option<oriel_proto::resources::ResourceUsage>) -> String {
@@ -2917,8 +2919,8 @@ fn open_manage_connections_dialog(ctx: ManageCtx) {
                 audio_enabled: true,
                 max_scale: RenderScaleCap::option_from_index(add_scale.selected() as usize),
                 max_video_quality: host_quality_from_row(&add_quality),
-                streaming_limit_mbps: host_bw_from_row(&add_stream_bw),
-                transfer_limit_mbps: host_bw_from_row(&add_xfer_bw),
+                streaming_limit_mbs: host_bw_from_row(&add_stream_bw),
+                transfer_limit_mbs: host_bw_from_row(&add_xfer_bw),
                 session_mode: SessionMode::from_index(add_session.selected() as usize),
                 start_detached: add_start_detached.is_active(),
             };
@@ -3019,8 +3021,8 @@ fn saved_connection_row(ctx: &ManageCtx, profile: &HostProfile) -> adw::Expander
         .build();
     let scale_row = host_scale_row(profile.max_scale);
     let quality_row = host_quality_row(profile.max_video_quality);
-    let stream_bw_row = host_bw_row("Streaming Bandwidth Limit", profile.streaming_limit_mbps);
-    let xfer_bw_row = host_bw_row("File Transfer Bandwidth Limit", profile.transfer_limit_mbps);
+    let stream_bw_row = host_bw_row("Streaming Bandwidth Limit", profile.streaming_limit_mbs);
+    let xfer_bw_row = host_bw_row("File Transfer Bandwidth Limit", profile.transfer_limit_mbs);
     let session_row = host_session_mode_row(profile.session_mode);
     let start_detached_row = host_start_detached_row(profile.start_detached);
     expander.add_row(&label_row);
@@ -3068,8 +3070,8 @@ fn saved_connection_row(ctx: &ManageCtx, profile: &HostProfile) -> adw::Expander
             profile.server_bin = optional_text(&bin_row);
             profile.max_scale = RenderScaleCap::option_from_index(scale_row.selected() as usize);
             profile.max_video_quality = host_quality_from_row(&quality_row);
-            profile.streaming_limit_mbps = host_bw_from_row(&stream_bw_row);
-            profile.transfer_limit_mbps = host_bw_from_row(&xfer_bw_row);
+            profile.streaming_limit_mbs = host_bw_from_row(&stream_bw_row);
+            profile.transfer_limit_mbs = host_bw_from_row(&xfer_bw_row);
             profile.session_mode = SessionMode::from_index(session_row.selected() as usize);
             profile.start_detached = start_detached_row.is_active();
             let (new_label, new_target) = (profile.label.clone(), profile.ssh_target.clone());

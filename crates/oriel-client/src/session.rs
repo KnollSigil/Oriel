@@ -510,12 +510,12 @@ impl SessionManager {
         self.settings.max_video_quality.clamp(22, 95)
     }
 
-    pub fn streaming_limit_mbps(&self) -> u32 {
-        self.settings.streaming_limit_mbps
+    pub fn streaming_limit_mbs(&self) -> u32 {
+        self.settings.streaming_limit_mbs
     }
 
-    pub fn transfer_limit_mbps(&self) -> u32 {
-        self.settings.transfer_limit_mbps
+    pub fn transfer_limit_mbs(&self) -> u32 {
+        self.settings.transfer_limit_mbs
     }
 
     fn effective_max_scale(&self, host_override: Option<RenderScaleCap>) -> RenderScaleCap {
@@ -1159,20 +1159,20 @@ impl SessionManager {
         self.send_all_stream_limits();
     }
 
-    pub fn set_streaming_limit_mbps(&mut self, mbps: u32) {
-        if self.settings.streaming_limit_mbps == mbps {
+    pub fn set_streaming_limit_mbs(&mut self, mbs: u32) {
+        if self.settings.streaming_limit_mbs == mbs {
             return;
         }
-        self.settings.streaming_limit_mbps = mbps;
+        self.settings.streaming_limit_mbs = mbs;
         self.save_settings();
         self.send_all_stream_limits();
     }
 
-    pub fn set_transfer_limit_mbps(&mut self, mbps: u32) {
-        if self.settings.transfer_limit_mbps == mbps {
+    pub fn set_transfer_limit_mbs(&mut self, mbs: u32) {
+        if self.settings.transfer_limit_mbs == mbs {
             return;
         }
-        self.settings.transfer_limit_mbps = mbps;
+        self.settings.transfer_limit_mbs = mbs;
         self.save_settings();
         self.send_all_stream_limits();
     }
@@ -1472,8 +1472,8 @@ mod tests {
             audio_enabled: true,
             max_scale: None,
             max_video_quality: None,
-            streaming_limit_mbps: None,
-            transfer_limit_mbps: None,
+            streaming_limit_mbs: None,
+            transfer_limit_mbs: None,
             session_mode: Default::default(),
             start_detached: false,
         }

@@ -141,9 +141,10 @@ fn default_max_video_quality() -> u8 {
     90
 }
 
-/// Convert a bandwidth limit in megabits per second (`0` = unlimited) to bytes per second.
-pub fn mbps_to_bps(mbps: u32) -> u64 {
-    u64::from(mbps).saturating_mul(125_000)
+/// Convert a bandwidth limit in decimal MB/s (`0` = unlimited) to bytes per second,
+/// matching the launcher's `glib::format_size`-based rate indicator.
+pub fn mbs_to_bps(mbs: u32) -> u64 {
+    u64::from(mbs).saturating_mul(1_000_000)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -157,12 +158,12 @@ pub struct ClientSettings {
     /// Upper bound for adaptive video DCT quality (`22..=95`).
     #[serde(default = "default_max_video_quality")]
     pub max_video_quality: u8,
-    /// Streaming bandwidth limit in Mbps (`0` = unlimited).
+    /// Streaming bandwidth limit in decimal MB/s (`0` = unlimited).
     #[serde(default)]
-    pub streaming_limit_mbps: u32,
-    /// Separate file-transfer bandwidth limit in Mbps (`0` = unlimited).
+    pub streaming_limit_mbs: u32,
+    /// Separate file-transfer bandwidth limit in decimal MB/s (`0` = unlimited).
     #[serde(default)]
-    pub transfer_limit_mbps: u32,
+    pub transfer_limit_mbs: u32,
 }
 
 impl Default for ClientSettings {
@@ -171,8 +172,8 @@ impl Default for ClientSettings {
             max_scale: RenderScaleCap::default(),
             downscale_hidpi: true,
             max_video_quality: default_max_video_quality(),
-            streaming_limit_mbps: 0,
-            transfer_limit_mbps: 0,
+            streaming_limit_mbs: 0,
+            transfer_limit_mbs: 0,
         }
     }
 }
@@ -182,16 +183,16 @@ impl ClientSettings {
         let max_q = host
             .and_then(|h| h.max_video_quality)
             .unwrap_or(self.max_video_quality);
-        let stream_mbps = host
-            .and_then(|h| h.streaming_limit_mbps)
-            .unwrap_or(self.streaming_limit_mbps);
-        let transfer_mbps = host
-            .and_then(|h| h.transfer_limit_mbps)
-            .unwrap_or(self.transfer_limit_mbps);
+        let stream_mbs = host
+            .and_then(|h| h.streaming_limit_mbs)
+            .unwrap_or(self.streaming_limit_mbs);
+        let transfer_mbs = host
+            .and_then(|h| h.transfer_limit_mbs)
+            .unwrap_or(self.transfer_limit_mbs);
         oriel_proto::StreamLimits {
             max_video_quality: max_q,
-            streaming_bps: mbps_to_bps(stream_mbps),
-            transfer_bps: mbps_to_bps(transfer_mbps),
+            streaming_bps: mbs_to_bps(stream_mbs),
+            transfer_bps: mbs_to_bps(transfer_mbs),
         }
         .sanitized()
     }
@@ -214,9 +215,9 @@ pub struct HostProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_video_quality: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub streaming_limit_mbps: Option<u32>,
+    pub streaming_limit_mbs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transfer_limit_mbps: Option<u32>,
+    pub transfer_limit_mbs: Option<u32>,
     #[serde(default)]
     pub session_mode: SessionMode,
     /// When `true`, existing remote GUI windows start detached on connect until
@@ -530,6 +531,8 @@ mod tests {
         };
         let json = serde_json::to_string(&off).unwrap();
         assert_eq!(serde_json::from_str::<ClientSettings>(&json).unwrap(), off);
+        assert_eq!(mbs_to_bps(0), 0);
+        assert_eq!(mbs_to_bps(25), 25_000_000);
     }
 
     #[test]
