@@ -521,6 +521,144 @@ fn compute_scroll_summaries(
 }
 
 // ---------------------------------------------------------------------------
+// Kernel 2b: 2D Pixel Verification for Fuzzy Scroll Candidates
+// Dispatched as 1 workgroup ONLY when the 1D luma-profile search proposes a
+// fuzzy candidate `(dx, dy)`. Rejects rotating/panning/zooming video whose 1D
+// band averages happened to align while actual 2D pixels do not.
+// Outputs 12 u32s (4 bands x [zero_sad, shift_sad, matched_samples]).
+// ---------------------------------------------------------------------------
+
+var<workgroup> vscr_zero: array<u32, 64>;
+var<workgroup> vscr_shift: array<u32, 64>;
+var<workgroup> vscr_match: array<u32, 64>;
+
+fn px_rgb_sad(a: u32, b: u32) -> u32 {
+    let db = abs(i32(a & 0xFFu) - i32(b & 0xFFu));
+    let dg = abs(i32((a >> 8u) & 0xFFu) - i32((b >> 8u) & 0xFFu));
+    let dr = abs(i32((a >> 16u) & 0xFFu) - i32((b >> 16u) & 0xFFu));
+    return u32(db + dg + dr);
+}
+
+fn px_rgb_subpel_sad(c: u32, p0: u32, p1: u32) -> u32 {
+    var s: u32 = 0u;
+    for (var sh = 0u; sh <= 16u; sh = sh + 8u) {
+        let cv = i32((c >> sh) & 0xFFu);
+        let a = i32((p0 >> sh) & 0xFFu);
+        let b = i32((p1 >> sh) & 0xFFu);
+        let lo = min(a, b);
+        let hi = max(a, b);
+        if (cv < lo) {
+            s = s + u32(lo - cv);
+        } else if (cv > hi) {
+            s = s + u32(cv - hi);
+        }
+    }
+    return s;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn verify_scroll_mv(
+    @builtin(local_invocation_index) lane: u32,
+) {
+    let w = scroll_params.fb_w;
+    let h = scroll_params.fb_h;
+    let dx = bitcast<i32>(scroll_params._pad0);
+    let dy = bitcast<i32>(scroll_params._pad1);
+    let is_vert = (dx == 0 && dy != 0);
+
+    for (var band = 0u; band < 4u; band = band + 1u) {
+        var acc_z: u32 = 0u;
+        var acc_s: u32 = 0u;
+        var acc_m: u32 = 0u;
+
+        if (is_vert) {
+            let x_start = w / 12u;
+            let x_end = w - x_start;
+            let seg_w = max((x_end - x_start) >> 2u, 1u);
+            let bx0 = x_start + band * seg_w;
+            let bx1 = min(bx0 + seg_w, x_end);
+            let y_lo = max(i32(h >> 3u), max(0, dy) + 1);
+            let y_hi = min(i32(h - (h >> 3u)), i32(h) + min(0, dy) - 1);
+            if (bx1 > bx0 && y_hi > y_lo) {
+                let bw = bx1 - bx0;
+                let yh = u32(y_hi - y_lo);
+                for (var k = lane; k < 512u; k = k + 64u) {
+                    let ix = k & 15u;
+                    let iy = k >> 4u;
+                    let x = bx0 + (ix * bw) / 16u;
+                    let y = u32(y_lo) + (iy * yh) / 32u;
+                    let py = u32(i32(y) - dy);
+                    let cp = scroll_cur_bgra[y * w + x];
+                    let pz = scroll_ref_bgra[y * w + x];
+                    let p0 = scroll_ref_bgra[py * w + x];
+                    let pp = scroll_ref_bgra[(py - 1u) * w + x];
+                    let pn = scroll_ref_bgra[(py + 1u) * w + x];
+                    let dz = px_rgb_sad(cp, pz);
+                    let ds = min(px_rgb_sad(cp, p0), min(px_rgb_subpel_sad(cp, p0, pp), px_rgb_subpel_sad(cp, p0, pn)));
+                    acc_z = acc_z + dz;
+                    acc_s = acc_s + ds;
+                    if (dz >= 6u && ds * 2u < dz) {
+                        acc_m = acc_m + 1u;
+                    }
+                }
+            }
+        } else if (dx != 0 && dy == 0) {
+            let y_start = h >> 2u;
+            let y_end = (h * 3u) >> 2u;
+            let seg_h = max((y_end - y_start) >> 2u, 1u);
+            let by0 = y_start + band * seg_h;
+            let by1 = min(by0 + seg_h, y_end);
+            let x_lo = max(i32(w >> 3u), max(0, dx) + 1);
+            let x_hi = min(i32(w - (w >> 3u)), i32(w) + min(0, dx) - 1);
+            if (by1 > by0 && x_hi > x_lo) {
+                let bh = by1 - by0;
+                let xw = u32(x_hi - x_lo);
+                for (var k = lane; k < 512u; k = k + 64u) {
+                    let iy = k & 15u;
+                    let ix = k >> 4u;
+                    let y = by0 + (iy * bh) / 16u;
+                    let x = u32(x_lo) + (ix * xw) / 32u;
+                    let px_i = u32(i32(x) - dx);
+                    let cp = scroll_cur_bgra[y * w + x];
+                    let pz = scroll_ref_bgra[y * w + x];
+                    let p0 = scroll_ref_bgra[y * w + px_i];
+                    let pp = scroll_ref_bgra[y * w + (px_i - 1u)];
+                    let pn = scroll_ref_bgra[y * w + (px_i + 1u)];
+                    let dz = px_rgb_sad(cp, pz);
+                    let ds = min(px_rgb_sad(cp, p0), min(px_rgb_subpel_sad(cp, p0, pp), px_rgb_subpel_sad(cp, p0, pn)));
+                    acc_z = acc_z + dz;
+                    acc_s = acc_s + ds;
+                    if (dz >= 6u && ds * 2u < dz) {
+                        acc_m = acc_m + 1u;
+                    }
+                }
+            }
+        }
+
+        vscr_zero[lane] = acc_z;
+        vscr_shift[lane] = acc_s;
+        vscr_match[lane] = acc_m;
+        workgroupBarrier();
+
+        for (var s = 32u; s > 0u; s = s >> 1u) {
+            if (lane < s) {
+                vscr_zero[lane] = vscr_zero[lane] + vscr_zero[lane + s];
+                vscr_shift[lane] = vscr_shift[lane] + vscr_shift[lane + s];
+                vscr_match[lane] = vscr_match[lane] + vscr_match[lane + s];
+            }
+            workgroupBarrier();
+        }
+        if (lane == 0u) {
+            let base = band * 3u;
+            scroll_out[base] = vscr_zero[0];
+            scroll_out[base + 1u] = vscr_shift[0];
+            scroll_out[base + 2u] = vscr_match[0];
+        }
+        workgroupBarrier();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Kernel 3: Per-Tile MV Skip, 1/2-Pel 2D Motion Search, & Sparse Tile Extract
 // ---------------------------------------------------------------------------
 
@@ -2175,6 +2313,7 @@ pub(crate) struct VramPipelines {
     ingest_pipeline: wgpu::ComputePipeline,
     scroll_bgl: wgpu::BindGroupLayout,
     scroll_pipeline: wgpu::ComputePipeline,
+    verify_scroll_pipeline: wgpu::ComputePipeline,
     prep_bgl: wgpu::BindGroupLayout,
     prep_pipeline: wgpu::ComputePipeline,
     batch_bgl: wgpu::BindGroupLayout,
@@ -2278,6 +2417,15 @@ impl VramPipelines {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
+        let verify_scroll_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("verify_scroll_mv_pipeline"),
+                layout: Some(&scroll_pl),
+                module: &shader,
+                entry_point: Some("verify_scroll_mv"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
 
         let prep_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("vram_prep_bgl"),
@@ -2360,6 +2508,7 @@ impl VramPipelines {
             ingest_pipeline,
             scroll_bgl,
             scroll_pipeline,
+            verify_scroll_pipeline,
             prep_bgl,
             prep_pipeline,
             batch_bgl,
@@ -3510,7 +3659,7 @@ impl VramWindowState {
 
         let detected_mv = if do_scroll {
             let scroll_staging = self.scroll_staging.as_ref()?;
-            let mv = if dirty_count >= 12 {
+            let candidate = if dirty_count >= 12 {
                 let mapped = scroll_staging
                     .slice(0..scroll_bytes)
                     .get_mapped_range()
@@ -3527,7 +3676,87 @@ impl VramWindowState {
                 None
             };
             scroll_staging.unmap();
-            mv
+            match candidate {
+                Some((dx, dy, true)) => Some((dx, dy)),
+                Some((dx, dy, false)) => {
+                    let sbg = scroll_bg.as_ref()?;
+                    let v_uni = ScrollParamsUniform {
+                        fb_w: frame.width,
+                        fb_h: frame.height,
+                        _pad0: dx as i32 as u32,
+                        _pad1: dy as i32 as u32,
+                    };
+                    write_uniform_if_changed(
+                        queue,
+                        &self.scroll_uniform,
+                        &mut self.last_scroll_uniform,
+                        bytemuck::bytes_of(&v_uni),
+                    );
+                    let mut v_enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("vram_verify_scroll_enc"),
+                    });
+                    {
+                        let mut cpass = v_enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("vram_verify_scroll_cpass"),
+                            timestamp_writes: None,
+                        });
+                        cpass.set_pipeline(&pipes.verify_scroll_pipeline);
+                        cpass.set_bind_group(0, sbg, &[]);
+                        cpass.dispatch_workgroups(1, 1, 1);
+                    }
+                    let verify_bytes = 48u64;
+                    v_enc.copy_buffer_to_buffer(
+                        self.scroll_buf.as_ref()?,
+                        0,
+                        scroll_staging,
+                        0,
+                        verify_bytes,
+                    );
+                    queue.submit(Some(v_enc.finish()));
+                    let v_slice = scroll_staging.slice(0..verify_bytes);
+                    let (vtx, vrx) = std::sync::mpsc::channel();
+                    v_slice.map_async(wgpu::MapMode::Read, move |r| {
+                        let _ = vtx.send(r);
+                    });
+                    let _ = dev.poll(wgpu::PollType::wait_indefinitely());
+                    let ok = if vrx.recv().ok().and_then(|r| r.ok()).is_some() {
+                        let verified = match v_slice.get_mapped_range() {
+                            Ok(mapped) => {
+                                let stats: &[u32] = bytemuck::cast_slice(&mapped);
+                                let mut total_zero = 0u64;
+                                let mut total_shift = 0u64;
+                                let mut any_band = false;
+                                for b in stats.chunks_exact(3) {
+                                    let zero_sad = b[0] as u64;
+                                    let shift_sad = b[1] as u64;
+                                    let matched = b[2];
+                                    total_zero += zero_sad;
+                                    total_shift += shift_sad;
+                                    if zero_sad >= 128
+                                        && shift_sad * 100 <= zero_sad * 35
+                                        && matched >= 8
+                                    {
+                                        any_band = true;
+                                    }
+                                }
+                                any_band && total_zero > 0 && total_shift * 100 <= total_zero * 65
+                            }
+                            Err(_) => false,
+                        };
+                        scroll_staging.unmap();
+                        verified
+                    } else {
+                        scroll_staging.unmap();
+                        false
+                    };
+                    if ok {
+                        Some((dx, dy))
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            }
         } else {
             None
         };
@@ -4232,18 +4461,20 @@ impl Drop for VramWindowState {
 }
 
 /// Detect dominant vertical `(0, dy)` or horizontal `(dx, 0)` scroll MV from the GPU summary buffer.
-fn detect_scroll_mv_from_summaries(words: &[u32], w: usize, h: usize) -> Option<(i16, i16)> {
+/// Returns `(dx, dy, is_exact)` where `is_exact` is `true` for the exact row/column hash match path
+/// and `false` for the fuzzy 4-band luma-profile path (which must pass 2D pixel verification).
+fn detect_scroll_mv_from_summaries(words: &[u32], w: usize, h: usize) -> Option<(i16, i16, bool)> {
     if words.len() < (h + w) * 4 {
         return None;
     }
-    if let Some(dy) = detect_1d_scroll_shift(&words[0..h * 4], h) {
+    if let Some((dy, exact)) = detect_1d_scroll_shift(&words[0..h * 4], h) {
         if let Ok(dy16) = i16::try_from(dy) {
-            return Some((0, dy16));
+            return Some((0, dy16, exact));
         }
     }
-    if let Some(dx) = detect_1d_scroll_shift(&words[h * 4..(h + w) * 4], w) {
+    if let Some((dx, exact)) = detect_1d_scroll_shift(&words[h * 4..(h + w) * 4], w) {
         if let Ok(dx16) = i16::try_from(dx) {
-            return Some((dx16, 0));
+            return Some((dx16, 0, exact));
         }
     }
     None
@@ -4258,7 +4489,7 @@ fn unpack_prof(p: u32) -> [i32; 4] {
     ]
 }
 
-fn detect_1d_scroll_shift(summaries: &[u32], len: usize) -> Option<isize> {
+fn detect_1d_scroll_shift(summaries: &[u32], len: usize) -> Option<(isize, bool)> {
     // 1. Exact hash vote pass
     let mut prev_map: HashMap<u32, usize> = HashMap::with_capacity(len);
     for i in 0..len {
@@ -4303,7 +4534,7 @@ fn detect_1d_scroll_shift(summaries: &[u32], len: usize) -> Option<isize> {
                 }
             }
             if max_run >= 48 {
-                return Some(best_d);
+                return Some((best_d, true));
             }
         }
     }
@@ -4360,10 +4591,11 @@ fn detect_1d_scroll_shift(summaries: &[u32], len: usize) -> Option<isize> {
                 max_band_changed = max_band_changed.max(band_changed[s]);
             }
         }
-        if max_band_changed < 12 || base_sad < 60 {
+        let active_bands = active_mask.count_ones() as i32;
+        let min_base_sad = if active_bands == 1 { 120 } else { 60 };
+        if max_band_changed < 12 || base_sad < min_base_sad {
             return None;
         }
-        let active_bands = active_mask.count_ones() as i32;
         let prof_sad_masked = |a: &[i32; 4], b: &[i32; 4]| -> i32 {
             let mut s = 0i32;
             for k in 0..4 {
@@ -4478,38 +4710,51 @@ fn detect_1d_scroll_shift(summaries: &[u32], len: usize) -> Option<isize> {
             best_sad
         };
 
-        if best_d == 0 || eff_best_sad * 100 > base_sad * 35 {
+        let max_ratio_pct = if active_bands == 1 { 25 } else { 35 };
+        if best_d == 0 || eff_best_sad * 100 > base_sad * max_ratio_pct {
             return None;
         }
 
         let row_ds_limit = active_bands * 5;
         let mut best_run = 0usize;
+        let mut best_changed_matched = 0usize;
         let mut run = 0usize;
+        let mut run_changed_matched = 0usize;
         let mut gap = 0usize;
         for i in 0..len {
             let pi = i as isize - best_d;
-            let ok = if pi >= 0 && (pi as usize) < len {
+            let (ok, changed_ok) = if pi >= 0 && (pi as usize) < len {
                 let pp_z = unpack_prof(summaries[i * 4 + 2]);
                 let cp = unpack_prof(summaries[i * 4 + 3]);
                 let ds = subpel_prof_sad(i, best_d);
                 let dz = prof_sad_masked(&cp, &pp_z);
-                ds <= row_ds_limit && (ds <= dz || dz <= 2)
+                (
+                    ds <= row_ds_limit && (ds <= dz || dz <= 2),
+                    dz >= 2 && ds * 2 < dz,
+                )
             } else {
-                false
+                (false, false)
             };
             if ok {
                 run += 1;
+                if changed_ok {
+                    run_changed_matched += 1;
+                }
                 gap = 0;
-                best_run = best_run.max(run);
+                if run > best_run {
+                    best_run = run;
+                    best_changed_matched = run_changed_matched;
+                }
             } else {
                 gap += 1;
                 if gap > 2 {
                     run = 0;
+                    run_changed_matched = 0;
                     gap = 0;
                 }
             }
         }
-        if best_run >= 64 {
+        if best_run >= 64 && best_changed_matched >= 16 {
             Some((best_d, eff_best_sad as f64 / base_sad as f64))
         } else {
             None
@@ -4534,7 +4779,7 @@ fn detect_1d_scroll_shift(summaries: &[u32], len: usize) -> Option<isize> {
             src_y: 0,
         };
         let _ = (MODE_FLAG_MV, MODE_FLAG_LOCAL_MV);
-        Some(best_d)
+        Some((best_d, false))
     } else {
         None
     }

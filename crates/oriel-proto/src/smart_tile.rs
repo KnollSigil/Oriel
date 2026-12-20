@@ -22996,4 +22996,105 @@ mod tests {
             "all tiles should use GPU batch: {st:?}"
         );
     }
+
+    #[cfg(feature = "gpu-encoder")]
+    #[test]
+    fn rotating_video_does_not_trigger_false_scroll_mv_on_vram() {
+        let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) else {
+            return;
+        };
+        let w = 640u32;
+        let h = 512u32;
+        let cx = w as f32 * 0.5;
+        let cy = h as f32 * 0.5;
+        let make_frame = |step: u32| -> Vec<u8> {
+            let angle = step as f32 * 0.035;
+            let (sin_a, cos_a) = angle.sin_cos();
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                let dy = y as f32 - cy;
+                for x in 0..w {
+                    let dx = x as f32 - cx;
+                    // Smooth rolling horizon gradient + high-frequency rotated scene detail.
+                    let rx = dx * cos_a - dy * sin_a;
+                    let ry = dx * sin_a + dy * cos_a;
+                    let sky = (128.0 - ry * 0.42).clamp(16.0, 236.0);
+                    let stripe = ((rx * 0.14).sin() * (ry * 0.14).cos() * 48.0).round();
+                    let ridge = (((rx * 0.025).sin() * 60.0 + 40.0) - ry).clamp(-40.0, 40.0);
+                    let luma = (sky + stripe + ridge).clamp(0.0, 255.0);
+                    let i = ((y * w + x) * 4) as usize;
+                    buf[i] = (luma * 1.05).clamp(0.0, 255.0) as u8;
+                    buf[i + 1] = luma as u8;
+                    buf[i + 2] = (luma * 0.92).clamp(0.0, 255.0) as u8;
+                    buf[i + 3] = 255;
+                }
+            }
+            buf
+        };
+
+        let tex = engine.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("rotating_video_vram_tex"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let gf = vram::GpuTextureFrame {
+            engine: Arc::clone(&engine),
+            texture: tex.clone(),
+            view,
+            crop_x: 0,
+            crop_y: 0,
+            width: w,
+            height: h,
+            rb_swizzle: false,
+            external_memory: false,
+        };
+        let upload = |bgra: &[u8]| {
+            engine.queue().write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bgra,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        };
+
+        let mut enc = SmartTileEncoder::new();
+        let mut dec = SmartTileDecoder::new();
+        let t0 = Instant::now();
+        for step in 0..8u32 {
+            enc.test_clock = Some(t0 + Duration::from_millis(step as u64 * 16));
+            let px = make_frame(step);
+            upload(&px);
+            let pkt = enc.encode_gpu_texture(&gf, 50).unwrap();
+            let _ = dec.decode(w, h, &pkt.payload).unwrap();
+            if step > 0 {
+                assert!(
+                    !pkt.had_copy_rect,
+                    "rotating video step {step} must not emit false global scroll MV (copy_rect=true)"
+                );
+            }
+        }
+    }
 }
