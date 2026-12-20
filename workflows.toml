@@ -74,6 +74,7 @@ label = "Atomically install oriel-server binary to ~/.local/bin"
 cmd = "install -m 755 target/release/oriel-server ~/.local/bin/oriel-server.new && mv -f ~/.local/bin/oriel-server.new ~/.local/bin/oriel-server"
 needs = ["stop:local-oriel"]
 requires = ["artifact:oriel-server:local"]
+provides = ["state:oriel-server:local-installed"]
 
 
 [workflows.install-oriel-server-remote-frame]
@@ -130,3 +131,32 @@ cmd = "ssh -- '{host}' flatpak --user install -y Downloads/dev.knoll.Oriel-aarch
 needs = ["copy:flatpak:aarch64"]
 approval = "before_run"
 approval_reason = "Installs/updates the Flatpak on the remote device."
+
+
+[workflows.run-oriel-server-local]
+name = "Run oriel-server (local)"
+description = "Stop local oriel-server, then run ~/.local/bin/oriel-server (configurable RUST_LOG/args)"
+tags = ["run", "local", "server"]
+
+[workflows.run-oriel-server-local.params.rust_log]
+type = "text"
+prompt = "RUST_LOG"
+default = "oriel_server::quic=debug"
+
+[workflows.run-oriel-server-local.params.args]
+type = "text"
+prompt = "Args"
+default = ""
+
+[[workflows.run-oriel-server-local.steps]]
+id = "stop:local-oriel"
+label = "Stop local oriel-server (ok if not running)"
+cmd = "pkill -x oriel-server; rc=$?; if [ \"$rc\" -ne 0 ] && [ \"$rc\" -ne 1 ]; then exit \"$rc\"; fi; for i in 1 2 3 4 5 6 7 8 9 10; do pgrep -x oriel-server >/dev/null || exit 0; sleep 0.1; done; exit 1"
+success_exit_codes = [0]
+
+[[workflows.run-oriel-server-local.steps]]
+id = "run:local-oriel"
+label = "Run local oriel-server"
+cmd = "RUST_LOG='{rust_log}' exec ~/.local/bin/oriel-server {args}"
+needs = ["stop:local-oriel"]
+requires = ["state:oriel-server:local-installed"]
