@@ -29,7 +29,7 @@ libc = "0.2"
 lz4_flex = "0.14"
 futures-util = { version = "0.3", default-features = false }
 opus = "0.4"
-pipewire = "0.10"
+pipewire = { version = "0.10", features = ["v0_3_49"] }
 pollster = "1.0"
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 quinn = "0.11"

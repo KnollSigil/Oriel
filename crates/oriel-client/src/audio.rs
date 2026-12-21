@@ -87,11 +87,14 @@ fn build_pcm_format_pod(channels: u32) -> Result<Vec<u8>> {
 /// are treated as a silence gate or prolonged stall so the buffer is not flooded with zeros.
 const MAX_BURST_SILENCE_PAD_GAP: i32 = 12;
 
-/// Number of 20ms silent frames to append after the single faded PLC frame when `gap > 2` so
-/// small multi-packet loss bursts do not permanently drain the client jitter buffer.
-fn burst_silence_pad_frames(gap: i32) -> usize {
+/// Number of 20ms silent frames to append after the single faded PLC frame (and any FEC-recovered
+/// frames) when `gap > 2` so small multi-packet loss bursts do not permanently drain the client
+/// jitter buffer.
+fn burst_silence_pad_frames(gap: i32, recovered_fec: usize) -> usize {
     if (3..=MAX_BURST_SILENCE_PAD_GAP).contains(&gap) {
-        (gap - 2) as usize
+        let missing = (gap - 1) as usize;
+        // One slot is covered by the single faded PLC frame if anything remains unrecovered.
+        missing.saturating_sub(recovered_fec).saturating_sub(1)
     } else {
         0
     }
@@ -186,11 +189,18 @@ impl AudioPlaybackSink {
         self.append_pcm(&pcm[..decoded_frames * PLAYBACK_CHANNELS as usize])
     }
 
-    /// Decode an unreliable QUIC audio datagram with 1-packet redundant recovery and Opus PLC.
-    /// Duplicates and out-of-order packets older than `last_seq` are silently ignored.
-    pub fn push_audio_datagram(&self, seq: u32, cur: &[u8], prev: Option<&[u8]>) -> Result<()> {
+    /// Decode an unreliable QUIC audio datagram with 2-packet redundant recovery (`prev` =
+    /// `seq - 1`, `prev2` = `seq - 2`) and Opus PLC. Duplicates and out-of-order packets older
+    /// than `last_seq` are silently ignored.
+    pub fn push_audio_datagram(
+        &self,
+        seq: u32,
+        cur: &[u8],
+        prev: Option<&[u8]>,
+        prev2: Option<&[u8]>,
+    ) -> Result<()> {
         let mut pcm = [0i16; FRAME_SAMPLES * PLAYBACK_CHANNELS as usize * 2];
-        let mut pending_chunks: Vec<Vec<i16>> = Vec::with_capacity(3);
+        let mut pending_chunks: Vec<Vec<i16>> = Vec::with_capacity(5);
         {
             let mut st = self
                 .decoder
@@ -203,30 +213,24 @@ impl AudioPlaybackSink {
             if gap <= 0 {
                 return Ok(());
             }
-            let mut recovered_fec = false;
+            let use_prev2 = gap >= 3 && prev.is_some() && prev2.is_some();
+            let use_prev = gap >= 2 && prev.is_some();
+            let fec_planned = usize::from(use_prev2) + usize::from(use_prev);
+            let missing = (gap - 1).max(0) as usize;
+            let mut fec_recovered = 0usize;
             let mut pad_frames = 0usize;
-            if gap == 2 {
-                if let Some(prev_opus) = prev {
-                    if let Ok(n) = st.decoder.decode(prev_opus, &mut pcm, false) {
-                        recovered_fec = true;
-                        pending_chunks.push(pcm[..n * PLAYBACK_CHANNELS as usize].to_vec());
-                    }
-                } else if let Ok(n) = st.decoder.decode(&[], &mut pcm, false) {
-                    let mut faded = pcm[..n * PLAYBACK_CHANNELS as usize].to_vec();
-                    fade_out_stereo(&mut faded);
-                    pending_chunks.push(faded);
-                }
-            } else if gap > 2 {
-                // Emit at most one softly faded PLC frame on multi-packet bursts: repeating raw
+
+            if missing > fec_planned {
+                // Emit at most one softly faded PLC frame on unrecovered gaps: repeating raw
                 // Opus PLC frames back-to-back produces an audible robotic buzz on music/video.
                 if let Ok(n) = st.decoder.decode(&[], &mut pcm, false) {
                     let mut faded = pcm[..n * PLAYBACK_CHANNELS as usize].to_vec();
                     fade_out_stereo(&mut faded);
                     pending_chunks.push(faded);
                 }
-                // Pad the remaining missing slots with silence for bounded loss bursts so the
+                // Pad any remaining missing slots with silence for bounded loss bursts so the
                 // jitter buffer does not shrink by 20ms per lost packet and trigger an underrun.
-                pad_frames = burst_silence_pad_frames(gap);
+                pad_frames = burst_silence_pad_frames(gap, fec_planned);
                 if pad_frames > 0 {
                     let silence = vec![0i16; FRAME_SAMPLES * PLAYBACK_CHANNELS as usize];
                     for _ in 0..pad_frames {
@@ -234,6 +238,23 @@ impl AudioPlaybackSink {
                     }
                 }
             }
+            if use_prev2 {
+                if let Some(prev2_opus) = prev2 {
+                    if let Ok(n) = st.decoder.decode(prev2_opus, &mut pcm, false) {
+                        fec_recovered += 1;
+                        pending_chunks.push(pcm[..n * PLAYBACK_CHANNELS as usize].to_vec());
+                    }
+                }
+            }
+            if use_prev {
+                if let Some(prev_opus) = prev {
+                    if let Ok(n) = st.decoder.decode(prev_opus, &mut pcm, false) {
+                        fec_recovered += 1;
+                        pending_chunks.push(pcm[..n * PLAYBACK_CHANNELS as usize].to_vec());
+                    }
+                }
+            }
+            let recovered_fec = fec_recovered > 0;
             if gap > 1
                 && st
                     .last_gap_log
@@ -242,6 +263,7 @@ impl AudioPlaybackSink {
                 st.last_gap_log = Some(Instant::now());
                 tracing::debug!(
                     gap,
+                    fec_recovered,
                     recovered_fec,
                     pad_frames,
                     "audio datagram sequence gap"
@@ -349,6 +371,8 @@ fn run_playback_loop(
     let mut buffering = true;
     let mut rebuffer_target = PREBUFFER_PLAYBACK_BYTES;
     let mut last_underrun_log: Option<Instant> = None;
+    let mut last_stats_log = Instant::now();
+    let mut stats_callbacks: u32 = 0;
     let _listener = stream
         .add_local_listener_with_user_data(ringbuf)
         .process(move |stream, rb| {
@@ -359,6 +383,7 @@ fn run_playback_loop(
             let Some(mut buffer) = stream.dequeue_buffer() else {
                 return;
             };
+            let requested_frames = buffer.requested() as usize;
             let datas = buffer.datas_mut();
             if datas.is_empty() {
                 return;
@@ -366,8 +391,29 @@ fn run_playback_loop(
             let stride = std::mem::size_of::<i16>() * PLAYBACK_CHANNELS as usize;
             let data = &mut datas[0];
             let written_bytes = if let Some(slice) = data.data() {
-                let target_bytes = (FRAME_SAMPLES * stride).min(slice.len());
+                let desired_frames = if requested_frames > 0 {
+                    requested_frames
+                } else {
+                    FRAME_SAMPLES
+                };
+                let target_bytes = ((desired_frames * stride).min(slice.len()) / stride) * stride;
+                stats_callbacks = stats_callbacks.saturating_add(1);
                 if let Ok(mut q) = rb.lock() {
+                    if last_stats_log.elapsed() >= Duration::from_secs(1) {
+                        let bytes_per_ms = (SAMPLE_RATE as f32 * stride as f32) / 1000.0;
+                        tracing::debug!(
+                            q_ms = q.len() as f32 / bytes_per_ms,
+                            q_bytes = q.len(),
+                            requested_frames,
+                            target_bytes,
+                            slice_len = slice.len(),
+                            callbacks = stats_callbacks,
+                            buffering,
+                            "audio playback stats"
+                        );
+                        last_stats_log = Instant::now();
+                        stats_callbacks = 0;
+                    }
                     if buffering {
                         if q.len() >= rebuffer_target {
                             buffering = false;
@@ -409,6 +455,8 @@ fn run_playback_loop(
                                 tracing::debug!(
                                     avail_bytes = avail,
                                     target_bytes,
+                                    requested_frames,
+                                    slice_len = slice.len(),
                                     "audio playback underrun; rebuffering"
                                 );
                             }
@@ -760,11 +808,15 @@ mod tests {
 
     #[test]
     fn burst_silence_pad_frames_bounds_padding_to_small_loss_bursts() {
-        assert_eq!(burst_silence_pad_frames(0), 0);
-        assert_eq!(burst_silence_pad_frames(1), 0);
-        assert_eq!(burst_silence_pad_frames(2), 0);
-        assert_eq!(burst_silence_pad_frames(3), 1);
-        assert_eq!(burst_silence_pad_frames(12), 10);
-        assert_eq!(burst_silence_pad_frames(13), 0);
+        assert_eq!(burst_silence_pad_frames(0, 0), 0);
+        assert_eq!(burst_silence_pad_frames(1, 0), 0);
+        assert_eq!(burst_silence_pad_frames(2, 1), 0);
+        assert_eq!(burst_silence_pad_frames(3, 2), 0);
+        assert_eq!(burst_silence_pad_frames(4, 2), 0);
+        assert_eq!(burst_silence_pad_frames(5, 2), 1);
+        assert_eq!(burst_silence_pad_frames(3, 0), 1);
+        assert_eq!(burst_silence_pad_frames(12, 0), 10);
+        assert_eq!(burst_silence_pad_frames(12, 2), 8);
+        assert_eq!(burst_silence_pad_frames(13, 0), 0);
     }
 }

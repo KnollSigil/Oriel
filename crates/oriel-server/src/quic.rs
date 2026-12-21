@@ -14,10 +14,10 @@ use oriel_proto::xfer_fuse::XferMount;
 use oriel_proto::{
     read_audio_packet, read_bidi_stream_header, read_control_message, read_control_message_max,
     read_protocol_preamble, read_stream_header, write_audio_packet, write_control_message,
-    write_stream_header, AudioPacketHeader, BidiStreamHeader, ClientRole,
-    ControlMessage, FrameRect, LaunchState, PeerProtocol, PortRange, StreamHeader, VideoCodec,
-    VideoFrameHeader, WindowId, CLOSE_CODE_PROTOCOL_MISMATCH, CLOSE_CODE_SUPERSEDED,
-    MAX_AUTH_FRAME_BYTES, MAX_VIDEO_FRAME_BYTES, PROTOCOL_VERSION, PTY_LAUNCH_ID_BASE,
+    write_stream_header, AudioPacketHeader, BidiStreamHeader, ClientRole, ControlMessage,
+    FrameRect, LaunchState, PeerProtocol, PortRange, StreamHeader, VideoCodec, VideoFrameHeader,
+    WindowId, CLOSE_CODE_PROTOCOL_MISMATCH, CLOSE_CODE_SUPERSEDED, MAX_AUTH_FRAME_BYTES,
+    MAX_VIDEO_FRAME_BYTES, PROTOCOL_VERSION, PTY_LAUNCH_ID_BASE,
 };
 use quinn::{Endpoint, ServerConfig, TransportConfig, VarInt};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -1299,16 +1299,23 @@ fn start_audio_bridge(
                         }
                         let mut seq = 0u32;
                         let mut prev_opus: Option<(u64, Vec<u8>)> = None;
+                        let mut prev2_opus: Option<(u64, Vec<u8>)> = None;
                         let mut last_dgram_fallback_log: Option<Instant> = None;
                         while let Some(pkt) = app_stream.packets.recv().await {
-                            // Prefer unreliable QUIC datagrams with 1-packet redundancy: Quinn
-                            // schedules DATAGRAM frames strictly ahead of STREAM data and drops
-                            // never head-of-line block subsequent 20ms Opus frames. Omit `prev`
-                            // across silence gaps (> 45ms) so we never replay pre-silence audio.
-                            let prev_bytes = prev_opus
-                                .as_ref()
-                                .filter(|(prev_pts, _)| {
-                                    pkt.pts_ns.saturating_sub(*prev_pts) <= 45_000_000
+                            // Prefer unreliable QUIC datagrams with 2-packet redundancy (`prev` =
+                            // seq - 1, `prev2` = seq - 2): Quinn schedules DATAGRAM frames strictly
+                            // ahead of STREAM data and drops never head-of-line block subsequent
+                            // 20ms Opus frames. Omit `prev`/`prev2` across silence gaps (> 45ms)
+                            // so we never replay pre-silence audio.
+                            let prev_entry = prev_opus.as_ref().filter(|(prev_pts, _)| {
+                                pkt.pts_ns.saturating_sub(*prev_pts) <= 45_000_000
+                            });
+                            let prev_bytes = prev_entry.map(|(_, data)| data.as_slice());
+                            let prev2_bytes = prev_entry
+                                .and_then(|(prev_pts, _)| {
+                                    prev2_opus.as_ref().filter(|(prev2_pts, _)| {
+                                        prev_pts.saturating_sub(*prev2_pts) <= 45_000_000
+                                    })
                                 })
                                 .map(|(_, data)| data.as_slice());
                             let max_dgram = conn.max_datagram_size();
@@ -1320,12 +1327,13 @@ fn start_audio_bridge(
                                         pkt.pts_ns,
                                         &pkt.data,
                                         prev_bytes,
+                                        prev2_bytes,
                                         max_bytes,
                                     )
                                 })
                                 .is_some_and(|dgram| conn.send_datagram(dgram.into()).is_ok());
                             seq = seq.wrapping_add(1);
-                            prev_opus = Some((pkt.pts_ns, pkt.data.clone()));
+                            prev2_opus = prev_opus.replace((pkt.pts_ns, pkt.data.clone()));
                             if !sent_as_dgram {
                                 if last_dgram_fallback_log
                                     .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
@@ -3545,11 +3553,11 @@ async fn run_window_video_pipeline(
             Duration::ZERO
         };
         let send_start = Instant::now();
-        // When audio is playing over a recently congested link, spread any rare large frame
-        // (> 64 KiB, e.g. keyframe/tab switch) into 24 KiB slices every 8ms so Quinn's audio
-        // datagrams interleave cleanly instead of getting dropped in a single burst.
-        let pace = (audio_active && recently_congested && frame.data.len() > 64 * 1024)
-            .then_some((24 * 1024, Duration::from_millis(8)));
+        // When audio is playing over a recently congested link, spread medium/large frames
+        // (> 24 KiB) into 16 KiB slices every 6ms so Quinn's audio datagrams interleave cleanly
+        // instead of getting dropped in a single burst over weak Wi-Fi.
+        let pace = (audio_active && recently_congested && frame.data.len() > 24 * 1024)
+            .then_some((16 * 1024, Duration::from_millis(6)));
         if let Err(err) =
             oriel_proto::write_video_frame_paced(&mut stream, &hdr, &frame.data, pace).await
         {

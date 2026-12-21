@@ -617,7 +617,9 @@ fn spawn_audio_datagram_reader(
             let sink = sinks.lock().unwrap().get(&dgram.stream_id).cloned();
             if let Some(sink) = sink {
                 traffic.add_audio(dgram.stream_id, dgram.cur.len());
-                if let Err(err) = sink.push_audio_datagram(dgram.seq, dgram.cur, dgram.prev) {
+                if let Err(err) =
+                    sink.push_audio_datagram(dgram.seq, dgram.cur, dgram.prev, dgram.prev2)
+                {
                     warn!(stream_id = dgram.stream_id, error = %err, "audio datagram playback error");
                 }
             }
