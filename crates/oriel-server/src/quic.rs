@@ -1299,7 +1299,6 @@ fn start_audio_bridge(
                         }
                         let mut seq = 0u32;
                         let mut prev_opus: Option<(u64, Vec<u8>)> = None;
-                        let mut last_dgram_fallback_log: Option<Instant> = None;
                         while let Some(pkt) = app_stream.packets.recv().await {
                             // Prefer unreliable QUIC datagrams with 1-packet redundancy: Quinn
                             // schedules DATAGRAM frames strictly ahead of STREAM data and drops
@@ -1311,8 +1310,8 @@ fn start_audio_bridge(
                                     pkt.pts_ns.saturating_sub(*prev_pts) <= 45_000_000
                                 })
                                 .map(|(_, data)| data.as_slice());
-                            let max_dgram = conn.max_datagram_size();
-                            let sent_as_dgram = max_dgram
+                            let sent_as_dgram = conn
+                                .max_datagram_size()
                                 .and_then(|max_bytes| {
                                     oriel_proto::encode_audio_datagram(
                                         app_stream.stream_id,
@@ -1327,17 +1326,6 @@ fn start_audio_bridge(
                             seq = seq.wrapping_add(1);
                             prev_opus = Some((pkt.pts_ns, pkt.data.clone()));
                             if !sent_as_dgram {
-                                if last_dgram_fallback_log
-                                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
-                                {
-                                    last_dgram_fallback_log = Some(Instant::now());
-                                    tracing::debug!(
-                                        stream_id = app_stream.stream_id,
-                                        opus_bytes = pkt.data.len(),
-                                        ?max_dgram,
-                                        "audio datagram fell back to reliable stream"
-                                    );
-                                }
                                 let hdr = AudioPacketHeader {
                                     pts_ns: pkt.pts_ns,
                                     payload_len: pkt.data.len() as u32,

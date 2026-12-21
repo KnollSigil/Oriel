@@ -532,14 +532,11 @@ pub fn start_per_app_playback_capture() -> Result<PlaybackBridgeChannels> {
     })
 }
 
-const SILENCE_HANGOVER_FRAMES: u8 = 15; // 300ms @ 20ms/frame
-
 struct AppCaptureUserData {
     encoder: opus::Encoder,
     pcm_accum: Vec<i16>,
     opus_buf: Vec<u8>,
     start: Instant,
-    silence_hangover: u8,
     tx: mpsc::UnboundedSender<EncodedAudioPacket>,
 }
 
@@ -766,7 +763,6 @@ fn run_per_app_playback_loop(
                         pcm_accum: Vec::with_capacity(FRAME_SAMPLES * SINK_CHANNELS as usize * 2),
                         opus_buf: vec![0u8; MAX_OPUS_PACKET_BYTES],
                         start: Instant::now(),
-                        silence_hangover: 0,
                         tx: pkt_tx,
                     };
 
@@ -795,17 +791,7 @@ fn run_per_app_playback_loop(
                                 let mut send_failed = false;
                                 {
                                     let frame = &st.pcm_accum[..frame_total_samples];
-                                    let is_silent = frame.iter().all(|&s| s.abs() <= 16);
-                                    let should_send = if !is_silent {
-                                        st.silence_hangover = SILENCE_HANGOVER_FRAMES;
-                                        true
-                                    } else if st.silence_hangover > 0 {
-                                        st.silence_hangover -= 1;
-                                        true
-                                    } else {
-                                        false
-                                    };
-                                    if should_send {
+                                    if !frame.iter().all(|&s| s.abs() <= 16) {
                                         if let Ok(encoded_len) =
                                             st.encoder.encode(frame, &mut st.opus_buf)
                                         {
