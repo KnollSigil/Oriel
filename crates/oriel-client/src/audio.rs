@@ -24,12 +24,28 @@ const MAX_OPUS_PACKET_BYTES: usize = 4000;
 /// Cap client playback jitter buffer at ~480ms of 48kHz stereo S16LE (92,160 bytes) so
 /// bursty arrivals over weak Wi-Fi are absorbed without dropping audio samples.
 const MAX_PLAYBACK_RINGBUF_BYTES: usize = FRAME_SAMPLES * (PLAYBACK_CHANNELS as usize) * 2 * 24;
-/// Target initial pre-buffer cushion (~120ms = 6 Opus frames = 46,080 bytes) before draining
-/// audio so video-start and heavy image-scroll bursts are absorbed without audible stutter.
-const PREBUFFER_PLAYBACK_BYTES: usize = FRAME_SAMPLES * (PLAYBACK_CHANNELS as usize) * 2 * 6;
-/// Lighter re-buffer target (~80ms = 4 Opus frames = 30,720 bytes) after an underrun so
-/// recovery on lossy links avoids prolonged silence dropouts.
-const REBUFFER_PLAYBACK_BYTES: usize = FRAME_SAMPLES * (PLAYBACK_CHANNELS as usize) * 2 * 4;
+/// Target initial pre-buffer cushion (~140ms = 7 Opus frames = 53,760 bytes) before draining
+/// audio so video-start and heavy bursts are absorbed without audible stutter.
+const PREBUFFER_PLAYBACK_BYTES: usize = FRAME_SAMPLES * (PLAYBACK_CHANNELS as usize) * 2 * 7;
+/// Re-buffer target (~100ms = 5 Opus frames = 38,400 bytes) after an underrun so
+/// recovery on lossy Tailscale/Wi-Fi links absorbs video jitter smoothly.
+const REBUFFER_PLAYBACK_BYTES: usize = FRAME_SAMPLES * (PLAYBACK_CHANNELS as usize) * 2 * 5;
+
+/// Linearly taper interleaved S16LE stereo samples down to zero to avoid clicks or buzz.
+fn fade_out_stereo(samples: &mut [i16]) {
+    let frames = samples.len() / PLAYBACK_CHANNELS as usize;
+    if frames == 0 {
+        return;
+    }
+    let denom = frames as f32;
+    for f in 0..frames {
+        let gain = (frames - f) as f32 / denom;
+        let base = f * PLAYBACK_CHANNELS as usize;
+        for ch in 0..PLAYBACK_CHANNELS as usize {
+            samples[base + ch] = (samples[base + ch] as f32 * gain).round() as i16;
+        }
+    }
+}
 
 /// An Opus-encoded 48kHz mono microphone packet captured from the client's default source.
 pub struct EncodedMicPacket {
@@ -66,10 +82,31 @@ fn build_pcm_format_pod(channels: u32) -> Result<Vec<u8>> {
     Ok(cursor.into_inner())
 }
 
+/// Maximum packet-sequence gap for which missing frames after the single faded PLC frame are
+/// padded with silence to keep jitter buffer depth steady (~240ms = 12 Opus frames). Larger gaps
+/// are treated as a silence gate or prolonged stall so the buffer is not flooded with zeros.
+const MAX_BURST_SILENCE_PAD_GAP: i32 = 12;
+
+/// Number of 20ms silent frames to append after the single faded PLC frame when `gap > 2` so
+/// small multi-packet loss bursts do not permanently drain the client jitter buffer.
+fn burst_silence_pad_frames(gap: i32) -> usize {
+    if (3..=MAX_BURST_SILENCE_PAD_GAP).contains(&gap) {
+        (gap - 2) as usize
+    } else {
+        0
+    }
+}
+
+struct PlaybackDecoderState {
+    decoder: opus::Decoder,
+    last_seq: Option<u32>,
+    last_gap_log: Option<Instant>,
+}
+
 /// Plays incoming Opus-encoded 48kHz stereo audio packets onto the client's PipeWire output.
 pub struct AudioPlaybackSink {
     ringbuf: Arc<Mutex<VecDeque<u8>>>,
-    decoder: Mutex<opus::Decoder>,
+    decoder: Mutex<PlaybackDecoderState>,
     quit_tx: pw::channel::Sender<()>,
 }
 
@@ -126,7 +163,11 @@ impl AudioPlaybackSink {
 
         Ok(Self {
             ringbuf,
-            decoder: Mutex::new(decoder),
+            decoder: Mutex::new(PlaybackDecoderState {
+                decoder,
+                last_seq: None,
+                last_gap_log: None,
+            }),
             quit_tx,
         })
     }
@@ -134,26 +175,107 @@ impl AudioPlaybackSink {
     pub fn push_audio(&self, _pts_ns: u64, data: &[u8]) -> Result<()> {
         let mut pcm = [0i16; FRAME_SAMPLES * PLAYBACK_CHANNELS as usize * 2];
         let decoded_frames = {
-            let mut dec = self
+            let mut st = self
                 .decoder
                 .lock()
                 .map_err(|_| anyhow::anyhow!("playback decoder lock poisoned"))?;
-            dec.decode(data, &mut pcm, false)
+            st.decoder
+                .decode(data, &mut pcm, false)
                 .context("Opus playback decode failed")?
         };
+        self.append_pcm(&pcm[..decoded_frames * PLAYBACK_CHANNELS as usize])
+    }
 
-        let total_samples = decoded_frames * PLAYBACK_CHANNELS as usize;
+    /// Decode an unreliable QUIC audio datagram with 1-packet redundant recovery and Opus PLC.
+    /// Duplicates and out-of-order packets older than `last_seq` are silently ignored.
+    pub fn push_audio_datagram(&self, seq: u32, cur: &[u8], prev: Option<&[u8]>) -> Result<()> {
+        let mut pcm = [0i16; FRAME_SAMPLES * PLAYBACK_CHANNELS as usize * 2];
+        let mut pending_chunks: Vec<Vec<i16>> = Vec::with_capacity(3);
+        {
+            let mut st = self
+                .decoder
+                .lock()
+                .map_err(|_| anyhow::anyhow!("playback decoder lock poisoned"))?;
+            let gap = match st.last_seq {
+                None => 1i32,
+                Some(last) => seq.wrapping_sub(last) as i32,
+            };
+            if gap <= 0 {
+                return Ok(());
+            }
+            let mut recovered_fec = false;
+            let mut pad_frames = 0usize;
+            if gap == 2 {
+                if let Some(prev_opus) = prev {
+                    if let Ok(n) = st.decoder.decode(prev_opus, &mut pcm, false) {
+                        recovered_fec = true;
+                        pending_chunks.push(pcm[..n * PLAYBACK_CHANNELS as usize].to_vec());
+                    }
+                } else if let Ok(n) = st.decoder.decode(&[], &mut pcm, false) {
+                    let mut faded = pcm[..n * PLAYBACK_CHANNELS as usize].to_vec();
+                    fade_out_stereo(&mut faded);
+                    pending_chunks.push(faded);
+                }
+            } else if gap > 2 {
+                // Emit at most one softly faded PLC frame on multi-packet bursts: repeating raw
+                // Opus PLC frames back-to-back produces an audible robotic buzz on music/video.
+                if let Ok(n) = st.decoder.decode(&[], &mut pcm, false) {
+                    let mut faded = pcm[..n * PLAYBACK_CHANNELS as usize].to_vec();
+                    fade_out_stereo(&mut faded);
+                    pending_chunks.push(faded);
+                }
+                // Pad the remaining missing slots with silence for bounded loss bursts so the
+                // jitter buffer does not shrink by 20ms per lost packet and trigger an underrun.
+                pad_frames = burst_silence_pad_frames(gap);
+                if pad_frames > 0 {
+                    let silence = vec![0i16; FRAME_SAMPLES * PLAYBACK_CHANNELS as usize];
+                    for _ in 0..pad_frames {
+                        pending_chunks.push(silence.clone());
+                    }
+                }
+            }
+            if gap > 1
+                && st
+                    .last_gap_log
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+            {
+                st.last_gap_log = Some(Instant::now());
+                tracing::debug!(
+                    gap,
+                    recovered_fec,
+                    pad_frames,
+                    "audio datagram sequence gap"
+                );
+            }
+            let decoded_frames = st
+                .decoder
+                .decode(cur, &mut pcm, false)
+                .context("Opus playback datagram decode failed")?;
+            pending_chunks.push(pcm[..decoded_frames * PLAYBACK_CHANNELS as usize].to_vec());
+            st.last_seq = Some(seq);
+        }
+        for chunk in pending_chunks {
+            self.append_pcm(&chunk)?;
+        }
+        Ok(())
+    }
+
+    fn append_pcm(&self, samples: &[i16]) -> Result<()> {
         let mut buf = self
             .ringbuf
             .lock()
             .map_err(|_| anyhow::anyhow!("playback ringbuf lock poisoned"))?;
-        for &sample in &pcm[..total_samples] {
+        for &sample in samples {
             let le = sample.to_le_bytes();
             buf.push_back(le[0]);
             buf.push_back(le[1]);
         }
-        while buf.len() > MAX_PLAYBACK_RINGBUF_BYTES {
-            buf.pop_front();
+        let stride = std::mem::size_of::<i16>() * PLAYBACK_CHANNELS as usize;
+        if buf.len() > MAX_PLAYBACK_RINGBUF_BYTES {
+            let overflow = buf.len() - MAX_PLAYBACK_RINGBUF_BYTES;
+            let aligned_overflow = overflow.div_ceil(stride) * stride;
+            let drop_bytes = aligned_overflow.min(buf.len());
+            buf.drain(..drop_bytes);
         }
         Ok(())
     }
@@ -226,6 +348,7 @@ fn run_playback_loop(
     let ml_quit = mainloop.clone();
     let mut buffering = true;
     let mut rebuffer_target = PREBUFFER_PLAYBACK_BYTES;
+    let mut last_underrun_log: Option<Instant> = None;
     let _listener = stream
         .add_local_listener_with_user_data(ringbuf)
         .process(move |stream, rb| {
@@ -279,8 +402,18 @@ fn run_playback_loop(
                                 }
                             }
                             slice[avail..target_bytes].fill(0);
-                            // Re-arm a lighter 80ms jitter cushion after an underrun instead of
-                            // repeatedly micro-stuttering or stalling for a full 120ms.
+                            if last_underrun_log
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                            {
+                                last_underrun_log = Some(Instant::now());
+                                tracing::debug!(
+                                    avail_bytes = avail,
+                                    target_bytes,
+                                    "audio playback underrun; rebuffering"
+                                );
+                            }
+                            // Re-arm a lighter 100ms jitter cushion after an underrun instead of
+                            // repeatedly micro-stuttering or stalling for a full 140ms.
                             buffering = true;
                             rebuffer_target = REBUFFER_PLAYBACK_BYTES;
                         }
@@ -619,4 +752,19 @@ fn run_mic_capture_loop(
     let _ = ready_tx.send(Ok(()));
     mainloop.run();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn burst_silence_pad_frames_bounds_padding_to_small_loss_bursts() {
+        assert_eq!(burst_silence_pad_frames(0), 0);
+        assert_eq!(burst_silence_pad_frames(1), 0);
+        assert_eq!(burst_silence_pad_frames(2), 0);
+        assert_eq!(burst_silence_pad_frames(3), 1);
+        assert_eq!(burst_silence_pad_frames(12), 10);
+        assert_eq!(burst_silence_pad_frames(13), 0);
+    }
 }

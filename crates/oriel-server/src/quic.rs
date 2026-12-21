@@ -189,6 +189,8 @@ pub fn generate_ephemeral_credentials(
     // by `MAX_IN_FLIGHT_FRAMES`) never block priority-100 Opus audio or priority-50 control
     // writes from entering Quinn's strict-priority packet scheduler.
     transport.send_window(4 * 1024 * 1024);
+    transport.datagram_receive_buffer_size(Some(256 * 1024));
+    transport.datagram_send_buffer_size(64 * 1024);
     transport.max_concurrent_bidi_streams(PRE_AUTH_BIDI_STREAMS.into());
     transport.max_concurrent_uni_streams(0u32.into());
     server_config.transport_config(Arc::new(transport));
@@ -936,6 +938,8 @@ async fn authenticate(incoming: quinn::Incoming, shared: &Shared) -> Result<Opti
         .map_err(before_deadline("open the control stream"))
         .map_err(timed_out)?
         .context("failed to accept control stream")?;
+    // Match the client's control stream priority so interactive events and acks beat video bursts.
+    let _ = send.set_priority(50);
 
     // The preamble's layout is independent of the message encoding, so a client of any
     // version can be told about a mismatch through the QUIC close reason.
@@ -1293,15 +1297,57 @@ fn start_audio_bridge(
                             warn!(error = %err, "failed to write AudioPlaybackApp stream header");
                             return;
                         }
+                        let mut seq = 0u32;
+                        let mut prev_opus: Option<(u64, Vec<u8>)> = None;
+                        let mut last_dgram_fallback_log: Option<Instant> = None;
                         while let Some(pkt) = app_stream.packets.recv().await {
-                            let hdr = AudioPacketHeader {
-                                pts_ns: pkt.pts_ns,
-                                payload_len: pkt.data.len() as u32,
-                            };
-                            if let Err(err) = write_audio_packet(&mut stream, &hdr, &pkt.data).await
-                            {
-                                warn!(error = %err, "AudioPlaybackApp stream write error");
-                                break;
+                            // Prefer unreliable QUIC datagrams with 1-packet redundancy: Quinn
+                            // schedules DATAGRAM frames strictly ahead of STREAM data and drops
+                            // never head-of-line block subsequent 20ms Opus frames. Omit `prev`
+                            // across silence gaps (> 45ms) so we never replay pre-silence audio.
+                            let prev_bytes = prev_opus
+                                .as_ref()
+                                .filter(|(prev_pts, _)| {
+                                    pkt.pts_ns.saturating_sub(*prev_pts) <= 45_000_000
+                                })
+                                .map(|(_, data)| data.as_slice());
+                            let max_dgram = conn.max_datagram_size();
+                            let sent_as_dgram = max_dgram
+                                .and_then(|max_bytes| {
+                                    oriel_proto::encode_audio_datagram(
+                                        app_stream.stream_id,
+                                        seq,
+                                        pkt.pts_ns,
+                                        &pkt.data,
+                                        prev_bytes,
+                                        max_bytes,
+                                    )
+                                })
+                                .is_some_and(|dgram| conn.send_datagram(dgram.into()).is_ok());
+                            seq = seq.wrapping_add(1);
+                            prev_opus = Some((pkt.pts_ns, pkt.data.clone()));
+                            if !sent_as_dgram {
+                                if last_dgram_fallback_log
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                                {
+                                    last_dgram_fallback_log = Some(Instant::now());
+                                    tracing::debug!(
+                                        stream_id = app_stream.stream_id,
+                                        opus_bytes = pkt.data.len(),
+                                        ?max_dgram,
+                                        "audio datagram fell back to reliable stream"
+                                    );
+                                }
+                                let hdr = AudioPacketHeader {
+                                    pts_ns: pkt.pts_ns,
+                                    payload_len: pkt.data.len() as u32,
+                                };
+                                if let Err(err) =
+                                    write_audio_packet(&mut stream, &hdr, &pkt.data).await
+                                {
+                                    warn!(error = %err, "AudioPlaybackApp stream write error");
+                                    break;
+                                }
                             }
                         }
                         let _ = stream.finish();
@@ -1523,12 +1569,21 @@ async fn run_display_session(
     let resource_task = {
         let out_tx = out_tx.clone();
         tokio::spawn(async move {
-            let mut sampler = oriel_proto::resources::ResourceSampler::new();
+            let mut sampler = Some(oriel_proto::resources::ResourceSampler::new());
             let mut interval = tokio::time::interval(Duration::from_secs(1));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
-                let usage = sampler.sample();
+                let mut s = sampler.take().unwrap();
+                let Ok((s, usage)) = tokio::task::spawn_blocking(move || {
+                    let u = s.sample();
+                    (s, u)
+                })
+                .await
+                else {
+                    break;
+                };
+                sampler = Some(s);
                 if out_tx.send(ControlMessage::ResourceUsage(usage)).is_err() {
                     break;
                 }
@@ -2940,6 +2995,9 @@ struct VideoQualityState {
     quality_ceiling: u8,
     clean_lossy_streak: u32,
     backpressure_streak: u8,
+    /// Exponential probe backoff (`0..=2` -> 45/90/180 frames) while audio is active so
+    /// video stays at a stable rate instead of repeatedly probing into packet loss.
+    audio_probe_backoff: u8,
 }
 
 impl VideoQualityState {
@@ -2950,6 +3008,7 @@ impl VideoQualityState {
             quality_ceiling: max_q,
             clean_lossy_streak: 0,
             backpressure_streak: 0,
+            audio_probe_backoff: 0,
         }
     }
 
@@ -3027,6 +3086,9 @@ fn step_video_quality(state: &mut VideoQualityState, input: VideoQualityInput) -
         state.quality = state.quality.saturating_sub(14).max(MIN_VIDEO_QUALITY);
         state.clean_lossy_streak = 0;
         state.backpressure_streak = 0;
+        if input.audio_active {
+            state.audio_probe_backoff = state.audio_probe_backoff.saturating_add(1).min(2);
+        }
         return true;
     }
     if input.send_elapsed > med_send
@@ -3038,6 +3100,9 @@ fn step_video_quality(state: &mut VideoQualityState, input: VideoQualityInput) -
         state.quality = state.quality.saturating_sub(8).max(MIN_VIDEO_QUALITY);
         state.clean_lossy_streak = 0;
         state.backpressure_streak = 0;
+        if input.audio_active {
+            state.audio_probe_backoff = state.audio_probe_backoff.saturating_add(1).min(2);
+        }
         return true;
     }
     if input.used_lossy && state.backpressure_streak >= 3 {
@@ -3048,7 +3113,7 @@ fn step_video_quality(state: &mut VideoQualityState, input: VideoQualityInput) -
         return true;
     }
     let probe_streak = if input.audio_active {
-        CEILING_PROBE_STREAK_AUDIO
+        CEILING_PROBE_STREAK_AUDIO << state.audio_probe_backoff
     } else {
         CEILING_PROBE_STREAK
     };
@@ -3070,6 +3135,7 @@ fn step_video_quality(state: &mut VideoQualityState, input: VideoQualityInput) -
             state.clean_lossy_streak = 0;
             state.quality_ceiling = (state.quality_ceiling + 2).min(max_q);
             state.quality = (state.quality + 2).min(state.quality_ceiling);
+            state.audio_probe_backoff = state.audio_probe_backoff.saturating_sub(1);
         }
     }
     false
@@ -3204,8 +3270,12 @@ async fn run_window_video_pipeline(
         let live_stats = conn.stats().path;
         let live_queue_delay = live_stats.rtt.saturating_sub(net_min_rtt);
         let audio_active = active_audio_streams.load(Ordering::Relaxed) > 0;
-        let recently_congested =
-            last_congestion.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        let congested_hold = if audio_active {
+            Duration::from_secs(4)
+        } else {
+            Duration::from_secs(2)
+        };
+        let recently_congested = last_congestion.is_some_and(|t| t.elapsed() < congested_hold);
         let max_in_flight = if resizing.load(Ordering::Relaxed)
             || recently_congested
             || (audio_active && live_queue_delay > Duration::from_millis(10))
@@ -3238,9 +3308,6 @@ async fn run_window_video_pipeline(
             Duration::ZERO
         };
 
-        let raw_pts = session_start.elapsed().as_nanos() as u64;
-        let pts_ns = raw_pts.max(last_pts_ns.saturating_add(1));
-
         let encode_start = Instant::now();
         // Rectangles the frame's damage named; `None` for full damage or an idle refresh.
         let mut damage_rects: Option<usize> = None;
@@ -3256,6 +3323,8 @@ async fn run_window_video_pipeline(
                 refining_stage = None;
                 continue;
             };
+            let pts_ns =
+                (session_start.elapsed().as_nanos() as u64).max(last_pts_ns.saturating_add(1));
             let mut enc = encoder.take().unwrap();
             let encoded_res = tokio::task::spawn_blocking(move || {
                 let frame = enc.encode_lossless_refresh(lw_phys, lh_phys, pts_ns);
@@ -3304,19 +3373,29 @@ async fn run_window_video_pipeline(
                 continue;
             };
             // If the window was idle for >= 1.5s without recent congestion, restore quality so a
-            // past burst never leaves the window stuck in low-quality mode.
+            // past burst never leaves the window stuck in low-quality mode. While audio is active
+            // on a link that has already seen congestion, wait longer and keep the proven ceiling
+            // so scrolling bursts don't repeatedly re-flood the link.
             const IDLE_QUALITY_RESET: Duration = Duration::from_millis(1500);
-            if last_motion_frame_at.elapsed() >= IDLE_QUALITY_RESET
-                && last_congestion.is_none_or(|t| t.elapsed() >= IDLE_QUALITY_RESET)
+            const IDLE_QUALITY_RESET_AUDIO_CONGESTED: Duration = Duration::from_secs(6);
+            let idle_reset_delay = if audio_active && last_congestion.is_some() {
+                IDLE_QUALITY_RESET_AUDIO_CONGESTED
+            } else {
+                IDLE_QUALITY_RESET
+            };
+            if last_motion_frame_at.elapsed() >= idle_reset_delay
+                && last_congestion.is_none_or(|t| t.elapsed() >= idle_reset_delay)
             {
                 let max_q = limits_rx
                     .borrow()
                     .max_video_quality
                     .clamp(MIN_VIDEO_QUALITY, 95);
-                qstate.quality_ceiling = max_q;
+                if !(audio_active && last_congestion.is_some()) {
+                    qstate.quality_ceiling = max_q;
+                }
                 qstate.quality = qstate
                     .quality
-                    .max(INITIAL_VIDEO_QUALITY.min(max_q))
+                    .max(INITIAL_VIDEO_QUALITY.min(qstate.quality_ceiling))
                     .min(qstate.quality_ceiling);
                 qstate.clean_lossy_streak = 0;
                 qstate.backpressure_streak = 0;
@@ -3423,7 +3502,14 @@ async fn run_window_video_pipeline(
             is_keyframe: frame.is_keyframe,
             payload_len,
         };
-        let limit_wait = streaming_limiter.acquire(frame.data.len()).await;
+        // Tiny interactive updates (e.g. typed characters, blinking cursors) skip shared
+        // bandwidth-cap debt so another window's large frame never adds up to 500ms of lag.
+        const INTERACTIVE_FRAME_BYTES: usize = 8 * 1024;
+        let limit_wait = if frame.data.len() > INTERACTIVE_FRAME_BYTES {
+            streaming_limiter.acquire(frame.data.len()).await
+        } else {
+            Duration::ZERO
+        };
         let send_start = Instant::now();
         if let Err(err) = write_video_frame(&mut stream, &hdr, &frame.data).await {
             warn!(window_id, error = %err, "failed to write video frame");
@@ -3497,7 +3583,9 @@ async fn run_window_video_pipeline(
             }
         }
 
-        in_flight_pts.push_back(pts_ns);
+        // Track the exact wire `hdr.pts_ns` that the client echoes in `FrameAck`.
+        debug_assert!(in_flight_pts.back().is_none_or(|&prev| hdr.pts_ns > prev));
+        in_flight_pts.push_back(hdr.pts_ns);
         prune_acked_pts(&mut in_flight_pts, *ack_rx.borrow_and_update());
     }
 }

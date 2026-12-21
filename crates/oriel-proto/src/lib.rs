@@ -1365,6 +1365,90 @@ pub async fn read_video_frame<R: AsyncRead + Unpin>(
     Ok(Some((header, payload)))
 }
 
+/// Leading magic byte identifying an unreliable QUIC audio playback datagram.
+pub const AUDIO_DATAGRAM_MAGIC: u8 = 0xA1;
+/// Fixed header length in bytes for [`encode_audio_datagram`] / [`decode_audio_datagram`].
+pub const AUDIO_DATAGRAM_HEADER_BYTES: usize = 1 + 4 + 4 + 8 + 2 + 2;
+
+/// Decoded unreliable QUIC audio playback datagram carrying the current Opus packet and an
+/// optional redundant copy of the immediately preceding packet (1-packet FEC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioDatagram<'a> {
+    pub stream_id: u32,
+    pub seq: u32,
+    pub pts_ns: u64,
+    pub cur: &'a [u8],
+    pub prev: Option<&'a [u8]>,
+}
+
+/// Encode an unreliable QUIC audio playback datagram with optional 1-packet redundancy (`prev`).
+/// Returns `None` if `cur` exceeds `max_bytes` (if only `cur + prev` exceeds `max_bytes`, `prev`
+/// is omitted so the current frame is still delivered).
+pub fn encode_audio_datagram(
+    stream_id: u32,
+    seq: u32,
+    pts_ns: u64,
+    cur: &[u8],
+    prev: Option<&[u8]>,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let cur_len = u16::try_from(cur.len()).ok()?;
+    if AUDIO_DATAGRAM_HEADER_BYTES + cur.len() > max_bytes {
+        return None;
+    }
+    let prev = prev.filter(|p| {
+        !p.is_empty()
+            && u16::try_from(p.len()).is_ok()
+            && AUDIO_DATAGRAM_HEADER_BYTES + cur.len() + p.len() <= max_bytes
+    });
+    let prev_len = prev.map_or(0u16, |p| p.len() as u16);
+    let total = AUDIO_DATAGRAM_HEADER_BYTES + cur.len() + prev_len as usize;
+    let mut out = Vec::with_capacity(total);
+    out.push(AUDIO_DATAGRAM_MAGIC);
+    out.extend_from_slice(&stream_id.to_le_bytes());
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&pts_ns.to_le_bytes());
+    out.extend_from_slice(&cur_len.to_le_bytes());
+    out.extend_from_slice(&prev_len.to_le_bytes());
+    out.extend_from_slice(cur);
+    if let Some(p) = prev {
+        out.extend_from_slice(p);
+    }
+    Some(out)
+}
+
+/// Decode and bounds-check an unreliable QUIC audio playback datagram.
+pub fn decode_audio_datagram(bytes: &[u8]) -> Option<AudioDatagram<'_>> {
+    if bytes.len() < AUDIO_DATAGRAM_HEADER_BYTES || bytes[0] != AUDIO_DATAGRAM_MAGIC {
+        return None;
+    }
+    let stream_id = u32::from_le_bytes(bytes[1..5].try_into().ok()?);
+    let seq = u32::from_le_bytes(bytes[5..9].try_into().ok()?);
+    let pts_ns = u64::from_le_bytes(bytes[9..17].try_into().ok()?);
+    let cur_len = u16::from_le_bytes(bytes[17..19].try_into().ok()?) as usize;
+    let prev_len = u16::from_le_bytes(bytes[19..21].try_into().ok()?) as usize;
+    let expected = AUDIO_DATAGRAM_HEADER_BYTES
+        .checked_add(cur_len)?
+        .checked_add(prev_len)?;
+    if bytes.len() != expected || cur_len == 0 {
+        return None;
+    }
+    let cur_end = AUDIO_DATAGRAM_HEADER_BYTES + cur_len;
+    let cur = &bytes[AUDIO_DATAGRAM_HEADER_BYTES..cur_end];
+    let prev = if prev_len > 0 {
+        Some(&bytes[cur_end..cur_end + prev_len])
+    } else {
+        None
+    };
+    Some(AudioDatagram {
+        stream_id,
+        seq,
+        pts_ns,
+        cur,
+        prev,
+    })
+}
+
 /// Write an `AudioPacketHeader` followed by its Opus payload bytes.
 pub async fn write_audio_packet<W: AsyncWrite + Unpin>(
     writer: &mut W,
@@ -1976,5 +2060,46 @@ mod tests {
             0x111,
             false
         ));
+    }
+
+    #[test]
+    fn audio_datagram_roundtrip_redundancy_and_validation() {
+        let cur = b"cur-opus-frame";
+        let prev = b"prev-opus";
+        let pkt = encode_audio_datagram(7, 42, 123_456, cur, Some(prev), 1200).unwrap();
+        let dec = decode_audio_datagram(&pkt).unwrap();
+        assert_eq!(dec.stream_id, 7);
+        assert_eq!(dec.seq, 42);
+        assert_eq!(dec.pts_ns, 123_456);
+        assert_eq!(dec.cur, cur);
+        assert_eq!(dec.prev, Some(prev.as_slice()));
+
+        // Tight MTU drops `prev` rather than dropping `cur`.
+        let tight = encode_audio_datagram(
+            7,
+            43,
+            123_457,
+            cur,
+            Some(prev),
+            AUDIO_DATAGRAM_HEADER_BYTES + cur.len(),
+        )
+        .unwrap();
+        let dec_tight = decode_audio_datagram(&tight).unwrap();
+        assert_eq!(dec_tight.cur, cur);
+        assert_eq!(dec_tight.prev, None);
+
+        // Smaller than header + cur returns None.
+        assert!(encode_audio_datagram(7, 43, 0, cur, None, AUDIO_DATAGRAM_HEADER_BYTES).is_none());
+
+        // Reject bad magic, truncated, trailing garbage, and empty cur.
+        let mut bad_magic = pkt.clone();
+        bad_magic[0] = 0;
+        assert!(decode_audio_datagram(&bad_magic).is_none());
+        assert!(decode_audio_datagram(&pkt[..pkt.len() - 1]).is_none());
+        let mut trailing = pkt.clone();
+        trailing.push(0);
+        assert!(decode_audio_datagram(&trailing).is_none());
+        let empty_cur = encode_audio_datagram(1, 0, 0, b"", None, 1200).unwrap();
+        assert!(decode_audio_datagram(&empty_cur).is_none());
     }
 }

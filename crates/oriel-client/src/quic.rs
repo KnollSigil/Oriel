@@ -174,6 +174,8 @@ pub async fn connect_raw(
     transport.receive_window(VarInt::from_u32(16 * 1024 * 1024));
     transport.stream_receive_window(VarInt::from_u32(8 * 1024 * 1024));
     transport.send_window(4 * 1024 * 1024);
+    transport.datagram_receive_buffer_size(Some(256 * 1024));
+    transport.datagram_send_buffer_size(64 * 1024);
     transport.keep_alive_interval(Some(Duration::from_secs(3)));
     if let Ok(idle) = Duration::from_secs(10).try_into() {
         transport.max_idle_timeout(Some(idle));
@@ -513,7 +515,7 @@ fn spawn_stats_reporter(
         let mut prev_bytes = (start.udp_rx.bytes, start.udp_tx.bytes);
         let mut prev_moved = std::collections::HashMap::<u64, u64>::new();
         let mut prev_at = std::time::Instant::now();
-        let mut res_sampler = oriel_proto::resources::ResourceSampler::new();
+        let mut res_sampler = Some(oriel_proto::resources::ResourceSampler::new());
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         tick.tick().await;
@@ -568,7 +570,16 @@ fn spawn_stats_reporter(
             prev_source_bytes = totals.iter().map(|t| (t.source, t.bytes)).collect();
             sources.sort_by(|a, b| b.rate.cmp(&a.rate).then_with(|| a.name.cmp(&b.name)));
             sources.truncate(MAX_LISTED_SOURCES);
-            let client_usage = res_sampler.sample();
+            let mut s = res_sampler.take().unwrap();
+            let Ok((s, client_usage)) = tokio::task::spawn_blocking(move || {
+                let u = s.sample();
+                (s, u)
+            })
+            .await
+            else {
+                break;
+            };
+            res_sampler = Some(s);
             let event = LauncherNetEvent::NetStats {
                 rtt_ms,
                 congested,
@@ -585,6 +596,31 @@ fn spawn_stats_reporter(
     })
 }
 
+type AudioSinkMap = Arc<std::sync::Mutex<std::collections::HashMap<u32, Arc<AudioPlaybackSink>>>>;
+
+/// Receive unreliable QUIC audio playback datagrams and dispatch each to its per-app sink
+/// without head-of-line blocking behind retransmitted video packets.
+fn spawn_audio_datagram_reader(
+    conn: quinn::Connection,
+    sinks: AudioSinkMap,
+    traffic: Arc<crate::traffic::TrafficMeter>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Ok(bytes) = conn.read_datagram().await {
+            let Some(dgram) = oriel_proto::decode_audio_datagram(&bytes) else {
+                continue;
+            };
+            let sink = sinks.lock().unwrap().get(&dgram.stream_id).cloned();
+            if let Some(sink) = sink {
+                traffic.add_audio(dgram.stream_id, dgram.cur.len());
+                if let Err(err) = sink.push_audio_datagram(dgram.seq, dgram.cur, dgram.prev) {
+                    warn!(stream_id = dgram.stream_id, error = %err, "audio datagram playback error");
+                }
+            }
+        }
+    })
+}
+
 /// Accept the server's unidirectional streams (window video, audio playback) and serve
 /// each in a task of its own until the connection closes.
 fn spawn_uni_stream_acceptor(
@@ -592,6 +628,7 @@ fn spawn_uni_stream_acceptor(
     ui_tx: UiSender,
     frame_ack_tx: mpsc::UnboundedSender<(WindowId, u64)>,
     traffic: Arc<crate::traffic::TrafficMeter>,
+    audio_sinks: AudioSinkMap,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut streams = tokio::task::JoinSet::new();
@@ -602,6 +639,7 @@ fn spawn_uni_stream_acceptor(
                 ui_tx.clone(),
                 frame_ack_tx.clone(),
                 Arc::clone(&traffic),
+                Arc::clone(&audio_sinks),
             ));
         }
     })
@@ -655,6 +693,7 @@ async fn serve_uni_stream(
     tx: UiSender,
     ack_tx: mpsc::UnboundedSender<(WindowId, u64)>,
     traffic: Arc<crate::traffic::TrafficMeter>,
+    audio_sinks: AudioSinkMap,
 ) {
     match read_stream_header(&mut recv_uni).await {
         Ok(StreamHeader::Video { window_id, codec }) => {
@@ -830,8 +869,13 @@ async fn serve_uni_stream(
         }) => match AudioPlaybackSink::new_for_app(&app_name, &media_name, &icon_name, &media_role)
         {
             Ok(sink) => {
+                let sink = Arc::new(sink);
                 info!(stream_id, %app_name, %media_name, "opened per-app host audio stream");
                 traffic.audio_opened(stream_id, &app_name, &media_name);
+                audio_sinks
+                    .lock()
+                    .unwrap()
+                    .insert(stream_id, Arc::clone(&sink));
                 while let Ok(Some((hdr, payload))) = read_audio_packet(&mut recv_uni).await {
                     traffic.add_audio(stream_id, payload.len());
                     if let Err(err) = sink.push_audio(hdr.pts_ns, &payload) {
@@ -839,6 +883,7 @@ async fn serve_uni_stream(
                         break;
                     }
                 }
+                audio_sinks.lock().unwrap().remove(&stream_id);
                 traffic.audio_closed(stream_id);
             }
             Err(err) => {
@@ -978,12 +1023,18 @@ pub async fn run_client(
     let mut active_mic: Option<(crate::audio::MicCaptureHandle, tokio::task::JoinHandle<()>)> =
         None;
 
-    // Task: accept per-window video and audio playback unidirectional streams.
+    // Task: accept per-window video and audio playback unidirectional streams,
+    // plus unreliable QUIC audio datagrams (zero head-of-line blocking).
+    let audio_sinks: AudioSinkMap =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let audio_dgram_task =
+        spawn_audio_datagram_reader(conn.clone(), Arc::clone(&audio_sinks), Arc::clone(&traffic));
     let uni_task = spawn_uni_stream_acceptor(
         conn.clone(),
         ui_tx.clone(),
         frame_ack_tx.clone(),
         Arc::clone(&traffic),
+        audio_sinks,
     );
 
     // Read server control events and dispatch to Wayland UI thread.
@@ -1428,6 +1479,7 @@ pub async fn run_client(
         task.abort();
         drop(handle);
     }
+    audio_dgram_task.abort();
     uni_task.abort();
     if taken_over {
         info!("server session was opened by another client");
