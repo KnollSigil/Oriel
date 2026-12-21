@@ -826,7 +826,9 @@ fn prepare_vram_tile_mvs(
 
     let exact_skip = mv_in_bounds && atomicLoad(&wg_mv_diff) == 0u;
     var near_skip = false;
-    if (mv_in_bounds && !exact_skip && !intra_only && is_opaque) {
+    // Subpixel-AA tolerant near MV-skip preserves crisp scrolled text/UI (`is_scc`) without
+    // discarding non-SCC lossy video/photo tiles (which can leave stale high-error 64x64 squares).
+    if (mv_in_bounds && !exact_skip && !intra_only && is_opaque && (!is_gpu_lossy || is_scc)) {
         let bx = lane & 7u;
         let by = lane >> 3u;
         let px0 = bx * 8u;
@@ -1288,14 +1290,14 @@ const BASE_LUMA_Q: array<u32, 64> = array<u32, 64>(
 );
 
 const BASE_CHROMA_Q: array<u32, 64> = array<u32, 64>(
-    16u, 16u, 20u, 28u, 36u, 44u, 52u, 56u,
-    16u, 18u, 22u, 32u, 40u, 48u, 56u, 60u,
-    20u, 22u, 28u, 38u, 46u, 54u, 60u, 64u,
-    28u, 32u, 38u, 46u, 54u, 60u, 64u, 68u,
-    36u, 40u, 46u, 54u, 60u, 64u, 68u, 72u,
-    44u, 48u, 54u, 60u, 64u, 68u, 72u, 74u,
-    52u, 56u, 60u, 64u, 68u, 72u, 74u, 76u,
-    56u, 60u, 64u, 68u, 72u, 74u, 76u, 78u,
+    8u, 8u, 10u, 14u, 18u, 24u, 30u, 36u,
+    8u, 9u, 12u, 16u, 22u, 28u, 34u, 40u,
+    10u, 12u, 16u, 20u, 26u, 32u, 38u, 44u,
+    14u, 16u, 20u, 26u, 32u, 38u, 44u, 48u,
+    18u, 22u, 26u, 32u, 38u, 44u, 48u, 52u,
+    24u, 28u, 32u, 38u, 44u, 48u, 52u, 56u,
+    30u, 34u, 38u, 44u, 48u, 52u, 56u, 58u,
+    36u, 40u, 44u, 48u, 52u, 56u, 58u, 60u,
 );
 
 fn aq_quant_step(is_y: bool, k: u32, q_scale: u32) -> i32 {
@@ -1632,13 +1634,8 @@ fn encode_vram_tiles_batch(
                     let ref_c = i32(select((cp >> 24u) & 0xFFu, (cp >> 16u) & 0xFFu, is_cb));
                     let rv = select(128, ref_c, is_inter);
                     vwg_multi_ref[elem] = rv;
-                    var diff_c = cur_c - rv;
-                    let q0_c = select(vget_chroma_q(0u), aq_quant_step(false, 0u, aq_q_scale), use_aq_table);
-                    let ng_c = select(select(0, 1, q0_c >= 10), 2, q0_c >= 18);
-                    if (is_inter && !is_scc_dct && ng_c > 0 && abs(diff_c) <= ng_c) {
-                        diff_c = 0;
-                    }
-                    vwg_multi_blk[elem] = diff_c;
+                    // Preserve gentle chroma slopes on smooth saturated gradients (no chroma noise gate).
+                    vwg_multi_blk[elem] = cur_c - rv;
                 }
             }
         }
@@ -1726,7 +1723,7 @@ fn encode_vram_tiles_batch(
                     aq_quant_step(is_y, 0u, aq_q_scale),
                     use_aq_table,
                 );
-                let dz = is_inter && !is_scc_dct && q0_plane >= 7;
+                let dz = is_inter && !is_scc_dct && is_y && q0_plane >= 7;
                 let q0 = select(quantize_div(vwg_multi_blk[e0], q0_step), quantize_div_deadzone(vwg_multi_blk[e0], q0_step), dz && k0 > 0u);
                 let q1 = select(quantize_div(vwg_multi_blk[e1], q1_step), quantize_div_deadzone(vwg_multi_blk[e1], q1_step), dz);
                 let packed = (u32(q0) & 0xFFFFu) | ((u32(q1) & 0xFFFFu) << 16u);

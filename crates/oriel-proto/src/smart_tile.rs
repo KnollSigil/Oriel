@@ -506,12 +506,13 @@ const BASE_LUMA_QUANT: [u32; 64] = [
     92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
 ];
 
-/// Softer chrominance quantization matrix (caps high-frequency rolloff below JPEG Annex K's
-/// `99` wall to reduce sub-tile color blocking at high quality). Must match `smart_tile_vram.rs`.
+/// Softer chrominance quantization matrix: halves DC/low-AC steps relative to JPEG Annex K so
+/// saturated yellow/purple gradients do not band into 32x32 chroma blocks or red/blue blotches
+/// at Half-Res (`Q50`). Must match `BASE_CHROMA_Q` in `smart_tile_vram.rs`.
 const BASE_CHROMA_QUANT: [u32; 64] = [
-    16, 16, 20, 28, 36, 44, 52, 56, 16, 18, 22, 32, 40, 48, 56, 60, 20, 22, 28, 38, 46, 54, 60, 64,
-    28, 32, 38, 46, 54, 60, 64, 68, 36, 40, 46, 54, 60, 64, 68, 72, 44, 48, 54, 60, 64, 68, 72, 74,
-    52, 56, 60, 64, 68, 72, 74, 76, 56, 60, 64, 68, 72, 74, 76, 78,
+    8, 8, 10, 14, 18, 24, 30, 36, 8, 9, 12, 16, 22, 28, 34, 40, 10, 12, 16, 20, 26, 32, 38, 44, 14,
+    16, 20, 26, 32, 38, 44, 48, 18, 22, 26, 32, 38, 44, 48, 52, 24, 28, 32, 38, 44, 48, 52, 56, 30,
+    34, 38, 44, 48, 52, 56, 58, 36, 40, 44, 48, 52, 56, 58, 60,
 ];
 
 fn build_quant_table(base: &[u32; 64], quality: u8) -> [i32; 64] {
@@ -7233,7 +7234,11 @@ impl SmartTileEncoder {
             if is_keyframe {
                 cflags |= vram::CMD_FLAG_INTRA_ONLY;
             }
-            if is_scc {
+            if is_scc
+                && (frame_mv.is_some()
+                    || (!in_video_cluster
+                        && !(full_screen_video && self.full_screen_video_streak >= 2)))
+            {
                 cflags |= vram::CMD_FLAG_SCC;
             }
             if force_fullres {
@@ -17150,8 +17155,9 @@ fn smooth_scaled_chroma_band(
         let y = tmp_cur + (cg_cur >> 1);
         let tmp_new = y - (new_cg >> 1);
         let ng = (tmp_new + new_cg).clamp(0, 255) as u8;
-        let nb = (tmp_new - (new_co >> 1)).clamp(0, 255) as u8;
-        let nr = (nb as i32 + new_co).clamp(0, 255) as u8;
+        let nb_raw = tmp_new - (new_co >> 1);
+        let nb = nb_raw.clamp(0, 255) as u8;
+        let nr = (nb_raw + new_co).clamp(0, 255) as u8;
         disp[off] = nb;
         disp[off + 1] = ng;
         disp[off + 2] = nr;
@@ -17264,106 +17270,86 @@ fn smooth_scaled_chroma_band(
             }
 
             if bs == 4 && tw == 64 && th == 64 {
-                // Fast branch-free path for full 64x64 Half-Res video tiles (16x16 chroma blocks).
-                for by in 0..16usize {
-                    let gy = by + 1;
-                    let row_c = gy * 18;
-                    let py0 = local_y0 + by * 4;
+                // Fast separable C1 quadratic B-spline (`B2`, sum=128, nonnegative/zero-ringing)
+                // across the 16x16 chroma block grid (+1 block halo on each side). Eliminates the
+                // piecewise-linear `x%4==1` kink dip that bilinear interpolation leaves on colored edges.
+                const B2: [[i32; 3]; 4] = [[49, 78, 1], [25, 94, 9], [9, 94, 25], [1, 78, 49]];
+                let mut row_co = [[0i32; 64]; 18];
+                let mut row_cg = [[0i32; 64]; 18];
+                let mut row_flat = [false; 18];
+                for gy in 0..18usize {
+                    let g_off = gy * 18;
+                    let mut all_same = true;
+                    let c0_co = co_grid[g_off];
+                    let c0_cg = cg_grid[g_off];
+                    for gx in 1..18usize {
+                        if co_grid[g_off + gx] != c0_co || cg_grid[g_off + gx] != c0_cg {
+                            all_same = false;
+                            break;
+                        }
+                    }
+                    row_flat[gy] = all_same;
+                    if all_same {
+                        row_co[gy].fill(c0_co);
+                        row_cg[gy].fill(c0_cg);
+                        continue;
+                    }
                     for bx in 0..16usize {
                         let gx = bx + 1;
-                        let cc_co = co_grid[row_c + gx];
-                        let cc_cg = cg_grid[row_c + gx];
-                        let l_co = co_grid[row_c + gx - 1];
-                        let l_cg = cg_grid[row_c + gx - 1];
-                        let r_co = co_grid[row_c + gx + 1];
-                        let r_cg = cg_grid[row_c + gx + 1];
-                        let u_co = co_grid[row_c - 18 + gx];
-                        let u_cg = cg_grid[row_c - 18 + gx];
-                        let d_co = co_grid[row_c + 18 + gx];
-                        let d_cg = cg_grid[row_c + 18 + gx];
-                        let ul_co = co_grid[row_c - 18 + gx - 1];
-                        let ul_cg = cg_grid[row_c - 18 + gx - 1];
-                        let ur_co = co_grid[row_c - 18 + gx + 1];
-                        let ur_cg = cg_grid[row_c - 18 + gx + 1];
-                        let dl_co = co_grid[row_c + 18 + gx - 1];
-                        let dl_cg = cg_grid[row_c + 18 + gx - 1];
-                        let dr_co = co_grid[row_c + 18 + gx + 1];
-                        let dr_cg = cg_grid[row_c + 18 + gx + 1];
-                        if cc_co == l_co
-                            && cc_co == r_co
-                            && cc_co == u_co
-                            && cc_co == d_co
-                            && cc_co == ul_co
-                            && cc_co == ur_co
-                            && cc_co == dl_co
-                            && cc_co == dr_co
-                            && cc_cg == l_cg
-                            && cc_cg == r_cg
-                            && cc_cg == u_cg
-                            && cc_cg == d_cg
-                            && cc_cg == ul_cg
-                            && cc_cg == ur_cg
-                            && cc_cg == dl_cg
-                            && cc_cg == dr_cg
-                        {
-                            continue;
-                        }
-
-                        // Horizontally interpolated rows for self, up, down (`>> 3`).
-                        let hc_co = [
-                            (cc_co * 5 + l_co * 3 + 4) >> 3,
-                            (cc_co * 7 + l_co + 4) >> 3,
-                            (cc_co * 7 + r_co + 4) >> 3,
-                            (cc_co * 5 + r_co * 3 + 4) >> 3,
-                        ];
-                        let hc_cg = [
-                            (cc_cg * 5 + l_cg * 3 + 4) >> 3,
-                            (cc_cg * 7 + l_cg + 4) >> 3,
-                            (cc_cg * 7 + r_cg + 4) >> 3,
-                            (cc_cg * 5 + r_cg * 3 + 4) >> 3,
-                        ];
-                        let hu_co = [
-                            (u_co * 5 + ul_co * 3 + 4) >> 3,
-                            (u_co * 7 + ul_co + 4) >> 3,
-                            (u_co * 7 + ur_co + 4) >> 3,
-                            (u_co * 5 + ur_co * 3 + 4) >> 3,
-                        ];
-                        let hu_cg = [
-                            (u_cg * 5 + ul_cg * 3 + 4) >> 3,
-                            (u_cg * 7 + ul_cg + 4) >> 3,
-                            (u_cg * 7 + ur_cg + 4) >> 3,
-                            (u_cg * 5 + ur_cg * 3 + 4) >> 3,
-                        ];
-                        let hd_co = [
-                            (d_co * 5 + dl_co * 3 + 4) >> 3,
-                            (d_co * 7 + dl_co + 4) >> 3,
-                            (d_co * 7 + dr_co + 4) >> 3,
-                            (d_co * 5 + dr_co * 3 + 4) >> 3,
-                        ];
-                        let hd_cg = [
-                            (d_cg * 5 + dl_cg * 3 + 4) >> 3,
-                            (d_cg * 7 + dl_cg + 4) >> 3,
-                            (d_cg * 7 + dr_cg + 4) >> 3,
-                            (d_cg * 5 + dr_cg * 3 + 4) >> 3,
-                        ];
-
-                        let px0 = x0 + bx * 4;
-                        for (iy, wy_own, wy_n, nb_co, nb_cg) in [
-                            (0usize, 5, 3, &hu_co, &hu_cg),
-                            (1, 7, 1, &hu_co, &hu_cg),
-                            (2, 7, 1, &hd_co, &hd_cg),
-                            (3, 5, 3, &hd_co, &hd_cg),
-                        ] {
-                            let row_base = (py0 + iy) * stride + px0 * 4;
-                            for ix in 0..4usize {
-                                let d_off = row_base + ix * 4;
-                                if disp[d_off + 3] < 255 {
-                                    continue;
-                                }
-                                let nco = (hc_co[ix] * wy_own + nb_co[ix] * wy_n + 4) >> 3;
-                                let ncg = (hc_cg[ix] * wy_own + nb_cg[ix] * wy_n + 4) >> 3;
-                                write_cocg_keep_y(disp, d_off, nco, ncg);
+                        let cl = co_grid[g_off + gx - 1];
+                        let cc = co_grid[g_off + gx];
+                        let cr = co_grid[g_off + gx + 1];
+                        let gl = cg_grid[g_off + gx - 1];
+                        let gc = cg_grid[g_off + gx];
+                        let gr = cg_grid[g_off + gx + 1];
+                        let px0 = bx * 4;
+                        if cl == cc && cr == cc && gl == gc && gr == gc {
+                            row_co[gy][px0..px0 + 4].fill(cc);
+                            row_cg[gy][px0..px0 + 4].fill(gc);
+                        } else {
+                            for (ix, w3) in B2.iter().enumerate() {
+                                row_co[gy][px0 + ix] =
+                                    (cl * w3[0] + cc * w3[1] + cr * w3[2] + 64) >> 7;
+                                row_cg[gy][px0 + ix] =
+                                    (gl * w3[0] + gc * w3[1] + gr * w3[2] + 64) >> 7;
                             }
+                        }
+                    }
+                }
+                for by in 0..16usize {
+                    let gy = by + 1;
+                    let py0 = local_y0 + by * 4;
+                    let u_flat = row_flat[gy - 1];
+                    let c_flat = row_flat[gy];
+                    let d_flat = row_flat[gy + 1];
+                    let u_co = &row_co[gy - 1];
+                    let c_co = &row_co[gy];
+                    let d_co = &row_co[gy + 1];
+                    let u_cg = &row_cg[gy - 1];
+                    let c_cg = &row_cg[gy];
+                    let d_cg = &row_cg[gy + 1];
+                    if u_flat
+                        && c_flat
+                        && d_flat
+                        && u_co[0] == c_co[0]
+                        && d_co[0] == c_co[0]
+                        && u_cg[0] == c_cg[0]
+                        && d_cg[0] == c_cg[0]
+                    {
+                        continue;
+                    }
+                    for (iy, w3) in B2.iter().enumerate() {
+                        let row_base = (py0 + iy) * stride + x0 * 4;
+                        for px in 0..64usize {
+                            let d_off = row_base + px * 4;
+                            if disp[d_off + 3] < 255 {
+                                continue;
+                            }
+                            let nco =
+                                (u_co[px] * w3[0] + c_co[px] * w3[1] + d_co[px] * w3[2] + 64) >> 7;
+                            let ncg =
+                                (u_cg[px] * w3[0] + c_cg[px] * w3[1] + d_cg[px] * w3[2] + 64) >> 7;
+                            write_cocg_keep_y(disp, d_off, nco, ncg);
                         }
                     }
                 }
@@ -25621,5 +25607,137 @@ mod tests {
         let nested =
             rans::assemble_chunked_packet(16, &[(8, inner.clone(), 2, 0, 1), (8, inner, 2, 1, 2)]);
         assert!(decompress_lz4_bounded(&nested, 1024).is_err());
+    }
+
+    #[cfg(feature = "gpu-encoder")]
+    #[test]
+    fn panning_high_contrast_photo_at_q95_avoids_stale_near_skip_squares_on_vram() {
+        let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) else {
+            return;
+        };
+        let w = 640u32;
+        let h = 512u32;
+        // Thin bright green vertical blades over pure black shifted by a constant pan (5, 3)/frame.
+        // Previously, `near_skip` matched non-SCC lossy tiles whose 8x8 mean error cancelled out
+        // and froze stale Q64 pixels at Q95 (`mae=5..6, max_G=76`).
+        let make_frame = |step: u32| -> Vec<u8> {
+            let dx = step * 5;
+            let dy = step * 3;
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                let sy = (y + dy) % h;
+                for x in 0..w {
+                    let sx = (x + dx) % w;
+                    let i = ((y * w + x) * 4) as usize;
+                    buf[i + 3] = 255;
+                    if (120..520).contains(&sx) && (96..416).contains(&sy) {
+                        let wave = ((sx as f32 * 0.45 + sy as f32 * 0.08).sin()).max(0.0);
+                        let blade = wave.powi(3);
+                        let g = (blade * 240.0) as u8;
+                        let r = (blade * blade * 165.0) as u8;
+                        let b = (blade * 48.0) as u8;
+                        buf[i] = b;
+                        buf[i + 1] = g;
+                        buf[i + 2] = r;
+                    }
+                }
+            }
+            buf
+        };
+
+        let tex = engine.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("near_skip_q95_tex"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let gf = vram::GpuTextureFrame {
+            engine: Arc::clone(&engine),
+            texture: tex.clone(),
+            view,
+            crop_x: 0,
+            crop_y: 0,
+            width: w,
+            height: h,
+            rb_swizzle: false,
+            external_memory: false,
+        };
+        let upload = |bgra: &[u8]| {
+            engine.queue().write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bgra,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        };
+
+        let mut enc = SmartTileEncoder::new();
+        let mut dec = SmartTileDecoder::new();
+        let t0 = Instant::now();
+        let mut last_src = Vec::new();
+        let mut last_out = Vec::new();
+        for step in 0..8u32 {
+            enc.test_clock = Some(t0 + Duration::from_millis(step as u64 * 16));
+            let frame = make_frame(step);
+            upload(&frame);
+            let pkt = enc.encode_gpu_texture(&gf, 95).unwrap();
+            last_out = dec.decode(w, h, &pkt.payload).unwrap();
+            last_src = frame;
+        }
+        let cols = (w / TILE_SIZE) as usize;
+        let mut worst_tile_mae = 0.0f64;
+        let mut max_g_err = 0i32;
+        for ty in 0..(h / TILE_SIZE) {
+            for tx in 0..(w / TILE_SIZE) {
+                let fid = enc.tiles[ty as usize * cols + tx as usize].fidelity;
+                if (3..7).contains(&tx) && (3..5).contains(&ty) {
+                    assert!(
+                        fid != TileFidelity::TextRamp,
+                        "Q95 panning non-SCC interior tile ({tx},{ty}) must not use near MV-skip"
+                    );
+                }
+                let mut sum = 0u64;
+                for py in 0..TILE_SIZE {
+                    for px in 0..TILE_SIZE {
+                        let i = (((ty * TILE_SIZE + py) * w) + tx * TILE_SIZE + px) as usize * 4;
+                        for c in 0..3 {
+                            let d = (last_out[i + c] as i32 - last_src[i + c] as i32).abs();
+                            sum += d as u64;
+                            if c == 1 {
+                                max_g_err = max_g_err.max(d);
+                            }
+                        }
+                    }
+                }
+                let mae = sum as f64 / (TILE_SIZE as f64 * TILE_SIZE as f64 * 3.0);
+                worst_tile_mae = worst_tile_mae.max(mae);
+            }
+        }
+        assert!(
+            worst_tile_mae <= 6.0 && max_g_err <= 36,
+            "Q95 panning high-contrast tiles retained excessive error: worst_tile_mae={worst_tile_mae:.2}, max_g_err={max_g_err}"
+        );
     }
 }
