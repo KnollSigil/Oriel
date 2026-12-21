@@ -22,6 +22,440 @@ use anyhow::{bail, Result};
 /// High bit set on the 32-bit size prefix to distinguish an rANS-compressed payload from raw LZ4.
 pub const RANS_MAGIC_BIT: u32 = 0x8000_0000;
 
+/// Bit 30 set on the 32-bit size prefix (with `RANS_MAGIC_BIT` clear) to mark a packet split into
+/// independent compressed chunks that encode and decode in parallel across CPU cores.
+///
+/// Layout:
+/// - `[0..4]`: `u32` LE = `total_raw_len | CHUNKED_MAGIC_BIT`
+/// - `[4]`: `num_chunks: u8` (`2..=8`)
+/// - `[5 .. 5 + num_chunks * 14]`: `(orig_len: u32, comp_len: u32, tile_count: u16, ty_start: u16, ty_end: u16)` per chunk
+/// - remaining bytes: concatenated compressed chunks (each decoded by `decompress_one`).
+pub const CHUNKED_MAGIC_BIT: u32 = 0x4000_0000;
+
+/// Metadata describing one independently compressed tile-row band inside a `CHUNKED_MAGIC_BIT` packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkBandMeta {
+    pub raw_offset: usize,
+    pub raw_len: usize,
+    pub tile_count: u16,
+    pub ty_start: u16,
+    pub ty_end: u16,
+}
+
+/// Assemble a `CHUNKED_MAGIC_BIT` packet from `(orig_len, comp_bytes, tile_count, ty_start, ty_end)` chunks.
+pub fn assemble_chunked_packet(
+    raw_len: usize,
+    chunks: &[(usize, Vec<u8>, u16, u16, u16)],
+) -> Vec<u8> {
+    assert!((2..=8).contains(&chunks.len()));
+    assert!(raw_len < (CHUNKED_MAGIC_BIT as usize));
+    let header_len = 5 + chunks.len() * 14;
+    let total_comp: usize = chunks.iter().map(|(_, c, _, _, _)| c.len()).sum();
+    let mut out = Vec::with_capacity(header_len + total_comp);
+    out.extend_from_slice(&((raw_len as u32) | CHUNKED_MAGIC_BIT).to_le_bytes());
+    out.push(chunks.len() as u8);
+    for &(orig_len, ref comp, tile_count, ty_start, ty_end) in chunks {
+        out.extend_from_slice(&(orig_len as u32).to_le_bytes());
+        out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&tile_count.to_le_bytes());
+        out.extend_from_slice(&ty_start.to_le_bytes());
+        out.extend_from_slice(&ty_end.to_le_bytes());
+    }
+    for (_, comp, _, _, _) in chunks {
+        out.extend_from_slice(comp);
+    }
+    out
+}
+
+/// Parsed compressed byte span for one band inside a `CHUNKED_MAGIC_BIT` packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkCompSpan<'a> {
+    pub comp: &'a [u8],
+    pub orig_len: usize,
+    pub raw_offset: usize,
+    pub tile_count: u16,
+    pub ty_start: u16,
+    pub ty_end: u16,
+}
+
+/// Validate a `CHUNKED_MAGIC_BIT` header and return `(total_raw_len, spans)` without allocating
+/// the decompressed output buffer or spawning threads.
+pub fn parse_chunked_spans(
+    payload: &[u8],
+    max_uncompressed: usize,
+) -> Result<(usize, Vec<ChunkCompSpan<'_>>)> {
+    if payload.len() < 5 {
+        bail!("chunked payload too short: {} bytes", payload.len());
+    }
+    let header_word = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let raw_out_len = (header_word & !(RANS_MAGIC_BIT | CHUNKED_MAGIC_BIT)) as usize;
+    if raw_out_len > max_uncompressed {
+        bail!("chunked declared size {raw_out_len} exceeds limit {max_uncompressed}");
+    }
+    let num_chunks = payload[4] as usize;
+    if !(2..=8).contains(&num_chunks) {
+        bail!("invalid chunk count {num_chunks} in chunked payload");
+    }
+    let table_end = 5 + num_chunks * 14;
+    if payload.len() < table_end {
+        bail!("chunked payload truncated before chunk table");
+    }
+    let mut spans = Vec::with_capacity(num_chunks);
+    let mut orig_sum = 0usize;
+    let mut data_off = table_end;
+    for i in 0..num_chunks {
+        let off = 5 + i * 14;
+        let orig_len = u32::from_le_bytes([
+            payload[off],
+            payload[off + 1],
+            payload[off + 2],
+            payload[off + 3],
+        ]) as usize;
+        let comp_len = u32::from_le_bytes([
+            payload[off + 4],
+            payload[off + 5],
+            payload[off + 6],
+            payload[off + 7],
+        ]) as usize;
+        let tile_count = u16::from_le_bytes([payload[off + 8], payload[off + 9]]);
+        let ty_start = u16::from_le_bytes([payload[off + 10], payload[off + 11]]);
+        let ty_end = u16::from_le_bytes([payload[off + 12], payload[off + 13]]);
+        let raw_offset = orig_sum;
+        orig_sum = orig_sum
+            .checked_add(orig_len)
+            .ok_or_else(|| anyhow::anyhow!("chunked orig_len overflow"))?;
+        let end = data_off
+            .checked_add(comp_len)
+            .ok_or_else(|| anyhow::anyhow!("chunked comp_len overflow"))?;
+        if end > payload.len() {
+            bail!("chunked payload truncated inside chunk {i}");
+        }
+        spans.push(ChunkCompSpan {
+            comp: &payload[data_off..end],
+            orig_len,
+            raw_offset,
+            tile_count,
+            ty_start,
+            ty_end,
+        });
+        data_off = end;
+    }
+    if orig_sum != raw_out_len {
+        bail!("chunked orig_len sum {orig_sum} != header {raw_out_len}");
+    }
+    if data_off != payload.len() {
+        bail!(
+            "chunked payload has {} trailing bytes",
+            payload.len() - data_off
+        );
+    }
+    Ok((raw_out_len, spans))
+}
+
+/// Persistent worker pool shared by SmartTile parallel encode, decode, and post-filter stages.
+/// Eliminates per-frame OS `clone()`/join overhead and keeps worker L1/L2 caches warm across
+/// back-to-back stages within a frame. The calling thread participates in executing jobs.
+pub(crate) fn par_run_scoped<'scope, F>(jobs: Vec<F>)
+where
+    F: FnOnce() + Send + 'scope,
+{
+    if jobs.is_empty() {
+        return;
+    }
+    if jobs.len() == 1 {
+        let mut iter = jobs.into_iter();
+        if let Some(job) = iter.next() {
+            job();
+        }
+        return;
+    }
+    codec_pool().run_scoped(jobs);
+}
+
+/// Return the number of total parallel threads (caller + persistent pool workers).
+pub(crate) fn codec_pool_threads() -> usize {
+    codec_pool().total_threads
+}
+
+/// Partition `0..total` into up to `max_parts` contiguous, maximally balanced `[start, end)` ranges.
+/// For example, `split_balanced(19, 6)` yields 6 ranges of lengths `4, 3, 3, 3, 3, 3` instead of
+/// `4, 4, 4, 4, 3` (which would leave one core idle).
+pub(crate) fn split_balanced(total: usize, max_parts: usize) -> Vec<(usize, usize)> {
+    let parts = max_parts.max(1).min(total);
+    if parts == 0 {
+        return Vec::new();
+    }
+    let base = total / parts;
+    let rem = total % parts;
+    let mut out = Vec::with_capacity(parts);
+    let mut cur = 0usize;
+    for i in 0..parts {
+        let len = base + usize::from(i < rem);
+        out.push((cur, cur + len));
+        cur += len;
+    }
+    out
+}
+
+type ErasedJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct PoolBatchState {
+    remaining: std::sync::atomic::AtomicUsize,
+    first_panic: std::sync::Mutex<Option<Box<dyn std::any::Any + Send + 'static>>>,
+}
+
+struct PoolShared {
+    queue: std::sync::Mutex<(
+        std::collections::VecDeque<(ErasedJob, *const PoolBatchState)>,
+        bool,
+    )>,
+    cv: std::sync::Condvar,
+    /// Bumped on every job batch so workers can briefly spin before parking.
+    epoch: std::sync::atomic::AtomicU64,
+}
+
+// Raw pointer inside the queue points to a stack-local `PoolBatchState` that is strictly alive
+// until `remaining` reaches 0 and `run_scoped` waits for all jobs in that batch to complete.
+unsafe impl Send for PoolShared {}
+unsafe impl Sync for PoolShared {}
+
+struct CodecPool {
+    shared: std::sync::Arc<PoolShared>,
+    total_threads: usize,
+}
+
+fn codec_pool() -> &'static CodecPool {
+    static POOL: std::sync::OnceLock<CodecPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let total_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 8))
+            .unwrap_or(1);
+        let shared = std::sync::Arc::new(PoolShared {
+            queue: std::sync::Mutex::new((std::collections::VecDeque::new(), false)),
+            cv: std::sync::Condvar::new(),
+            epoch: std::sync::atomic::AtomicU64::new(0),
+        });
+        for i in 0..total_threads.saturating_sub(1) {
+            let sh = std::sync::Arc::clone(&shared);
+            let _ = std::thread::Builder::new()
+                .name(format!("oriel-codec-{i}"))
+                .spawn(move || worker_loop(sh));
+        }
+        CodecPool {
+            shared,
+            total_threads,
+        }
+    })
+}
+
+fn execute_erased_job(job: ErasedJob, batch_ptr: *const PoolBatchState) {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+    // SAFETY: `batch_ptr` stays valid until the caller sees `remaining == 0`.
+    let batch = unsafe { &*batch_ptr };
+    if let Err(payload) = res {
+        if let Ok(mut guard) = batch.first_panic.lock() {
+            if guard.is_none() {
+                *guard = Some(payload);
+            }
+        }
+    }
+    batch
+        .remaining
+        .fetch_sub(1, std::sync::atomic::Ordering::Release);
+}
+
+fn worker_loop(shared: std::sync::Arc<PoolShared>) {
+    use std::sync::atomic::Ordering;
+    loop {
+        let task = {
+            let mut guard = match shared.queue.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            if let Some(t) = guard.0.pop_front() {
+                Some(t)
+            } else {
+                drop(guard);
+                // Short spin avoids futex sleep/wake latency between back-to-back codec stages.
+                let seen = shared.epoch.load(Ordering::Acquire);
+                let mut woke = false;
+                for _ in 0..400 {
+                    std::hint::spin_loop();
+                    if shared.epoch.load(Ordering::Acquire) != seen {
+                        woke = true;
+                        break;
+                    }
+                }
+                let mut guard = match shared.queue.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                if woke {
+                    guard.0.pop_front()
+                } else {
+                    while guard.0.is_empty() && !guard.1 {
+                        guard = match shared.cv.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    if guard.1 && guard.0.is_empty() {
+                        return;
+                    }
+                    guard.0.pop_front()
+                }
+            }
+        };
+        if let Some((job, batch_ptr)) = task {
+            execute_erased_job(job, batch_ptr);
+        }
+    }
+}
+
+impl CodecPool {
+    fn run_scoped<'scope, F>(&self, jobs: Vec<F>)
+    where
+        F: FnOnce() + Send + 'scope,
+    {
+        use std::sync::atomic::Ordering;
+        let total = jobs.len();
+        if total == 0 {
+            return;
+        }
+        if self.total_threads <= 1 || total == 1 {
+            for job in jobs {
+                job();
+            }
+            return;
+        }
+
+        let batch = PoolBatchState {
+            remaining: std::sync::atomic::AtomicUsize::new(total),
+            first_panic: std::sync::Mutex::new(None),
+        };
+        let batch_ptr: *const PoolBatchState = &batch;
+
+        let mut iter = jobs.into_iter();
+        // Caller takes the first job so it runs immediately while workers pick up the rest.
+        let caller_job = iter.next().unwrap();
+
+        {
+            let mut guard = self.shared.queue.lock().unwrap();
+            for job in iter {
+                let boxed: Box<dyn FnOnce() + Send + 'scope> = Box::new(job);
+                // SAFETY: `run_scoped` waits until `batch.remaining == 0` (every job finished)
+                // before returning, so no reference inside `'scope` can outlive this call.
+                let erased: ErasedJob = unsafe { std::mem::transmute(boxed) };
+                guard.0.push_back((erased, batch_ptr));
+            }
+        }
+        self.shared.epoch.fetch_add(1, Ordering::Release);
+        self.shared.cv.notify_all();
+
+        // Execute caller's job directly.
+        execute_erased_job(
+            // SAFETY: caller runs synchronously within `'scope`.
+            unsafe {
+                std::mem::transmute::<Box<dyn FnOnce() + Send + 'scope>, ErasedJob>(Box::new(
+                    caller_job,
+                ))
+            },
+            batch_ptr,
+        );
+
+        // Help drain any remaining queued jobs before spinning for in-flight workers.
+        loop {
+            let next = {
+                let mut guard = self.shared.queue.lock().unwrap();
+                guard.0.pop_front()
+            };
+            if let Some((job, ptr)) = next {
+                execute_erased_job(job, ptr);
+            } else {
+                break;
+            }
+        }
+
+        while batch.remaining.load(Ordering::Acquire) != 0 {
+            std::hint::spin_loop();
+        }
+        if let Some(payload) = batch.first_panic.into_inner().unwrap_or(None) {
+            std::panic::resume_unwind(payload);
+        }
+    }
+}
+
+/// Decompress a `CHUNKED_MAGIC_BIT` packet in parallel while enforcing `max_uncompressed` BEFORE allocating.
+pub fn decompress_chunked_bounded(
+    payload: &[u8],
+    max_uncompressed: usize,
+    decompress_one: fn(&[u8], usize) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    let (raw, _) = decompress_chunked_with_meta(payload, max_uncompressed, decompress_one)?;
+    Ok(raw)
+}
+
+/// Like [`decompress_chunked_bounded`], also returning per-chunk `(raw_offset, raw_len, tile_count, ty_start, ty_end)`
+/// metadata so the decoder can decode disjoint tile-row bands in parallel without re-scanning.
+pub fn decompress_chunked_with_meta(
+    payload: &[u8],
+    max_uncompressed: usize,
+    decompress_one: fn(&[u8], usize) -> Result<Vec<u8>>,
+) -> Result<(Vec<u8>, Vec<ChunkBandMeta>)> {
+    let (raw_out_len, spans) = parse_chunked_spans(payload, max_uncompressed)?;
+    let num_chunks = spans.len();
+    let metas: Vec<ChunkBandMeta> = spans
+        .iter()
+        .map(|s| ChunkBandMeta {
+            raw_offset: s.raw_offset,
+            raw_len: s.orig_len,
+            tile_count: s.tile_count,
+            ty_start: s.ty_start,
+            ty_end: s.ty_end,
+        })
+        .collect();
+
+    let mut out = vec![0u8; raw_out_len];
+    let mut rem = out.as_mut_slice();
+    let mut dst_slices = Vec::with_capacity(num_chunks);
+    for s in &spans {
+        let (head, tail) = rem.split_at_mut(s.orig_len);
+        dst_slices.push(head);
+        rem = tail;
+    }
+
+    let results: Vec<std::sync::Mutex<Option<Result<()>>>> = (0..num_chunks)
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    let jobs: Vec<_> = spans
+        .into_iter()
+        .zip(dst_slices)
+        .zip(results.iter())
+        .map(|((span, dst), slot)| {
+            move || {
+                let res = (|| {
+                    let dec = decompress_one(span.comp, span.orig_len)?;
+                    if dec.len() != span.orig_len {
+                        bail!(
+                            "chunk decoded to {} bytes, expected {}",
+                            dec.len(),
+                            span.orig_len
+                        );
+                    }
+                    dst.copy_from_slice(&dec);
+                    Ok(())
+                })();
+                *slot.lock().unwrap() = Some(res);
+            }
+        })
+        .collect();
+    par_run_scoped(jobs);
+    for slot in results {
+        slot.into_inner().unwrap().unwrap()?;
+    }
+    Ok((out, metas))
+}
+
 const PROB_BITS: u32 = 12;
 const PROB_SCALE: usize = 1 << PROB_BITS; // 4096
 const RANS_L: u32 = 1 << 16; // 65536 (16-bit word renormalization -> 32-bit state `[2^16, 2^28)`)
@@ -742,5 +1176,87 @@ pub fn decompress_rans_bounded(payload: &[u8], max_uncompressed: usize) -> Resul
             .map_err(|e| anyhow::anyhow!("failed to decompress LZ4 stage after rANS: {e}"))
     } else {
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_lz4_pack(raw: &[u8]) -> Vec<u8> {
+        let mut out = (raw.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(&lz4_flex::compress(raw));
+        out
+    }
+
+    fn test_lz4_unpack(payload: &[u8], max_len: usize) -> Result<Vec<u8>> {
+        if payload.len() < 4 {
+            bail!("short");
+        }
+        let n = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+        if n > max_len {
+            bail!("too big");
+        }
+        lz4_flex::decompress(&payload[4..], n).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    #[test]
+    fn split_balanced_distributes_remainder_evenly() {
+        assert_eq!(
+            split_balanced(19, 6),
+            vec![(0, 4), (4, 7), (7, 10), (10, 13), (13, 16), (16, 19)]
+        );
+        assert_eq!(split_balanced(3, 6), vec![(0, 1), (1, 2), (2, 3)]);
+        assert_eq!(split_balanced(0, 4), Vec::<(usize, usize)>::new());
+    }
+
+    #[test]
+    fn chunked_roundtrip_and_bounds_validation() {
+        let a = b"alpha-band-0123456789".to_vec();
+        let b = b"bravo-band-abcdefghij".to_vec();
+        let c = b"charlie-band-xyz".to_vec();
+        let total = a.len() + b.len() + c.len();
+        let pkt = assemble_chunked_packet(
+            total,
+            &[
+                (a.len(), test_lz4_pack(&a), 34, 0, 1),
+                (b.len(), test_lz4_pack(&b), 68, 1, 3),
+                (c.len(), test_lz4_pack(&c), 34, 3, 4),
+            ],
+        );
+
+        let (decoded, metas) = decompress_chunked_with_meta(&pkt, total, test_lz4_unpack).unwrap();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&a);
+        expected.extend_from_slice(&b);
+        expected.extend_from_slice(&c);
+        assert_eq!(decoded, expected);
+        assert_eq!(metas.len(), 3);
+        assert_eq!(
+            metas[1],
+            ChunkBandMeta {
+                raw_offset: a.len(),
+                raw_len: b.len(),
+                tile_count: 68,
+                ty_start: 1,
+                ty_end: 3,
+            }
+        );
+
+        // Enforce max_uncompressed before allocating.
+        assert!(parse_chunked_spans(&pkt, total - 1).is_err());
+        // Reject invalid chunk counts, truncated packets, and trailing garbage.
+        assert!(parse_chunked_spans(&pkt[..4], total).is_err());
+        let mut bad_count = pkt.clone();
+        bad_count[4] = 1;
+        assert!(parse_chunked_spans(&bad_count, total).is_err());
+        let mut trailing = pkt.clone();
+        trailing.push(0);
+        assert!(parse_chunked_spans(&trailing, total).is_err());
+        assert!(parse_chunked_spans(&pkt[..pkt.len() - 1], total).is_err());
+        // Reject mismatched orig_len sum.
+        let mut bad_sum = pkt;
+        bad_sum[0] = bad_sum[0].wrapping_add(1);
+        assert!(parse_chunked_spans(&bad_sum, total + 16).is_err());
     }
 }
