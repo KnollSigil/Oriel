@@ -13,7 +13,9 @@ use clap::{Parser, Subcommand};
 use oriel_proto::ControlMessage;
 use tokio::sync::mpsc;
 use tracing::error;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer};
 
 use oriel_client::hosts::{
     load_client_settings, parse_uri, resolve_uri, ssh_bootstrap, take_env_secret, RenderScaleCap,
@@ -49,6 +51,11 @@ struct Cli {
     /// Cap remote window render scale (uncapped, 2.0, 1.5, or 1.0).
     #[arg(long)]
     max_scale: Option<String>,
+
+    /// Permit `oriel-client trace` to attach immediately (disabled by default until allowed
+    /// from the Oriel client UI).
+    #[arg(long)]
+    allow_trace: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -120,14 +127,83 @@ enum ClientSubcommand {
         #[arg(long)]
         command: Option<String>,
     },
+
+    /// Attach to a running client's live tracing stream without restarting it.
+    Trace {
+        /// Filter directive (e.g. `oriel_client::audio=debug`, `debug`).
+        #[arg(long, default_value = oriel_proto::live_trace::DEFAULT_CLIENT_FILTER)]
+        filter: String,
+
+        /// Stop automatically after this many seconds (streams until Ctrl-C if omitted).
+        #[arg(long)]
+        duration: Option<u64>,
+
+        /// Override the live trace Unix socket path.
+        #[arg(long)]
+        socket: Option<std::path::PathBuf>,
+
+        /// Buffer trailing lines in memory until the user clicks "Mark Issue", then flush them
+        /// with a 2-second post-mark tail and exit.
+        #[arg(long)]
+        until_mark: bool,
+    },
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?))
+    let cli = Cli::parse();
+    if let Some(ClientSubcommand::Trace {
+        filter,
+        duration,
+        socket,
+        until_mark,
+    }) = cli.subcommand
+    {
+        let sock_path = match socket {
+            Some(path) => path,
+            None => oriel_proto::live_trace::default_trace_socket_path(
+                oriel_proto::live_trace::CLIENT_TRACE_SOCKET_NAME,
+            )?,
+        };
+        return oriel_proto::live_trace::run_trace_client(
+            &sock_path,
+            Some(filter),
+            duration,
+            until_mark,
+        );
+    }
+
+    if cli.allow_trace {
+        oriel_proto::live_trace::set_allowed(true);
+    }
+    let (live_layer, live_handle) = oriel_proto::live_trace::layer();
+    let fmt_filter = EnvFilter::from_default_env().add_directive("info".parse()?);
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(fmt_filter))
+        .with(live_layer)
         .init();
 
-    let cli = Cli::parse();
+    let is_long_lived_session = !matches!(
+        cli.subcommand,
+        Some(ClientSubcommand::PtyAttach { .. })
+            | Some(ClientSubcommand::Connect { terminal: true, .. })
+    );
+    let _live_trace_server = if is_long_lived_session {
+        oriel_proto::live_trace::default_trace_socket_path(
+            oriel_proto::live_trace::CLIENT_TRACE_SOCKET_NAME,
+        )
+        .and_then(|sock_path| {
+            oriel_proto::live_trace::LiveTraceServer::start(
+                sock_path,
+                live_handle,
+                oriel_proto::live_trace::DEFAULT_CLIENT_FILTER,
+            )
+        })
+        .map_err(|err| tracing::warn!(error = %err, "live trace socket unavailable"))
+        .ok()
+    } else {
+        None
+    };
+
     // Taken before any threads start, and removed so nothing this client starts inherits them.
     let env_uri = take_env_secret(URI_ENV);
     let env_token = take_env_secret(TOKEN_ENV);
@@ -137,6 +213,7 @@ fn main() -> Result<()> {
         xfer::unmount_on_termination_signals();
     }
     let result = match cli.subcommand {
+        Some(ClientSubcommand::Trace { .. }) => unreachable!("handled above"),
         Some(ClientSubcommand::PtyAttach {
             socket,
             uri,

@@ -1299,6 +1299,7 @@ fn start_audio_bridge(
                         }
                         let mut seq = 0u32;
                         let mut prev_opus: Option<(u64, Vec<u8>)> = None;
+                        let mut last_dgram_fallback_log: Option<Instant> = None;
                         while let Some(pkt) = app_stream.packets.recv().await {
                             // Prefer unreliable QUIC datagrams with 1-packet redundancy: Quinn
                             // schedules DATAGRAM frames strictly ahead of STREAM data and drops
@@ -1310,8 +1311,8 @@ fn start_audio_bridge(
                                     pkt.pts_ns.saturating_sub(*prev_pts) <= 45_000_000
                                 })
                                 .map(|(_, data)| data.as_slice());
-                            let sent_as_dgram = conn
-                                .max_datagram_size()
+                            let max_dgram = conn.max_datagram_size();
+                            let sent_as_dgram = max_dgram
                                 .and_then(|max_bytes| {
                                     oriel_proto::encode_audio_datagram(
                                         app_stream.stream_id,
@@ -1326,6 +1327,17 @@ fn start_audio_bridge(
                             seq = seq.wrapping_add(1);
                             prev_opus = Some((pkt.pts_ns, pkt.data.clone()));
                             if !sent_as_dgram {
+                                if last_dgram_fallback_log
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                                {
+                                    last_dgram_fallback_log = Some(Instant::now());
+                                    tracing::debug!(
+                                        stream_id = app_stream.stream_id,
+                                        opus_bytes = pkt.data.len(),
+                                        ?max_dgram,
+                                        "audio datagram fell back to reliable stream"
+                                    );
+                                }
                                 let hdr = AudioPacketHeader {
                                     pts_ns: pkt.pts_ns,
                                     payload_len: pkt.data.len() as u32,
@@ -1578,6 +1590,26 @@ async fn run_display_session(
             }
         })
     };
+    let trace_status_task = {
+        let out_tx = out_tx.clone();
+        let mut trace_rx = oriel_proto::live_trace::subscribe_active();
+        tokio::spawn(async move {
+            let initial = *trace_rx.borrow_and_update();
+            if initial
+                && out_tx
+                    .send(ControlMessage::TraceStatus { active: true })
+                    .is_err()
+            {
+                return;
+            }
+            while trace_rx.changed().await.is_ok() {
+                let active = *trace_rx.borrow_and_update();
+                if out_tx.send(ControlMessage::TraceStatus { active }).is_err() {
+                    break;
+                }
+            }
+        })
+    };
     let mut fwd = EventForwarder::new(
         conn.clone(),
         selected_codec,
@@ -1592,6 +1624,7 @@ async fn run_display_session(
     );
 
     // Bridge compositor events -> QUIC control/video streams and QUIC control messages -> compositor.
+    let mut client_enabled_tracing = false;
     let loop_res: Result<()> = async {
     loop {
         let next_popup_refresh = fwd.next_popup_refresh();
@@ -1861,6 +1894,15 @@ async fn run_display_session(
                     Some(ControlMessage::FrameAck { window_id, pts_ns }) => {
                         fwd.ack_frame(window_id, pts_ns);
                     }
+                    Some(ControlMessage::SetTracingAllowed { allowed }) => {
+                        oriel_proto::live_trace::set_allowed(allowed);
+                        client_enabled_tracing = allowed;
+                        info!(allowed, "live tracing permission updated by client");
+                    }
+                    Some(ControlMessage::MarkIssue) => {
+                        let seq = oriel_proto::live_trace::mark_issue();
+                        info!(seq, "user marked issue");
+                    }
                     Some(ControlMessage::StartSecretsService) => {
                         let wallet = Arc::clone(&shared.wallet);
                         tokio::spawn(async move {
@@ -1897,6 +1939,10 @@ async fn run_display_session(
     // Stop sending notifications here first: ones posted from now on wait for the next client.
     wallet_status_task.abort();
     resource_task.abort();
+    trace_status_task.abort();
+    if client_enabled_tracing {
+        oriel_proto::live_trace::set_allowed(false);
+    }
     drop(notification_tx);
     notification_task.abort();
     drop(notifications);

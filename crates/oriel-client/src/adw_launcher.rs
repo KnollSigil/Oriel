@@ -724,9 +724,14 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
         .tooltip_text("Network traffic: received ↓, sent ↑")
         .visible(false)
         .build();
+    let status_trace_lbl = gtk::Label::builder()
+        .css_classes(["error", "caption"])
+        .visible(false)
+        .build();
     status_bar_box.append(&status_dot_lbl);
     status_bar_box.append(&status_net_lbl);
     status_bar_box.append(&status_pills_box);
+    status_bar_box.append(&status_trace_lbl);
     status_bar_box.append(&status_xfer_lbl);
     status_bar_box.append(&status_rate_lbl);
     status_bar_box.append(&status_count_lbl);
@@ -799,16 +804,52 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
     transfers_section.append(&transfers_list);
     transfers_section.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     let programs_list = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let trace_section = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    trace_section.append(
+        &gtk::Label::builder()
+            .label("Live Tracing")
+            .halign(gtk::Align::Start)
+            .css_classes(["heading"])
+            .build(),
+    );
+    let trace_allow_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    trace_allow_row.append(
+        &gtk::Label::builder()
+            .label("Allow live tracing")
+            .halign(gtk::Align::Start)
+            .hexpand(true)
+            .css_classes(["caption"])
+            .tooltip_text(
+                "Permit `oriel-server trace` / `oriel-client trace` to attach on demand (disabled by default)",
+            )
+            .build(),
+    );
+    let trace_allow_switch = gtk::Switch::builder()
+        .active(oriel_proto::live_trace::is_allowed())
+        .valign(gtk::Align::Center)
+        .build();
+    trace_allow_row.append(&trace_allow_switch);
+    trace_section.append(&trace_allow_row);
+    trace_section.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     popover_content.append(&resources_section);
+    popover_content.append(&trace_section);
     popover_content.append(&sources_section);
     popover_content.append(&transfers_section);
     popover_content.append(&programs_list);
     programs_popover.set_child(Some(&popover_content));
     status_bar_btn.set_popover(Some(&programs_popover));
 
-    let bottom_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    let mark_issue_btn = gtk::Button::builder()
+        .label("Mark Issue")
+        .css_classes(["flat", "suggested-action"])
+        .valign(gtk::Align::Center)
+        .tooltip_text("Drop a marker in active live traces and flush --until-mark captures")
+        .visible(oriel_proto::live_trace::is_allowed())
+        .build();
+    let bottom_bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     bottom_bar.add_css_class("toolbar");
     bottom_bar.append(&status_bar_btn);
+    bottom_bar.append(&mark_issue_btn);
 
     let content_view = adw::ToolbarView::new();
     content_view.add_top_bar(&content_header);
@@ -1071,6 +1112,9 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
         let state = Rc::clone(&state);
         let status_net_lbl = status_net_lbl.clone();
         let status_rate_lbl = status_rate_lbl.clone();
+        let status_trace_lbl = status_trace_lbl.clone();
+        let mark_issue_btn = mark_issue_btn.clone();
+        let trace_allow_switch = trace_allow_switch.clone();
         let status_dot_lbl = status_dot_lbl.clone();
         let term_split = term_split.clone();
         let term_popover = term_popover.clone();
@@ -1129,6 +1173,40 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
                     ));
                 }
                 status_rate_lbl.set_visible(rates.is_some());
+                let server_tracing = connected
+                    && st
+                        .sessions
+                        .active_target()
+                        .and_then(|t| st.sessions.session(t))
+                        .is_some_and(|s| s.server_tracing);
+                let client_tracing = oriel_proto::live_trace::is_active();
+                let tracing_allowed = oriel_proto::live_trace::is_allowed();
+                if trace_allow_switch.is_active() != tracing_allowed {
+                    trace_allow_switch.set_state(tracing_allowed);
+                    trace_allow_switch.set_active(tracing_allowed);
+                }
+                mark_issue_btn.set_visible(tracing_allowed || server_tracing || client_tracing);
+                match (server_tracing, client_tracing) {
+                    (true, true) => {
+                        status_trace_lbl.set_text("● Trace S+C");
+                        status_trace_lbl
+                            .set_tooltip_text(Some("Live tracing active on server and client"));
+                        status_trace_lbl.set_visible(true);
+                    }
+                    (true, false) => {
+                        status_trace_lbl.set_text("● Trace S");
+                        status_trace_lbl.set_tooltip_text(Some("Live tracing active on server"));
+                        status_trace_lbl.set_visible(true);
+                    }
+                    (false, true) => {
+                        status_trace_lbl.set_text("● Trace C");
+                        status_trace_lbl.set_tooltip_text(Some("Live tracing active on client"));
+                        status_trace_lbl.set_visible(true);
+                    }
+                    (false, false) => {
+                        status_trace_lbl.set_visible(false);
+                    }
+                }
                 status_net_lbl.set_text(&msg);
                 status_net_lbl.set_tooltip_text(Some(&msg));
                 let has_active_host = st.sessions.active_target().is_some();
@@ -1162,6 +1240,54 @@ fn build_ui(app: &adw::Application, cli_max_scale: Option<RenderScaleCap>) {
             refresh_content_view();
         })
     };
+
+    // Live tracing permission toggle (defaults OFF each launch) and one-click issue marker.
+    {
+        let state = Rc::clone(&state);
+        let refresh_net_status = Rc::clone(&refresh_net_status);
+        trace_allow_switch.connect_state_set(move |sw, active| {
+            oriel_proto::live_trace::set_allowed(active);
+            state.borrow().sessions.set_tracing_allowed(active);
+            sw.set_state(active);
+            refresh_net_status();
+            glib::Propagation::Stop
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let toasts = toasts.clone();
+        mark_issue_btn.connect_clicked(move |_| {
+            let client_active = oriel_proto::live_trace::is_active();
+            let server_active = {
+                let st = state.borrow();
+                st.sessions
+                    .active_target()
+                    .and_then(|t| st.sessions.session(t))
+                    .is_some_and(|s| s.server_tracing)
+            };
+            oriel_proto::live_trace::mark_issue();
+            state.borrow().sessions.mark_issue();
+            let msg = if client_active || server_active {
+                "Issue marked in live trace"
+            } else {
+                "Issue marked (no active trace attached)"
+            };
+            toasts.add_toast(adw::Toast::builder().title(msg).timeout(2).build());
+        });
+    }
+
+    // Keep the local `● Trace C` indicator responsive even when disconnected or idle.
+    {
+        let refresh_net_status = Rc::clone(&refresh_net_status);
+        let last_client_tracing = std::cell::Cell::new(oriel_proto::live_trace::is_active());
+        glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+            let now = oriel_proto::live_trace::is_active();
+            if now != last_client_tracing.replace(now) {
+                refresh_net_status();
+            }
+            glib::ControlFlow::Continue
+        });
+    }
 
     // Each program row's traffic label, by launch id; updated every second in place.
     let last_term_list: Rc<RefCell<Option<Vec<String>>>> = Rc::new(RefCell::new(None));

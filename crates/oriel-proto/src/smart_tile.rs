@@ -7189,6 +7189,14 @@ impl SmartTileEncoder {
             let is_strong = is_keyframe
                 || !cur_holds_prev_source
                 || (sflags & vram::SCAN_FLAG_STRONG_MOTION) != 0;
+            // During massive bursts (>= 120 dirty tiles) or congested full-screen video
+            // (quality <= 28, or >= 64 non-streak dirty tiles), keep non-strong dirty tiles on
+            // the GPU lossy path instead of falling back to 4+ KB/tile lossless Golomb-Rice
+            // (which caused 1.2-1.6 MB spikes and starved audio at quality=22). Small ambient-glow
+            // and single-frame UI updates stay lossless, and idle refresh still restores lossless.
+            let massive_lossy_burst = num_changed >= 120
+                && ((allow_single_frame_lossy && num_changed >= 240)
+                    || (full_screen_video && (quality <= 28 || new_strong_tiles >= 64)));
             let wants_lossy = !is_solid
                 && !scc_exempt_lossy
                 && if is_keyframe {
@@ -7196,7 +7204,8 @@ impl SmartTileEncoder {
                 } else {
                     i < num_changed
                         && (self.tiles[tidx].motion_streak >= MOTION_STREAK_THRESHOLD
-                            || (allow_single_frame_lossy && is_strong))
+                            || (allow_single_frame_lossy && is_strong)
+                            || massive_lossy_burst)
                 };
 
             let in_video_cluster = self.tiles[tidx].motion_streak >= MOTION_STREAK_THRESHOLD && {

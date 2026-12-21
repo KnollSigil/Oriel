@@ -1,5 +1,6 @@
 //! Shared wire protocol and stream framing for Oriel.
 
+pub mod live_trace;
 pub mod rate_limit;
 pub mod resources;
 pub mod selection;
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Current protocol version, sent in the control-stream preamble.
-pub const PROTOCOL_VERSION: u32 = 38;
+pub const PROTOCOL_VERSION: u32 = 40;
 
 /// Client-requested video quality ceiling and separate bandwidth caps for streaming and file
 /// transfers (`0` bytes/s means unlimited).
@@ -932,6 +933,12 @@ pub enum ControlMessage {
     StreamLimits(StreamLimits),
     /// Server -> Client: periodic process CPU/RAM/GPU/VRAM usage of `oriel-server`.
     ResourceUsage(resources::ResourceUsage),
+    /// Server -> Client: whether a live trace reader is currently attached to `oriel-server`.
+    TraceStatus { active: bool },
+    /// Client -> Server: enable or disable live trace attachment to `oriel-server`.
+    SetTracingAllowed { allowed: bool },
+    /// Client -> Server: drop a user-triggered issue marker into active server live traces.
+    MarkIssue,
 
     /// Server -> Client: a remote app posted (or, for an `id` already shown, updated) a
     /// desktop notification (`org.freedesktop.Notifications.Notify`). The client shows it
@@ -1741,6 +1748,9 @@ mod tests {
             gpu_percent: Some(18.0),
             vram_bytes: Some(128 * 1024 * 1024),
         });
+        let trace_status = ControlMessage::TraceStatus { active: true };
+        let set_tracing_allowed = ControlMessage::SetTracingAllowed { allowed: true };
+        let mark_issue = ControlMessage::MarkIssue;
 
         write_control_message(&mut tx, &primary).await.unwrap();
         write_control_message(&mut tx, &cursor).await.unwrap();
@@ -1765,6 +1775,9 @@ mod tests {
             &downscale,
             &stream_limits,
             &resource_usage,
+            &trace_status,
+            &set_tracing_allowed,
+            &mark_issue,
         ] {
             write_control_message(&mut tx, msg).await.unwrap();
         }
@@ -1817,6 +1830,9 @@ mod tests {
             downscale,
             stream_limits,
             resource_usage,
+            trace_status,
+            set_tracing_allowed,
+            mark_issue,
         ] {
             assert_eq!(read_control_message(&mut rx).await.unwrap().unwrap(), msg);
         }

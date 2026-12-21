@@ -330,6 +330,10 @@ pub enum LauncherNetEvent {
     },
     /// Server process CPU/RAM/GPU/VRAM usage pushed by `oriel-server`.
     ServerResources(oriel_proto::resources::ResourceUsage),
+    /// Whether a live trace reader is currently attached to `oriel-server`.
+    ServerTraceStatus {
+        active: bool,
+    },
     Disconnected(Option<String>),
     /// The server closed the session because another display client took it over.
     TakenOver,
@@ -1280,6 +1284,11 @@ pub async fn run_client(
                 ControlMessage::ResourceUsage(usage) => {
                     if let Some(tx) = &launcher_tx {
                         let _ = tx.send(LauncherNetEvent::ServerResources(usage));
+                    }
+                }
+                ControlMessage::TraceStatus { active } => {
+                    if let Some(tx) = &launcher_tx {
+                        let _ = tx.send(LauncherNetEvent::ServerTraceStatus { active });
                     }
                 }
                 ControlMessage::CursorUpdate {

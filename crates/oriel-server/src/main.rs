@@ -23,7 +23,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{signal, SignalKind};
 use tracing::{error, info, warn};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer};
 
 /// TTL for single-use tokens minted via `attach` / control socket.
 const ATTACH_TOKEN_TTL: Duration = Duration::from_secs(60);
@@ -54,6 +56,11 @@ struct Cli {
     /// Disable embedded XWayland support (Wayland-only session).
     #[arg(long)]
     no_xwayland: bool,
+
+    /// Permit `oriel-server trace` to attach immediately (disabled by default until allowed
+    /// from the Oriel client UI).
+    #[arg(long)]
+    allow_trace: bool,
 
     /// Attach to an existing KWin Wayland session instead of starting an isolated compositor.
     #[arg(long)]
@@ -121,6 +128,25 @@ enum ServerSubcommand {
     },
     /// Stop this user's running server, closing its apps.
     Stop,
+    /// Attach to a running server's live tracing stream without restarting it.
+    Trace {
+        /// Filter directive (e.g. `oriel_server::quic=debug`, `debug`).
+        #[arg(long, default_value = oriel_proto::live_trace::DEFAULT_SERVER_FILTER)]
+        filter: String,
+
+        /// Stop automatically after this many seconds (streams until Ctrl-C if omitted).
+        #[arg(long)]
+        duration: Option<u64>,
+
+        /// Override the live trace Unix socket path.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+
+        /// Buffer trailing lines in memory until the user clicks "Mark Issue", then flush them
+        /// with a 2-second post-mark tail and exit.
+        #[arg(long)]
+        until_mark: bool,
+    },
     /// Print the environment for `attach`'s login-shell environment resolution.
     #[command(name = shell_env::PRINT_SUBCOMMAND, hide = true)]
     PrintShellEnv,
@@ -213,6 +239,26 @@ fn main() -> Result<()> {
     if matches!(cli.subcommand, Some(ServerSubcommand::PrintShellEnv)) {
         return shell_env::print_env();
     }
+    if let Some(ServerSubcommand::Trace {
+        filter,
+        duration,
+        socket,
+        until_mark,
+    }) = cli.subcommand
+    {
+        let sock_path = match socket {
+            Some(path) => path,
+            None => oriel_proto::live_trace::default_trace_socket_path(
+                oriel_proto::live_trace::SERVER_TRACE_SOCKET_NAME,
+            )?,
+        };
+        return oriel_proto::live_trace::run_trace_client(
+            &sock_path,
+            Some(filter),
+            duration,
+            until_mark,
+        );
+    }
     // A server started by hand, from a service or from cron gets the login-shell environment
     // here, before the runtime starts any threads (`attach` resolves it for its own daemon).
     let startup_env = cli.subcommand.is_none().then(shell_env::apply_at_startup);
@@ -268,14 +314,35 @@ async fn run(cli: Cli, startup_env: Option<shell_env::StartupOutcome>) -> Result
         };
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::from_default_env()
-                .add_directive("info".parse()?)
-                // Render nodes never grant DRM master; smithay warns about it regardless.
-                .add_directive("smithay::backend::drm::device::fd=error".parse()?),
-        )
+    if let Some(ServerSubcommand::Trace { .. }) = cli.subcommand {
+        unreachable!("handled in main()");
+    }
+
+    if cli.allow_trace {
+        oriel_proto::live_trace::set_allowed(true);
+    }
+    let (live_layer, live_handle) = oriel_proto::live_trace::layer();
+    let fmt_filter = EnvFilter::from_default_env()
+        .add_directive("info".parse()?)
+        // Render nodes never grant DRM master; smithay warns about it regardless.
+        .add_directive("smithay::backend::drm::device::fd=error".parse()?);
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(fmt_filter))
+        .with(live_layer)
         .init();
+
+    let trace_sock = host_runtime_dir.join(oriel_proto::live_trace::SERVER_TRACE_SOCKET_NAME);
+    let _live_trace_server = match oriel_proto::live_trace::LiveTraceServer::start(
+        trace_sock,
+        live_handle,
+        oriel_proto::live_trace::DEFAULT_SERVER_FILTER,
+    ) {
+        Ok(srv) => Some(srv),
+        Err(err) => {
+            warn!(error = %err, "live trace socket unavailable");
+            None
+        }
+    };
 
     match startup_env {
         Some(shell_env::StartupOutcome::Applied(count)) => {

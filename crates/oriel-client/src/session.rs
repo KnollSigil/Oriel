@@ -131,6 +131,8 @@ pub struct HostSession {
     pub client_usage: Option<oriel_proto::resources::ResourceUsage>,
     /// Server process CPU/RAM/GPU/VRAM usage pushed every second.
     pub server_usage: Option<oriel_proto::resources::ResourceUsage>,
+    /// Whether a live trace reader is currently attached to `oriel-server`.
+    pub server_tracing: bool,
     /// Current state of the host's `org.freedesktop.secrets` service, once reported.
     pub secrets_state: Option<SecretsServiceState>,
     /// Last error returned when starting/stopping the host's hosted secrets service.
@@ -233,6 +235,7 @@ impl HostSession {
         self.sources.clear();
         self.client_usage = None;
         self.server_usage = None;
+        self.server_tracing = false;
         self.secrets_state = None;
         self.secrets_error = None;
     }
@@ -628,6 +631,7 @@ impl SessionManager {
                 sources: Vec::new(),
                 client_usage: None,
                 server_usage: None,
+                server_tracing: false,
                 secrets_state: None,
                 secrets_error: None,
                 auto_reconnect: is_auto_reconnect && prev_auto,
@@ -811,6 +815,11 @@ impl SessionManager {
                 sess.error = None;
                 sess.auto_reconnect = true;
                 sess.reconnect_backoff_secs = INITIAL_RECONNECT_BACKOFF_SECS;
+                if oriel_proto::live_trace::is_allowed() {
+                    if let Some(ctrl_tx) = &sess.ctrl_tx {
+                        let _ = ctrl_tx.send(ControlMessage::SetTracingAllowed { allowed: true });
+                    }
+                }
                 return Changes::HOSTS | Changes::ALL.if_active(is_active);
             }
             LauncherNetEvent::Disconnected(err) => {
@@ -889,6 +898,11 @@ impl SessionManager {
                 let changed = sess.server_usage != Some(usage);
                 sess.server_usage = Some(usage);
                 Changes::TRANSFERS.if_active(is_active && changed)
+            }
+            LauncherNetEvent::ServerTraceStatus { active } => {
+                let changed = sess.server_tracing != active;
+                sess.server_tracing = active;
+                Changes::STATUS.if_active(is_active && changed)
             }
             LauncherNetEvent::SecretsStatus { state, error } => {
                 let changed =
@@ -1166,6 +1180,22 @@ impl SessionManager {
         self.settings.streaming_limit_mbs = mbs;
         self.save_settings();
         self.send_all_stream_limits();
+    }
+
+    pub fn set_tracing_allowed(&self, allowed: bool) {
+        for sess in self.sessions.values() {
+            if let Some(ctrl_tx) = &sess.ctrl_tx {
+                let _ = ctrl_tx.send(ControlMessage::SetTracingAllowed { allowed });
+            }
+        }
+    }
+
+    pub fn mark_issue(&self) {
+        for sess in self.sessions.values() {
+            if let Some(ctrl_tx) = &sess.ctrl_tx {
+                let _ = ctrl_tx.send(ControlMessage::MarkIssue);
+            }
+        }
     }
 
     pub fn set_transfer_limit_mbs(&mut self, mbs: u32) {
