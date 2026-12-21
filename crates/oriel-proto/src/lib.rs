@@ -1348,6 +1348,33 @@ pub async fn write_video_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Write a `VideoFrameHeader` and payload, optionally spreading large payloads into fixed-size
+/// chunks with a short pause between chunks so priority-100/datagram audio can interleave cleanly
+/// during congestion. Wire format is identical to [`write_video_frame`].
+pub async fn write_video_frame_paced<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    header: &VideoFrameHeader,
+    payload: &[u8],
+    pace: Option<(usize, std::time::Duration)>,
+) -> Result<()> {
+    let Some((chunk_bytes, gap)) = pace.filter(|&(c, _)| c > 0 && payload.len() > c) else {
+        return write_video_frame(writer, header, payload).await;
+    };
+    let encoded_hdr =
+        postcard::to_allocvec(header).context("failed to serialize VideoFrameHeader")?;
+    let hdr_len = u32::try_from(encoded_hdr.len()).context("video header length overflow")?;
+    writer.write_u32(hdr_len).await?;
+    writer.write_all(&encoded_hdr).await?;
+    let mut chunks = payload.chunks(chunk_bytes).peekable();
+    while let Some(chunk) = chunks.next() {
+        writer.write_all(chunk).await?;
+        if chunks.peek().is_some() && !gap.is_zero() {
+            tokio::time::sleep(gap).await;
+        }
+    }
+    Ok(())
+}
+
 /// Read a `VideoFrameHeader` and its encoded payload bytes (`None` on clean EOF).
 pub async fn read_video_frame<R: AsyncRead + Unpin>(
     reader: &mut R,

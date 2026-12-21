@@ -6551,7 +6551,7 @@ impl SmartTileEncoder {
         // playing video) so they sharpen rapidly while the video keeps streaming.
         // Note: Stage-2 lossless refinement works regardless of `allow_chroma_444`; only Stage-1
         // 4:2:0 DCT refinement is gated on `!allow_chroma_444`.
-        if !is_keyframe {
+        if !is_keyframe && (quality > 28 || dirty_tile_count < 120) {
             let (s1_refine, s2_refine) =
                 Self::settled_refine_candidates(&self.tiles, cols, rows, quality, now);
             let run_s1 = !allow_chroma_444 && !s1_refine.is_empty();
@@ -6976,7 +6976,7 @@ impl SmartTileEncoder {
             massive_motion && (!has_active_video_tiles || new_strong_tiles >= 64);
         let mut num_settled_s1 = 0usize;
         let mut num_settled_s2 = 0usize;
-        if !is_keyframe {
+        if !is_keyframe && (quality > 28 || num_changed < 120) {
             let (s1_refine, s2_refine) =
                 Self::settled_refine_candidates(&self.tiles, cols, rows, quality, now);
             for (tx, ty, tidx) in s1_refine {
@@ -7196,7 +7196,8 @@ impl SmartTileEncoder {
             // and single-frame UI updates stay lossless, and idle refresh still restores lossless.
             let massive_lossy_burst = num_changed >= 120
                 && ((allow_single_frame_lossy && num_changed >= 240)
-                    || (full_screen_video && (quality <= 28 || new_strong_tiles >= 64)));
+                    || quality <= 28
+                    || (full_screen_video && new_strong_tiles >= 64));
             let wants_lossy = !is_solid
                 && !scc_exempt_lossy
                 && if is_keyframe {
@@ -7226,8 +7227,11 @@ impl SmartTileEncoder {
                 }
                 n >= 2
             };
-            let tile_scaled_ok =
-                lossy_keyframe || self.resizing || allow_single_frame_scaled || in_video_cluster;
+            let tile_scaled_ok = lossy_keyframe
+                || self.resizing
+                || allow_single_frame_scaled
+                || in_video_cluster
+                || (quality <= 28 && num_changed >= 120);
             let force_fullres = wants_lossy && scale > 1 && !tile_scaled_ok;
 
             let mut cflags = 0u32;
@@ -7289,6 +7293,7 @@ impl SmartTileEncoder {
             let is_partial_border = !is_keyframe
                 && wants_lossy
                 && !all_neighbors_active_video
+                && !(quality <= 28 && num_changed >= 120)
                 && sb_dirty_mask != 0
                 && sb_dirty_mask != all_sbs_mask;
             if is_partial_border {

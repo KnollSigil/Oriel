@@ -14,7 +14,7 @@ use oriel_proto::xfer_fuse::XferMount;
 use oriel_proto::{
     read_audio_packet, read_bidi_stream_header, read_control_message, read_control_message_max,
     read_protocol_preamble, read_stream_header, write_audio_packet, write_control_message,
-    write_stream_header, write_video_frame, AudioPacketHeader, BidiStreamHeader, ClientRole,
+    write_stream_header, AudioPacketHeader, BidiStreamHeader, ClientRole,
     ControlMessage, FrameRect, LaunchState, PeerProtocol, PortRange, StreamHeader, VideoCodec,
     VideoFrameHeader, WindowId, CLOSE_CODE_PROTOCOL_MISMATCH, CLOSE_CODE_SUPERSEDED,
     MAX_AUTH_FRAME_BYTES, MAX_VIDEO_FRAME_BYTES, PROTOCOL_VERSION, PTY_LAUNCH_ID_BASE,
@@ -3545,11 +3545,22 @@ async fn run_window_video_pipeline(
             Duration::ZERO
         };
         let send_start = Instant::now();
-        if let Err(err) = write_video_frame(&mut stream, &hdr, &frame.data).await {
+        // When audio is playing over a recently congested link, spread any rare large frame
+        // (> 64 KiB, e.g. keyframe/tab switch) into 24 KiB slices every 8ms so Quinn's audio
+        // datagrams interleave cleanly instead of getting dropped in a single burst.
+        let pace = (audio_active && recently_congested && frame.data.len() > 64 * 1024)
+            .then_some((24 * 1024, Duration::from_millis(8)));
+        if let Err(err) =
+            oriel_proto::write_video_frame_paced(&mut stream, &hdr, &frame.data, pace).await
+        {
             warn!(window_id, error = %err, "failed to write video frame");
             return;
         }
-        let send_elapsed = limit_wait + send_start.elapsed();
+        let send_elapsed = if pace.is_some() {
+            limit_wait
+        } else {
+            limit_wait + send_start.elapsed()
+        };
         let path_stats = conn.stats().path;
         let now = Instant::now();
         let sample_rtt = if !path_stats.min_rtt.is_zero() {
