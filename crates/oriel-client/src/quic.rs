@@ -720,7 +720,15 @@ async fn serve_uni_stream(
 
             let mut decoder = Some(WindowVideoDecoder::new(codec));
             let mut pacer = VideoFramePacer::default();
-            while let Ok(Some((hdr, payload))) = read_video_frame(&mut recv_uni).await {
+            loop {
+                let (hdr, payload) = match read_video_frame(&mut recv_uni).await {
+                    Ok(Some(pair)) => pair,
+                    Ok(None) => break,
+                    Err(err) => {
+                        warn!(window_id, error = %err, "video stream read error");
+                        break;
+                    }
+                };
                 traffic.add_window(window_id, payload.len());
                 let mut dec = decoder.take().unwrap();
                 let decode_res = tokio::task::spawn_blocking(move || {

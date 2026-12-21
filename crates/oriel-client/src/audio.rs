@@ -21,11 +21,15 @@ const FRAME_SAMPLES: usize = 960; // 20ms @ 48kHz
 const PLAYBACK_CHANNELS: u32 = 2;
 const MIC_CHANNELS: u32 = 1;
 const MAX_OPUS_PACKET_BYTES: usize = 4000;
-/// Cap client playback jitter buffer at ~320ms of 48kHz stereo S16LE (61,440 bytes).
-const MAX_PLAYBACK_RINGBUF_BYTES: usize = FRAME_SAMPLES * (PLAYBACK_CHANNELS as usize) * 2 * 16;
-/// Target pre-buffer cushion (~120ms = 6 Opus frames = 46,080 bytes) before draining audio so
-/// video-start and heavy image-scroll bursts are absorbed without audible stutter.
+/// Cap client playback jitter buffer at ~480ms of 48kHz stereo S16LE (92,160 bytes) so
+/// bursty arrivals over weak Wi-Fi are absorbed without dropping audio samples.
+const MAX_PLAYBACK_RINGBUF_BYTES: usize = FRAME_SAMPLES * (PLAYBACK_CHANNELS as usize) * 2 * 24;
+/// Target initial pre-buffer cushion (~120ms = 6 Opus frames = 46,080 bytes) before draining
+/// audio so video-start and heavy image-scroll bursts are absorbed without audible stutter.
 const PREBUFFER_PLAYBACK_BYTES: usize = FRAME_SAMPLES * (PLAYBACK_CHANNELS as usize) * 2 * 6;
+/// Lighter re-buffer target (~80ms = 4 Opus frames = 30,720 bytes) after an underrun so
+/// recovery on lossy links avoids prolonged silence dropouts.
+const REBUFFER_PLAYBACK_BYTES: usize = FRAME_SAMPLES * (PLAYBACK_CHANNELS as usize) * 2 * 4;
 
 /// An Opus-encoded 48kHz mono microphone packet captured from the client's default source.
 pub struct EncodedMicPacket {
@@ -221,6 +225,7 @@ fn run_playback_loop(
 
     let ml_quit = mainloop.clone();
     let mut buffering = true;
+    let mut rebuffer_target = PREBUFFER_PLAYBACK_BYTES;
     let _listener = stream
         .add_local_listener_with_user_data(ringbuf)
         .process(move |stream, rb| {
@@ -241,7 +246,7 @@ fn run_playback_loop(
                 let target_bytes = (FRAME_SAMPLES * stride).min(slice.len());
                 if let Ok(mut q) = rb.lock() {
                     if buffering {
-                        if q.len() >= PREBUFFER_PLAYBACK_BYTES {
+                        if q.len() >= rebuffer_target {
                             buffering = false;
                         } else {
                             slice[..target_bytes].fill(0);
@@ -258,10 +263,26 @@ fn run_playback_loop(
                         }
                         q.drain(..avail);
                         if avail < target_bytes {
+                            // Short linear fade-out on the last played frames prevents harsh clicks.
+                            let fade_frames = (avail / stride).min(64);
+                            if fade_frames > 0 {
+                                let start_frame = (avail / stride) - fade_frames;
+                                for f in 0..fade_frames {
+                                    let gain = (fade_frames - f) as f32 / (fade_frames + 1) as f32;
+                                    for ch in 0..PLAYBACK_CHANNELS as usize {
+                                        let off = (start_frame + f) * stride + ch * 2;
+                                        let sample =
+                                            i16::from_le_bytes([slice[off], slice[off + 1]]);
+                                        let faded = (sample as f32 * gain).round() as i16;
+                                        slice[off..off + 2].copy_from_slice(&faded.to_le_bytes());
+                                    }
+                                }
+                            }
                             slice[avail..target_bytes].fill(0);
-                            // Re-arm the 40ms jitter cushion after an underrun instead of
-                            // repeatedly micro-stuttering every 20ms at 0 bytes headroom.
+                            // Re-arm a lighter 80ms jitter cushion after an underrun instead of
+                            // repeatedly micro-stuttering or stalling for a full 120ms.
                             buffering = true;
+                            rebuffer_target = REBUFFER_PLAYBACK_BYTES;
                         }
                     }
                 } else {

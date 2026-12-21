@@ -1404,33 +1404,39 @@ pub async fn read_audio_packet<R: AsyncRead + Unpin>(
     Ok(Some((header, payload)))
 }
 
-/// Target UDP socket send/receive buffer size for QUIC endpoints (best-effort; kernel may clamp
+/// Target UDP socket receive buffer size for QUIC endpoints (best-effort; kernel may clamp
 /// to `rmem_max`/`wmem_max`). Linux's default ~212 KiB overflows on a single high-quality video
 /// frame burst even when `net_rtt_ms == 0`.
 pub const QUIC_UDP_BUF_BYTES: usize = 4 * 1024 * 1024;
 
+/// Target UDP socket send buffer size for QUIC endpoints. Kept smaller than `SO_RCVBUF` so
+/// video bursts cannot queue megabytes inside the kernel socket buffer *after* Quinn's
+/// strict-priority scheduler and starve priority-100 Opus audio packets on congested Wi-Fi.
+pub const QUIC_UDP_SNDBUF_BYTES: usize = 1024 * 1024;
+
 /// Bind a UDP socket suitable for a QUIC endpoint and raise `SO_RCVBUF`/`SO_SNDBUF` best-effort
-/// to [`QUIC_UDP_BUF_BYTES`] so bursty video frames do not overflow the kernel socket buffer.
+/// so bursty video frames do not overflow the kernel receive buffer or bloat the send queue.
 pub fn bind_quic_udp_socket(addr: std::net::SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     let socket = std::net::UdpSocket::bind(addr)?;
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
         let fd = socket.as_raw_fd();
-        let bytes = QUIC_UDP_BUF_BYTES as libc::c_int;
+        let rcv_bytes = QUIC_UDP_BUF_BYTES as libc::c_int;
+        let snd_bytes = QUIC_UDP_SNDBUF_BYTES as libc::c_int;
         unsafe {
             libc::setsockopt(
                 fd,
                 libc::SOL_SOCKET,
                 libc::SO_RCVBUF,
-                (&bytes as *const libc::c_int).cast(),
+                (&rcv_bytes as *const libc::c_int).cast(),
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
             );
             libc::setsockopt(
                 fd,
                 libc::SOL_SOCKET,
                 libc::SO_SNDBUF,
-                (&bytes as *const libc::c_int).cast(),
+                (&snd_bytes as *const libc::c_int).cast(),
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
             );
         }

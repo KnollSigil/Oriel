@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1243,10 +1243,24 @@ fn request_snapshot(
 /// that keeps playback capture running.
 fn start_audio_bridge(
     conn: &quinn::Connection,
+    active_audio_streams: Arc<AtomicUsize>,
 ) -> (
     Option<mpsc::UnboundedReceiver<bool>>,
     Option<crate::audio::PlaybackBridgeGuard>,
 ) {
+    struct ActiveAudioGuard(Arc<AtomicUsize>);
+    impl ActiveAudioGuard {
+        fn new(count: Arc<AtomicUsize>) -> Self {
+            count.fetch_add(1, Ordering::Relaxed);
+            Self(count)
+        }
+    }
+    impl Drop for ActiveAudioGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
     let (mic_rx, guard) = match start_per_app_playback_capture() {
         Ok(bridge) => {
             let mut streams = bridge.streams;
@@ -1254,7 +1268,9 @@ fn start_audio_bridge(
             tokio::spawn(async move {
                 while let Some(mut app_stream) = streams.recv().await {
                     let conn = playback_conn.clone();
+                    let active_count = Arc::clone(&active_audio_streams);
                     tokio::spawn(async move {
+                        let _active_guard = ActiveAudioGuard::new(active_count);
                         let Ok(mut stream) = conn.open_uni().await else {
                             warn!(
                                 stream_id = app_stream.stream_id,
@@ -1430,8 +1446,9 @@ async fn run_display_session(
     let mut pending_snapshot = Some(request_snapshot(&cmd_tx)?);
 
     // Start bidirectional PipeWire <-> Opus audio bridge if requested.
+    let active_audio_streams = Arc::new(AtomicUsize::new(0));
     let (mut mic_active_rx, audio_bridge_guard) = if enable_audio_bridge {
-        start_audio_bridge(conn)
+        start_audio_bridge(conn, Arc::clone(&active_audio_streams))
     } else {
         (None, None)
     };
@@ -1528,6 +1545,7 @@ async fn run_display_session(
         start_detached,
         limits_rx,
         Arc::clone(&streaming_limiter),
+        active_audio_streams,
     );
 
     // Bridge compositor events -> QUIC control/video streams and QUIC control messages -> compositor.
@@ -2033,6 +2051,7 @@ struct EventForwarder {
     clipboard_tx: mpsc::UnboundedSender<CompositorEvent>,
     limits_rx: watch::Receiver<oriel_proto::StreamLimits>,
     streaming_limiter: Arc<oriel_proto::rate_limit::RateLimiter>,
+    active_audio_streams: Arc<AtomicUsize>,
 }
 
 impl EventForwarder {
@@ -2047,6 +2066,7 @@ impl EventForwarder {
         detach_initial_snapshot: bool,
         limits_rx: watch::Receiver<oriel_proto::StreamLimits>,
         streaming_limiter: Arc<oriel_proto::rate_limit::RateLimiter>,
+        active_audio_streams: Arc<AtomicUsize>,
     ) -> Self {
         Self {
             conn,
@@ -2062,6 +2082,7 @@ impl EventForwarder {
             live_programs: HashMap::new(),
             limits_rx,
             streaming_limiter,
+            active_audio_streams,
         }
     }
 
@@ -2715,6 +2736,14 @@ impl EventForwarder {
                 }
                 let (conn, selected_codec, session_start) =
                     (&self.conn, self.selected_codec, self.session_start);
+                if self
+                    .video_pipelines
+                    .get(&window_id)
+                    .is_some_and(|p| p.task.is_finished())
+                {
+                    warn!(window_id, "respawning finished video pipeline");
+                    self.video_pipelines.remove(&window_id);
+                }
                 let pipeline = self.video_pipelines.entry(window_id).or_insert_with(|| {
                     spawn_window_video_pipeline(
                         window_id,
@@ -2723,6 +2752,7 @@ impl EventForwarder {
                         session_start,
                         self.limits_rx.clone(),
                         Arc::clone(&self.streaming_limiter),
+                        Arc::clone(&self.active_audio_streams),
                     )
                 });
                 pipeline.push_frame(RawVideoFrame {
@@ -2862,6 +2892,7 @@ fn spawn_window_video_pipeline(
     session_start: Instant,
     limits_rx: watch::Receiver<oriel_proto::StreamLimits>,
     streaming_limiter: Arc<oriel_proto::rate_limit::RateLimiter>,
+    active_audio_streams: Arc<AtomicUsize>,
 ) -> WindowVideoPipeline {
     let latest_frame = Arc::new(Mutex::new(None));
     let notify = Arc::new(Notify::new());
@@ -2878,6 +2909,7 @@ fn spawn_window_video_pipeline(
         resizing.clone(),
         limits_rx,
         streaming_limiter,
+        active_audio_streams,
     ));
     WindowVideoPipeline {
         latest_frame,
@@ -2900,6 +2932,7 @@ const MIN_VIDEO_QUALITY: u8 = 22;
 const INITIAL_VIDEO_QUALITY: u8 = 84;
 const CONGESTION_COOLDOWN: Duration = Duration::from_millis(500);
 const CEILING_PROBE_STREAK: u32 = 15;
+const CEILING_PROBE_STREAK_AUDIO: u32 = 45;
 
 #[derive(Debug, Clone, Copy)]
 struct VideoQualityState {
@@ -2937,26 +2970,57 @@ struct VideoQualityInput {
     delta_lost: u64,
     delta_ce: u64,
     congestion_cooled: bool,
+    audio_active: bool,
 }
 
 /// Link-agnostic adaptive DCT quality controller driven by QUIC transport signals
 /// (`net_queue_delay`, packet loss, ECN/congestion events, and send-stream backpressure)
 /// rather than post-decode `FrameAck` latency, so decode-bound frames on loopback,
 /// 1 Gbps Ethernet, or Wi-Fi 6 pace frame rate via `MAX_IN_FLIGHT_FRAMES` instead of
-/// dropping resolution. Returns `true` when a congestion cut occurred.
+/// dropping resolution. Tightens queueing thresholds and slows ceiling probing while
+/// audio playback is active so video bursts never starve 20ms Opus audio on weak Wi-Fi.
+/// Returns `true` when a congestion cut occurred.
 fn step_video_quality(state: &mut VideoQualityState, input: VideoQualityInput) -> bool {
     let max_q = input.max_quality.clamp(MIN_VIDEO_QUALITY, 95);
     state.apply_max_quality(max_q);
-    let send_stalled = input.send_elapsed > Duration::from_millis(20);
-    if input.net_queue_delay > Duration::from_millis(15) || send_stalled {
+    let (mild_send, med_send, hard_send) = if input.audio_active {
+        (
+            Duration::from_millis(15),
+            Duration::from_millis(25),
+            Duration::from_millis(50),
+        )
+    } else {
+        (
+            Duration::from_millis(20),
+            Duration::from_millis(30),
+            Duration::from_millis(60),
+        )
+    };
+    let (mild_q, med_q, hard_q, clean_q) = if input.audio_active {
+        (
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            Duration::from_millis(40),
+            Duration::from_millis(8),
+        )
+    } else {
+        (
+            Duration::from_millis(15),
+            Duration::from_millis(30),
+            Duration::from_millis(65),
+            Duration::from_millis(12),
+        )
+    };
+    let send_stalled = input.send_elapsed > mild_send;
+    if input.net_queue_delay > mild_q || send_stalled {
         state.backpressure_streak = state.backpressure_streak.saturating_add(1);
     } else {
         state.backpressure_streak = 0;
     }
 
     if input.ack_timed_out
-        || input.send_elapsed > Duration::from_millis(60)
-        || input.net_queue_delay > Duration::from_millis(65)
+        || input.send_elapsed > hard_send
+        || input.net_queue_delay > hard_q
         || input.delta_lost >= 3
     {
         state.quality_ceiling = state.quality.saturating_sub(6).max(MIN_VIDEO_QUALITY);
@@ -2965,8 +3029,8 @@ fn step_video_quality(state: &mut VideoQualityState, input: VideoQualityInput) -
         state.backpressure_streak = 0;
         return true;
     }
-    if input.send_elapsed > Duration::from_millis(30)
-        || input.net_queue_delay > Duration::from_millis(30)
+    if input.send_elapsed > med_send
+        || input.net_queue_delay > med_q
         || input.delta_lost > 0
         || input.delta_ce > 0
     {
@@ -2983,11 +3047,16 @@ fn step_video_quality(state: &mut VideoQualityState, input: VideoQualityInput) -
         state.backpressure_streak = 0;
         return true;
     }
+    let probe_streak = if input.audio_active {
+        CEILING_PROBE_STREAK_AUDIO
+    } else {
+        CEILING_PROBE_STREAK
+    };
     if input.used_lossy
         && input.delta_lost == 0
         && input.delta_ce == 0
         && !send_stalled
-        && input.net_queue_delay <= Duration::from_millis(12)
+        && input.net_queue_delay <= clean_q
         && input.congestion_cooled
     {
         state.clean_lossy_streak = state.clean_lossy_streak.saturating_add(1);
@@ -2995,7 +3064,7 @@ fn step_video_quality(state: &mut VideoQualityState, input: VideoQualityInput) -
             if state.clean_lossy_streak.is_multiple_of(2) {
                 state.quality = (state.quality + 2).min(state.quality_ceiling);
             }
-        } else if state.clean_lossy_streak >= CEILING_PROBE_STREAK {
+        } else if state.clean_lossy_streak >= probe_streak {
             // Probe above the last congestion point so video recovers out of Half-Res
             // cleanly when bandwidth headroom returns.
             state.clean_lossy_streak = 0;
@@ -3017,6 +3086,7 @@ async fn run_window_video_pipeline(
     resizing: Arc<AtomicBool>,
     limits_rx: watch::Receiver<oriel_proto::StreamLimits>,
     streaming_limiter: Arc<oriel_proto::rate_limit::RateLimiter>,
+    active_audio_streams: Arc<AtomicUsize>,
 ) {
     let mut stream = match conn.open_uni().await {
         Ok(s) => s,
@@ -3131,7 +3201,15 @@ async fn run_window_video_pipeline(
         let mut experienced_backpressure = false;
         let mut ack_timed_out = false;
         let ack_wait_start = Instant::now();
-        let max_in_flight = if resizing.load(Ordering::Relaxed) {
+        let live_stats = conn.stats().path;
+        let live_queue_delay = live_stats.rtt.saturating_sub(net_min_rtt);
+        let audio_active = active_audio_streams.load(Ordering::Relaxed) > 0;
+        let recently_congested =
+            last_congestion.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        let max_in_flight = if resizing.load(Ordering::Relaxed)
+            || recently_congested
+            || (audio_active && live_queue_delay > Duration::from_millis(10))
+        {
             1
         } else if net_min_rtt > Duration::from_millis(40) {
             3
@@ -3412,6 +3490,7 @@ async fn run_window_video_pipeline(
                     delta_lost,
                     delta_ce,
                     congestion_cooled,
+                    audio_active,
                 },
             ) {
                 last_congestion = Some(now);
@@ -3462,6 +3541,7 @@ mod tests {
             delta_lost: 0,
             delta_ce: 0,
             congestion_cooled: true,
+            audio_active: false,
         };
         assert!(!step_video_quality(&mut st, uncongested));
         assert_eq!(st.quality, INITIAL_VIDEO_QUALITY);
@@ -3500,6 +3580,15 @@ mod tests {
         assert!(!step_video_quality(&mut st, capped));
         assert_eq!(st.quality, 72);
         assert_eq!(st.quality_ceiling, 72);
+
+        // With active audio, 22ms queueing cuts immediately instead of waiting 3 frames.
+        let audio_q = VideoQualityInput {
+            net_queue_delay: Duration::from_millis(22),
+            audio_active: true,
+            ..capped
+        };
+        assert!(step_video_quality(&mut st, audio_q));
+        assert!(st.quality < 72);
     }
 
     fn grant(expires: Instant, client_fp: Option<&str>) -> TokenGrant {

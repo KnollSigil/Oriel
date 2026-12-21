@@ -7234,11 +7234,11 @@ impl SmartTileEncoder {
             if is_keyframe {
                 cflags |= vram::CMD_FLAG_INTRA_ONLY;
             }
-            if is_scc
+            let emit_scc = is_scc
                 && (frame_mv.is_some()
                     || (!in_video_cluster
-                        && !(full_screen_video && self.full_screen_video_streak >= 2)))
-            {
+                        && !(full_screen_video && self.full_screen_video_streak >= 2)));
+            if emit_scc {
                 cflags |= vram::CMD_FLAG_SCC;
             }
             if force_fullres {
@@ -7291,7 +7291,7 @@ impl SmartTileEncoder {
 
             let (batch_idx, extract_idx, q_word_offset) =
                 if wants_lossy && is_opaque && !is_partial_border {
-                    let eff_scale = if (is_scc && scale <= 2) || force_fullres {
+                    let eff_scale = if (emit_scc && scale <= 2) || force_fullres {
                         1
                     } else {
                         scale
@@ -25739,5 +25739,105 @@ mod tests {
             worst_tile_mae <= 6.0 && max_g_err <= 36,
             "Q95 panning high-contrast tiles retained excessive error: worst_tile_mae={worst_tile_mae:.2}, max_g_err={max_g_err}"
         );
+    }
+
+    #[cfg(feature = "gpu-encoder")]
+    #[test]
+    fn vram_scc_tile_in_half_res_video_cluster_does_not_overflow_qblocks() {
+        let Some(engine) = gpu::SmartTileGpuEngine::try_new_any().map(Arc::new) else {
+            return;
+        };
+        // Full-screen Half-Res (Q50, scale=2) video with embedded crisp two-tone UI tiles
+        // (matching `SCAN_FLAG_SCC` inside `in_video_cluster` with `frame_mv == None`).
+        // Previously `q_word_offset` used raw `is_scc` while `total_q_words` used gated
+        // `CMD_FLAG_SCC`, panicking with index-out-of-bounds in `encode_gpu_texture`.
+        let w = 640u32;
+        let h = 512u32;
+        let make_frame = |step: u32| -> Vec<u8> {
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let tx = x / TILE_SIZE;
+                    let ty = y / TILE_SIZE;
+                    let i = ((y * w + x) * 4) as usize;
+                    let is_scc_tile = (2..6).contains(&tx) && (2..5).contains(&ty);
+                    if is_scc_tile {
+                        // Crisp 2-color bars moving each frame so it stays SCC + dirty every frame.
+                        let shift = (step * 7) as i32;
+                        let on = ((x as i32 + shift) / 4 + (y as i32 / 8)) & 1 == 0;
+                        let c = if on { 240u8 } else { 20u8 };
+                        buf[i] = c;
+                        buf[i + 1] = c;
+                        buf[i + 2] = c;
+                    } else {
+                        let px = x.wrapping_add(step * 9) as f32;
+                        let py = y.wrapping_add(step * 5) as f32;
+                        buf[i] = ((px * 0.17 + py * 0.11).sin() * 120.0 + 128.0) as u8;
+                        buf[i + 1] = ((px * 0.13 - py * 0.19).cos() * 120.0 + 128.0) as u8;
+                        buf[i + 2] = ((px * 0.09 + py * 0.23).sin() * 120.0 + 128.0) as u8;
+                    }
+                    buf[i + 3] = 255;
+                }
+            }
+            buf
+        };
+
+        let tex = engine.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("scc_half_res_qblocks_tex"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let gf = vram::GpuTextureFrame {
+            engine: Arc::clone(&engine),
+            texture: tex.clone(),
+            view,
+            crop_x: 0,
+            crop_y: 0,
+            width: w,
+            height: h,
+            rb_swizzle: false,
+            external_memory: false,
+        };
+        let upload = |bgra: &[u8]| {
+            engine.queue().write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bgra,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        };
+
+        let mut enc = SmartTileEncoder::new();
+        let mut dec = SmartTileDecoder::new();
+        let t0 = Instant::now();
+        for step in 0..6u32 {
+            enc.test_clock = Some(t0 + Duration::from_millis(step as u64 * 16));
+            upload(&make_frame(step));
+            let pkt = enc.encode_gpu_texture(&gf, 50).unwrap();
+            let _ = dec.decode(w, h, &pkt.payload).unwrap();
+        }
     }
 }
