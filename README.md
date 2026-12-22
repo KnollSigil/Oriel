@@ -9,70 +9,9 @@ Rootless, low-latency remote GUI Linux application streamer with video and bidir
   Each session gets its own D-Bus session bus, on which the server serves `org.freedesktop.Notifications` itself: remote apps' notifications show on the client's desktop (the most recent wait for the next client while none is connected), and clicking one or its actions reaches the app. A click raises the app's window: the one it activates (`xdg-activation`, with the token it gets with the click or one of its own), else for a click on the notification itself its most recently focused window.
 - **`oriel-client`**: Rootless multi-window & unbounded `xdg_popup` Wayland client (`smithay-client-toolkit`), pure-Rust LZ4 delta decoder, local PipeWire/PulseAudio bridge, and a GTK4/libadwaita launcher. Launcher connection logic lives in the toolkit-independent `session` module; the GTK front-end only renders it.
 
-## System Dependencies
-
-### Fedora / RHEL
-```bash
-sudo dnf install wayland-devel libxkbcommon-devel pulseaudio-utils xorg-x11-server-Xwayland
-# GPU acceleration for apps on the server (loaded at runtime)
-sudo dnf install mesa-libEGL
-```
-
-The client launcher is built with GTK4 and libadwaita (1.5+); build with
-`--no-default-features` for a terminal-only launcher instead:
-```bash
-sudo dnf install libadwaita-devel
-```
-
-### Ubuntu / Debian
-```bash
-sudo apt install libwayland-dev libxkbcommon-dev pulseaudio-utils xwayland
-# GPU acceleration for apps on the server (loaded at runtime)
-sudo apt install libegl1
-# GTK4/libadwaita launcher
-sudo apt install libgtk-4-dev libadwaita-1-dev
-```
-
 ## Building
 
-```bash
-# Build all crates
-cargo build --workspace
-
-# Run all tests, including the loopback client/server tests in crates/oriel-server/tests
-cargo test --workspace
-```
-
-`oriel-proto` builds the SmartTile encoder's GPU compute paths (wgpu, Vulkan) only with its
-`gpu-encoder` feature, which the server enables. Built on its own
-(`cargo build -p oriel-client`, as the Flatpak does), the client leaves them out; a
-workspace build shares one `oriel-proto`, so its client includes them.
-
-### Cross-compiling for `aarch64-unknown-linux-gnu`
-
-Using the Rust/GCC aarch64 cross toolchain in a `podman` (or `docker`) container via [`scripts/build-aarch64.sh`](scripts/build-aarch64.sh); no `qemu` emulation is needed:
-
-```bash
-# Build workspace with GTK4/libadwaita launcher (default)
-./scripts/build-aarch64.sh
-
-# Build client without GUI launcher
-./scripts/build-aarch64.sh --no-gui --client-only
-```
-
-Builds run natively in an x86_64 Ubuntu 24.04 container that uses arm64 multiarch `-dev` packages as the target sysroot; outputs are written to `target/aarch64-unknown-linux-gnu/release/`.
-
-### Flatpak
-
-The client ships as the `dev.knoll.Oriel` Flatpak on the GNOME 51 runtime, via
-[`scripts/build-flatpak.sh`](scripts/build-flatpak.sh):
-
-```bash
-# Install the GNOME runtime/SDK and Rust/LLVM extensions once, then build and install
-./scripts/build-flatpak.sh --install-deps --install
-```
-
-### Nix (Nix / Lix)
+### Nix / Lix (recommended)
 
 [`flake.nix`](flake.nix) builds both `oriel-client` and `oriel-server` using `nixos-26.11`
 and `crane`, including native `x86_64-linux` / `aarch64-linux` outputs and `x86_64` → `aarch64`
@@ -103,6 +42,8 @@ Runtime notes on non-NixOS hosts:
   apps, keeping host apps on their native GPU drivers.
 - Server tests spawn isolated PipeWire/WirePlumber/Xwayland daemons, so `doCheck = false` is
   set on `oriel-server` in the flake; run them via CI or `nix develop`.
+- `oriel-server` still runs the host's `Xwayland` and `libEGL`-backed client apps on the host
+  (so `Xwayland` and GPU drivers should be installed on the server host).
 
 To deploy pushed builds to a remote host (such as immutable SteamOS), copy the signed closure
 and flip a dedicated profile atomically (sign pre-existing closures once with
@@ -118,11 +59,33 @@ Matching build and deploy workflows for `oriel-client` and `oriel-server` live i
 [`workflows.toml`](workflows.toml) (which stops `oriel-server` via `oriel-server stop` since
 Nix's wrapper renames the executable to `.oriel-server-wrapped`).
 
+### Cargo (without Nix)
+
+If building directly with Cargo outside `nix develop`, install the system libraries first:
+
+- **Fedora / RHEL:** `sudo dnf install wayland-devel libxkbcommon-devel libadwaita-devel pipewire-devel clang-devel cmake pulseaudio-utils xorg-x11-server-Xwayland mesa-libEGL`
+- **Ubuntu / Debian:** `sudo apt install libwayland-dev libxkbcommon-dev libgtk-4-dev libadwaita-1-dev libpipewire-0.3-dev libspa-0.2-dev libclang-dev cmake pulseaudio-utils xwayland libegl1`
+
+*(Pass `--no-default-features` to `oriel-client` for a terminal-only launcher without GTK4/libadwaita.)*
+
+```bash
+# Build all crates
+cargo build --workspace
+
+# Run all tests, including the loopback client/server tests in crates/oriel-server/tests
+cargo test --workspace
+```
+
+`oriel-proto` builds the SmartTile encoder's GPU compute paths (wgpu, Vulkan) only with its
+`gpu-encoder` feature, which the server enables. Built on its own
+(`cargo build -p oriel-client`, as the flake does), the client leaves them out; a
+workspace build shares one `oriel-proto`, so its client includes them.
+
 ## Usage
 
-Install `oriel-server` on the machine whose apps you want to use, and `oriel-client`
-(or the Flatpak) where you sit. The client reaches the server over SSH once, to get a
-connection URI, and then talks to it directly over QUIC (UDP).
+Install `oriel-server` on the machine whose apps you want to use, and `oriel-client` where you
+sit. The client reaches the server over SSH once, to get a connection URI, and then talks to
+it directly over QUIC (UDP).
 
 ```bash
 # GUI launcher: add the host (an SSH target such as user@host) and connect

@@ -38,4 +38,23 @@ jobs:
           sudo apt-get install -y pkg-config libclang-dev libwayland-dev libxkbcommon-dev libgtk-4-dev libadwaita-1-dev libpipewire-0.3-dev libspa-0.2-dev libopus-dev
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test -p oriel-proto -p oriel-client
-      - run: cargo build --release -p oriel-client
+
+  # Native Nix/Lix builds for both architectures (hits cache.nixos.org directly).
+  nix-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Lix
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSfL https://install.lix.systems/lix | sh -s -- install --no-confirm
+          echo "/nix/var/nix/profiles/default/bin" >> "$GITHUB_PATH"
+      - name: Build client and server
+        run: nix build --no-link .#oriel-client .#oriel-server
