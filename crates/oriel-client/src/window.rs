@@ -9,9 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use oriel_proto::selection::{ReceivedClipboard, Serve};
-use oriel_proto::xfer::{
-    parse_file_uri_list, FileOffer, OfferSlot, PORTAL_FILE_TRANSFER_MIME, URI_LIST_MIME,
-};
+use oriel_proto::xfer::{parse_file_uri_list, FileOffer, OfferSlot, URI_LIST_MIME};
 use oriel_proto::{
     ControlMessage, FrameRect, TabletToolFrame, TabletToolType, WindowId, MAX_CURSOR_DIM,
     SUPPORTED_TEXT_MIMES, TABLET_CAP_DISTANCE, TABLET_CAP_PRESSURE, TABLET_CAP_ROTATION,
@@ -2654,110 +2652,40 @@ fn read_selection_fd_complete(fd: OwnedFd) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Read a file selection (`text/uri-list` or a FileTransfer portal key) and register its
-/// readable files for transfer in `slot`. `None` when it holds no readable local files.
-fn read_file_offer(
-    mime: &str,
-    fd: OwnedFd,
-    slot: OfferSlot,
-) -> Option<(u64, Vec<oriel_proto::xfer::FileEntry>)> {
-    let Some(body) = read_selection_fd_complete(fd) else {
-        debug!(mime, "file offer: no complete data from the source");
-        return None;
-    };
-    let paths = if mime == PORTAL_FILE_TRANSFER_MIME {
-        crate::xfer::retrieve_portal_files(&body)
-    } else {
-        parse_file_uri_list(&body).and_then(crate::xfer::visible_host_paths)
-    };
-    let Some(paths) = paths else {
-        debug!(mime, body = %body.escape_debug(), "file offer: no usable local paths");
-        return None;
-    };
-    let offer = crate::xfer::OWNER.offer(slot, &paths);
-    if offer.is_none() {
-        debug!(?paths, "file offer: none of the paths is readable");
-    }
-    offer
-}
-
 /// The format to accept a drag carrying files as, if `mimes` carries files.
 fn file_offer_mime(mimes: &[String]) -> Option<&'static str> {
-    let has = |want: &str| mimes.iter().any(|m| m == want);
-    if has(URI_LIST_MIME) {
-        Some(URI_LIST_MIME)
-    } else if crate::pty::flatpak_app_id().is_some() && has(PORTAL_FILE_TRANSFER_MIME) {
-        Some(PORTAL_FILE_TRANSFER_MIME)
-    } else {
-        None
-    }
+    mimes
+        .iter()
+        .any(|m| m == URI_LIST_MIME)
+        .then_some(URI_LIST_MIME)
 }
 
 /// Where to read the files of a local selection or drag from.
-///
-/// The `text/uri-list` paths come first: outside Flatpak they are always readable, inside
-/// only some are (see `xfer::visible_host_paths`). The FileTransfer portal key is asked for
-/// only when they are not: the portal's paths are not always readable either (a desktop
-/// session with its own document portal, such as Atrium, hands out paths under its own
-/// mount point, which the sandbox does not have).
 struct FileSource {
-    uri_list: Option<OwnedFd>,
-    /// The offer, to ask for the portal key from the reading thread (wayland-client
-    /// objects can send requests from any thread).
-    portal: Option<(WlDataOffer, Connection)>,
+    uri_list: OwnedFd,
 }
 
 impl FileSource {
     /// Start reading the files of `offer` with `mimes`; `None` when it carries none.
-    fn new(offer: &WlDataOffer, mimes: &[String], conn: &Connection) -> Option<Self> {
-        let has = |want: &str| mimes.iter().any(|m| m == want);
-        let uri_list = if has(URI_LIST_MIME) {
-            smithay_client_toolkit::data_device_manager::data_offer::receive(
-                offer,
-                URI_LIST_MIME.to_string(),
-            )
-            .ok()
-            .map(OwnedFd::from)
-        } else {
-            None
-        };
-        let portal = (crate::pty::flatpak_app_id().is_some() && has(PORTAL_FILE_TRANSFER_MIME))
-            .then(|| (offer.clone(), conn.clone()));
-        (uri_list.is_some() || portal.is_some()).then_some(Self { uri_list, portal })
+    fn new(offer: &WlDataOffer, mimes: &[String]) -> Option<Self> {
+        if !mimes.iter().any(|m| m == URI_LIST_MIME) {
+            return None;
+        }
+        smithay_client_toolkit::data_device_manager::data_offer::receive(
+            offer,
+            URI_LIST_MIME.to_string(),
+        )
+        .ok()
+        .map(|pipe| Self {
+            uri_list: OwnedFd::from(pipe),
+        })
     }
 
     /// Register the readable files for transfer in `slot` (blocking).
-    /// The uri-list is used when all of its paths are readable; otherwise the portal is
-    /// asked (it can give all of them), and if that fails too, the readable ones are used.
     fn read(self, slot: OfferSlot) -> Option<(u64, Vec<oriel_proto::xfer::FileEntry>)> {
-        let mut readable_part = None;
-        if let Some(listed) = self
-            .uri_list
-            .and_then(read_selection_fd_complete)
-            .and_then(|body| parse_file_uri_list(&body))
-        {
-            let visible = crate::xfer::visible_host_paths(listed.clone()).unwrap_or_default();
-            if visible.len() == listed.len() {
-                if let Some(files) = crate::xfer::OWNER.offer(slot, &visible) {
-                    return Some(files);
-                }
-            } else if !visible.is_empty() {
-                debug!(?listed, "file offer: some paths are not readable here");
-                readable_part = Some(visible);
-            }
-        }
-        if let Some((offer, conn)) = self.portal {
-            if let Ok(pipe) = smithay_client_toolkit::data_device_manager::data_offer::receive(
-                &offer,
-                PORTAL_FILE_TRANSFER_MIME.to_string(),
-            ) {
-                let _ = conn.flush();
-                if let Some(files) = read_file_offer(PORTAL_FILE_TRANSFER_MIME, pipe.into(), slot) {
-                    return Some(files);
-                }
-            }
-        }
-        crate::xfer::OWNER.offer(slot, &readable_part?)
+        let paths = read_selection_fd_complete(self.uri_list)
+            .and_then(|body| parse_file_uri_list(&body))?;
+        crate::xfer::OWNER.offer(slot, &paths)
     }
 }
 
@@ -3084,7 +3012,7 @@ impl DataDeviceHandler for ClientApp {
             offer.set_actions(DndAction::empty(), DndAction::empty());
             return;
         };
-        let files = FileSource::new(offer.inner(), &all_mimes, &self.conn);
+        let files = FileSource::new(offer.inner(), &all_mimes);
         // Accepted before the remote app is known to want it: the round trip to ask would
         // lag every motion. Always a copy: a move would make the source delete the data.
         offer.accept_mime_type(offer.serial, Some(accept));
@@ -3178,7 +3106,7 @@ impl DataDeviceHandler for ClientApp {
             .iter()
             .find(|&&want| all_mimes.iter().any(|m| m == want))
             .map(|&s| s.to_string());
-        let file_source = FileSource::new(offer.inner(), &all_mimes, &self.conn);
+        let file_source = FileSource::new(offer.inner(), &all_mimes);
         let had_files = file_source.is_some();
         let text_pipe = text_mime.and_then(|m| offer.receive(m).ok());
         let _ = self.conn.flush();

@@ -128,68 +128,8 @@ fn ensure_private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn parse_flatpak_info_app_id(contents: &str) -> Option<String> {
-    let mut in_application = false;
-    for raw_line in contents.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_application = line == "[Application]";
-            continue;
-        }
-        if !in_application {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            if k.trim() == "name" {
-                let id = v.trim();
-                if is_valid_flatpak_app_id(id) {
-                    return Some(id.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
-fn is_valid_flatpak_app_id(id: &str) -> bool {
-    !id.is_empty()
-        && !id.starts_with('-')
-        && !id.starts_with('.')
-        && !id.ends_with('.')
-        && !id.contains("..")
-        && id.contains('.')
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-}
-
-/// Return the Flatpak application ID when running inside a Flatpak sandbox, or `None` otherwise.
-pub(crate) fn flatpak_app_id() -> Option<String> {
-    if !Path::new("/.flatpak-info").exists() {
-        return None;
-    }
-    // Prefer the read-only kernel-mounted `/.flatpak-info` over the mutable `FLATPAK_ID` env var.
-    if let Some(id) = fs::read_to_string("/.flatpak-info")
-        .ok()
-        .and_then(|contents| parse_flatpak_info_app_id(&contents))
-    {
-        return Some(id);
-    }
-    std::env::var("FLATPAK_ID")
-        .ok()
-        .map(|id| id.trim().to_string())
-        .filter(|id| is_valid_flatpak_app_id(id))
-}
-
-fn pty_tunnel_socket_path_with(
-    runtime_dir: &Path,
-    flatpak_id: Option<&str>,
-    session_key: &str,
-) -> Result<PathBuf> {
-    let dir = oriel_runtime_dir_with(runtime_dir, flatpak_id)?;
+fn pty_tunnel_socket_path_with(runtime_dir: &Path, session_key: &str) -> Result<PathBuf> {
+    let dir = oriel_runtime_dir_with(runtime_dir)?;
 
     let mut sanitized: String = session_key
         .chars()
@@ -207,44 +147,26 @@ fn pty_tunnel_socket_path_with(
     Ok(dir.join(format!("pty-{sanitized}.sock")))
 }
 
-fn oriel_runtime_dir_with(runtime_dir: &Path, flatpak_id: Option<&str>) -> Result<PathBuf> {
+fn oriel_runtime_dir_with(runtime_dir: &Path) -> Result<PathBuf> {
     verify_private_dir(runtime_dir)?;
-
-    let dir = match flatpak_id {
-        Some(app_id) => {
-            if !is_valid_flatpak_app_id(app_id) {
-                bail!("invalid Flatpak application ID '{app_id}'");
-            }
-            // Flatpak bind-mounts `$XDG_RUNTIME_DIR/app/$FLATPAK_ID` from the host at the
-            // exact same path across all instances of the app AND on the host itself, whereas
-            // `$XDG_RUNTIME_DIR` itself is a private per-sandbox tmpfs.
-            let app_dir = runtime_dir.join("app").join(app_id);
-            ensure_private_dir(&app_dir)?;
-            app_dir.join("oriel")
-        }
-        None => runtime_dir.join("oriel"),
-    };
+    let dir = runtime_dir.join("oriel");
     ensure_private_dir(&dir)?;
     Ok(dir)
 }
 
-/// This client's private `0700` runtime directory: `$XDG_RUNTIME_DIR/oriel`, or
-/// `$XDG_RUNTIME_DIR/app/$FLATPAK_ID/oriel` inside Flatpak (the same path on the host).
+/// This client's private `0700` runtime directory: `$XDG_RUNTIME_DIR/oriel`.
 pub fn oriel_runtime_dir() -> Result<PathBuf> {
     let raw = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
-    oriel_runtime_dir_with(Path::new(&raw), flatpak_app_id().as_deref())
+    oriel_runtime_dir_with(Path::new(&raw))
 }
 
 /// Compute the local `0600` Unix tunnel socket path for a connected host session
-/// under `$XDG_RUNTIME_DIR/oriel/pty-<sanitized>.sock` (or
-/// `$XDG_RUNTIME_DIR/app/$FLATPAK_ID/oriel/pty-<sanitized>.sock` inside Flatpak,
-/// with no `/tmp` fallback).
+/// under `$XDG_RUNTIME_DIR/oriel/pty-<sanitized>.sock` (with no `/tmp` fallback).
 pub fn pty_tunnel_socket_path(session_key: &str) -> Result<PathBuf> {
     let raw = std::env::var_os("XDG_RUNTIME_DIR")
         .context("XDG_RUNTIME_DIR is not set; cannot create private PTY tunnel socket")?;
     let base = PathBuf::from(&raw);
-    let fp_id = flatpak_app_id();
-    pty_tunnel_socket_path_with(&base, fp_id.as_deref(), session_key)
+    pty_tunnel_socket_path_with(&base, session_key)
 }
 
 enum BridgeOutcome {
@@ -865,8 +787,7 @@ fn write_private_file_atomic(path: &Path, contents: &[u8]) -> Result<()> {
 }
 
 /// Konsole's default tab title (`%d : %n`) describes the *local* foreground process, which
-/// for a remote PTY is `oriel-client` (or `flatpak`/`bwrap` in the Flatpak build). Show the
-/// title the remote shell sets via OSC 0/2 instead.
+/// for a remote PTY is `oriel-client`. Show the title the remote shell sets via OSC 0/2 instead.
 const KONSOLE_TITLE_FORMAT: &str = "%w";
 
 /// `-p` overrides for Konsole launches that do not use the Oriel profile overlay.
@@ -882,21 +803,14 @@ fn konsole_title_property_args() -> [String; 4] {
 fn prepare_konsole_remote_profile(
     cmd_prefix: &[String],
     socket_path: &Path,
-    flatpak: bool,
 ) -> Result<KonsoleProfileOverlay> {
-    prepare_konsole_remote_profile_with_env(
-        cmd_prefix,
-        socket_path,
-        &XdgEnv::from_process(),
-        flatpak,
-    )
+    prepare_konsole_remote_profile_with_env(cmd_prefix, socket_path, &XdgEnv::from_process())
 }
 
 fn prepare_konsole_remote_profile_with_env(
     cmd_prefix: &[String],
     socket_path: &Path,
     env: &XdgEnv,
-    flatpak: bool,
 ) -> Result<KonsoleProfileOverlay> {
     let parent_dir = socket_path
         .parent()
@@ -917,24 +831,10 @@ fn prepare_konsole_remote_profile_with_env(
         ensure_private_dir(dir)?;
     }
 
-    // Inside Flatpak, XDG_CONFIG_HOME/XDG_DATA_HOME/XDG_*_DIRS point to sandbox-private
-    // paths (`~/.var/app/<id>/...`, `/app/share`). Use the host user's standard XDG
-    // directories so host Konsole inherits their themes and profiles instead.
-    let (orig_config_home, orig_data_home, existing_config_dirs, existing_data_dirs) = if flatpak {
-        (
-            env.home.as_ref().map(|h| h.join(".config")),
-            env.home.as_ref().map(|h| h.join(".local").join("share")),
-            None,
-            None,
-        )
-    } else {
-        (
-            env.effective_config_home(),
-            env.effective_data_home(),
-            env.config_dirs.as_ref(),
-            env.data_dirs.as_ref(),
-        )
-    };
+    let orig_config_home = env.effective_config_home();
+    let orig_data_home = env.effective_data_home();
+    let existing_config_dirs = env.config_dirs.as_ref();
+    let existing_data_dirs = env.data_dirs.as_ref();
 
     let parent_profile = orig_config_home
         .as_deref()
@@ -963,24 +863,10 @@ fn prepare_konsole_remote_profile_with_env(
         existing_config_dirs,
         "/etc/xdg",
     );
-    // The sandbox's XDG_DATA_DIRS is useless on the host, and the profile's `flatpak run`
-    // inherits this value: without Flatpak's export dirs the host `flatpak` CLI prints a
-    // "directories are not in the search path set by XDG_DATA_DIRS" warning into the PTY.
-    let flatpak_data_dirs_fallback = env.home.as_ref().map(|h| {
-        format!(
-            "{}:/var/lib/flatpak/exports/share:/usr/local/share:/usr/share",
-            h.join(".local/share/flatpak/exports/share").display()
-        )
-    });
-    let data_dirs_fallback = match (flatpak, flatpak_data_dirs_fallback.as_deref()) {
-        (true, Some(dirs)) => dirs,
-        (true, None) => "/var/lib/flatpak/exports/share:/usr/local/share:/usr/share",
-        (false, _) => "/usr/local/share:/usr/share",
-    };
     let data_dirs = join_xdg_dirs(
         orig_data_home.as_deref(),
         existing_data_dirs,
-        data_dirs_fallback,
+        "/usr/local/share:/usr/share",
     );
 
     Ok(KonsoleProfileOverlay {
@@ -1073,86 +959,8 @@ fn resolve_terminal_candidates(
     }
 }
 
-/// Probe which candidate terminal executables exist on the host via `flatpak-spawn --host`
-/// in a single batched invocation with a bounded timeout, preserving candidate priority order.
-fn host_existing_executables(candidates: &[String]) -> Vec<String> {
-    if candidates.is_empty() {
-        return Vec::new();
-    }
-    let mut child = match Command::new("flatpak-spawn")
-        .arg("--host")
-        .arg("--")
-        .args([
-            "sh",
-            "-c",
-            "for t in \"$@\"; do command -v -- \"$t\" >/dev/null 2>&1 && printf '%s\\n' \"$t\"; done",
-            "_",
-        ])
-        .args(candidates)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(err) => {
-            tracing::warn!(error = %err, "failed to invoke flatpak-spawn --host for terminal probe");
-            return Vec::new();
-        }
-    };
-
-    let Some(mut stdout_pipe) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Vec::new();
-    };
-    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
-    std::thread::spawn(move || {
-        let mut buf = String::new();
-        let _ = stdout_pipe.read_to_string(&mut buf);
-        let _ = tx.send(buf);
-    });
-
-    let stdout = match rx.recv_timeout(Duration::from_secs(3)) {
-        Ok(out) => out,
-        Err(_) => {
-            tracing::warn!("flatpak-spawn --host terminal probe timed out");
-            let _ = child.kill();
-            let _ = child.wait();
-            return Vec::new();
-        }
-    };
-
-    match child.wait() {
-        Ok(status) if status.success() => {
-            let found: std::collections::HashSet<&str> = stdout.lines().collect();
-            candidates
-                .iter()
-                .filter(|c| found.contains(c.as_str()))
-                .cloned()
-                .collect()
-        }
-        Ok(status) => {
-            tracing::warn!(%status, "flatpak-spawn --host terminal probe failed");
-            Vec::new()
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, "failed to wait for flatpak-spawn --host terminal probe");
-            Vec::new()
-        }
-    }
-}
-
 /// Build the argv prefix used by a local terminal emulator to invoke `oriel-client`.
-fn client_attach_prefix(flatpak_id: Option<&str>) -> Result<Vec<String>> {
-    if let Some(app_id) = flatpak_id {
-        return Ok(vec![
-            "flatpak".to_string(),
-            "run".to_string(),
-            "--command=oriel-client".to_string(),
-            app_id.to_string(),
-        ]);
-    }
+fn client_attach_prefix() -> Result<Vec<String>> {
     let exe = std::env::current_exe().context("failed to locate oriel-client binary")?;
     let exe_str = exe
         .to_str()
@@ -1163,38 +971,10 @@ fn client_attach_prefix(flatpak_id: Option<&str>) -> Result<Vec<String>> {
 /// Return installed local terminal emulators in priority order (index 0 is the default).
 #[cfg(any(feature = "gtk4", test))]
 pub fn available_local_terminals() -> Vec<String> {
-    let candidates = terminal_candidates();
-    if flatpak_app_id().is_some() {
-        host_existing_executables(&candidates)
-    } else {
-        candidates
-            .into_iter()
-            .filter(|term| executable_exists(term))
-            .collect()
-    }
-}
-
-/// Wrap the `flatpak run` attach prefix for Konsole's profile overlay so the overridden
-/// `XDG_DATA_HOME` (pointing at our temporary overlay dir) does not prevent `flatpak run`
-/// from finding `--user` installations under `~/.local/share/flatpak`.
-///
-/// `XDG_DATA_DIRS` is deliberately kept: the overlay's value includes Flatpak's export
-/// dirs, whereas unsetting it makes `flatpak` warn that they are missing from the path.
-fn konsole_overlay_attach_prefix(attach_prefix: &[String], is_flatpak: bool) -> Vec<String> {
-    if !is_flatpak {
-        return attach_prefix.to_vec();
-    }
-    let mut wrapped = vec![
-        "env".to_string(),
-        "-u".to_string(),
-        "XDG_CONFIG_HOME".to_string(),
-        "-u".to_string(),
-        "XDG_CONFIG_DIRS".to_string(),
-        "-u".to_string(),
-        "XDG_DATA_HOME".to_string(),
-    ];
-    wrapped.extend(attach_prefix.iter().cloned());
-    wrapped
+    terminal_candidates()
+        .into_iter()
+        .filter(|term| executable_exists(term))
+        .collect()
 }
 
 fn resolve_konsole_binary(terminal_env: Option<&str>) -> String {
@@ -1208,25 +988,13 @@ fn spawn_terminal_command(
     term: &str,
     term_args: &[String],
     env_overrides: &[(String, String)],
-    is_flatpak: bool,
 ) -> std::io::Result<std::process::Child> {
-    let mut proc = if is_flatpak {
-        let mut cmd = Command::new("flatpak-spawn");
-        cmd.arg("--host");
-        for (k, v) in env_overrides {
-            cmd.arg(format!("--env={k}={v}"));
-        }
-        cmd.arg("--").arg(term).args(term_args);
-        cmd
-    } else {
-        let mut cmd = Command::new(term);
-        for (k, v) in env_overrides {
-            cmd.env(k, v);
-        }
-        cmd.args(term_args);
-        cmd
-    };
-    proc.spawn()
+    let mut cmd = Command::new(term);
+    for (k, v) in env_overrides {
+        cmd.env(k, v);
+    }
+    cmd.args(term_args);
+    cmd.spawn()
 }
 
 /// Spawn a single Konsole window with one tab for each detached `pty_id` in chronological
@@ -1240,16 +1008,9 @@ pub fn spawn_konsole_pty_tabs(socket_path: &Path, pty_ids: &[u64]) -> Result<std
     sorted_ids.sort_unstable();
     sorted_ids.dedup();
 
-    let fp_id = flatpak_app_id();
-    let is_flatpak = fp_id.is_some();
     let env_term = std::env::var("TERMINAL").ok();
     let konsole_bin = resolve_konsole_binary(env_term.as_deref());
-    let konsole_found = if is_flatpak {
-        !host_existing_executables(std::slice::from_ref(&konsole_bin)).is_empty()
-    } else {
-        executable_exists(&konsole_bin)
-    };
-    if !konsole_found {
+    if !executable_exists(&konsole_bin) {
         bail!("terminal emulator 'konsole' not found");
     }
 
@@ -1263,13 +1024,12 @@ pub fn spawn_konsole_pty_tabs(socket_path: &Path, pty_ids: &[u64]) -> Result<std
     }
 
     let (&last_id, leading_ids) = sorted_ids.split_last().expect("sorted_ids is non-empty");
-    let attach_prefix = client_attach_prefix(fp_id.as_deref())?;
-    let konsole_prefix = konsole_overlay_attach_prefix(&attach_prefix, is_flatpak);
+    let attach_prefix = client_attach_prefix()?;
 
     let mut env_overrides: Vec<(String, String)> = Vec::new();
     let mut term_args: Vec<String> = vec!["--separate".to_string()];
 
-    match prepare_konsole_remote_profile(&konsole_prefix, socket_path, is_flatpak) {
+    match prepare_konsole_remote_profile(&attach_prefix, socket_path) {
         Ok(overlay) => {
             // Konsole creates the tabs from `--tabs-from-file` first and then appends an
             // extra tab using `--profile` (or `DefaultProfile`). Put the leading detached
@@ -1277,7 +1037,7 @@ pub fn spawn_konsole_pty_tabs(socket_path: &Path, pty_ids: &[u64]) -> Result<std
             // open in exact chronological order without spawning an extra shell, while
             // keeping `DefaultProfile=Oriel.profile` for New Tab.
             let last_cmd =
-                format_konsole_command_for_pty(&konsole_prefix, socket_path, Some(last_id))?;
+                format_konsole_command_for_pty(&attach_prefix, socket_path, Some(last_id))?;
             let last_profile_contents = format!(
                 "[General]\nCommand={last_cmd}\nName=OrielReattachLast\nParent={}\n\
                  LocalTabTitleFormat={KONSOLE_TITLE_FORMAT}\nRemoteTabTitleFormat={KONSOLE_TITLE_FORMAT}\n",
@@ -1292,7 +1052,7 @@ pub fn spawn_konsole_pty_tabs(socket_path: &Path, pty_ids: &[u64]) -> Result<std
             )?;
 
             let tabs_contents =
-                format_konsole_tabs_file(&konsole_prefix, socket_path, leading_ids, Some("Oriel"))?;
+                format_konsole_tabs_file(&attach_prefix, socket_path, leading_ids, Some("Oriel"))?;
             let tabs_path = overlay.overlay_root.join("reattach-tabs.txt");
             write_private_file_atomic(&tabs_path, tabs_contents.as_bytes())?;
 
@@ -1344,7 +1104,7 @@ pub fn spawn_konsole_pty_tabs(socket_path: &Path, pty_ids: &[u64]) -> Result<std
         }
     }
 
-    spawn_terminal_command(&konsole_bin, &term_args, &env_overrides, is_flatpak)
+    spawn_terminal_command(&konsole_bin, &term_args, &env_overrides)
         .map_err(|err| anyhow::anyhow!("failed to launch terminal emulator '{konsole_bin}': {err}"))
 }
 
@@ -1354,19 +1114,13 @@ fn spawn_local_terminal_with_args(
     initial_mode: InitialTabMode,
     preferred_terminal: Option<&str>,
 ) -> Result<std::process::Child> {
-    let fp_id = flatpak_app_id();
-    let is_flatpak = fp_id.is_some();
-    let attach_prefix = client_attach_prefix(fp_id.as_deref())?;
+    let attach_prefix = client_attach_prefix()?;
     let env_term = std::env::var("TERMINAL").ok();
     let all_candidates = resolve_terminal_candidates(preferred_terminal, env_term.as_deref())?;
-    let candidates = if is_flatpak {
-        host_existing_executables(&all_candidates)
-    } else {
-        all_candidates
-            .into_iter()
-            .filter(|term| executable_exists(term))
-            .collect()
-    };
+    let candidates: Vec<String> = all_candidates
+        .into_iter()
+        .filter(|term| executable_exists(term))
+        .collect();
     let mut last_err: Option<(String, std::io::Error)> = None;
 
     for term in candidates {
@@ -1379,8 +1133,7 @@ fn spawn_local_terminal_with_args(
                     // Scope XDG_CONFIG_HOME / XDG_DATA_HOME to this `--separate` Konsole
                     // instance so New Tab defaults to a remote PTY while `pty-attach` talks
                     // only over `--socket` and never leaks these vars to the remote shell.
-                    let konsole_prefix = konsole_overlay_attach_prefix(&attach_prefix, is_flatpak);
-                    match prepare_konsole_remote_profile(&konsole_prefix, sock, is_flatpak) {
+                    match prepare_konsole_remote_profile(&attach_prefix, sock) {
                         Ok(overlay) => {
                             env_overrides.push((
                                 "XDG_CONFIG_HOME".to_string(),
@@ -1398,7 +1151,7 @@ fn spawn_local_terminal_with_args(
                             term_args.push("Oriel".to_string());
                             if initial_mode == InitialTabMode::CustomCommand {
                                 term_args.push("-e".to_string());
-                                term_args.extend(konsole_prefix.iter().cloned());
+                                term_args.extend(attach_prefix.iter().cloned());
                                 term_args.extend(attach_args.iter().cloned());
                             }
                         }
@@ -1438,7 +1191,7 @@ fn spawn_local_terminal_with_args(
             }
         }
 
-        match spawn_terminal_command(&term, &term_args, &env_overrides, is_flatpak) {
+        match spawn_terminal_command(&term, &term_args, &env_overrides) {
             Ok(child) => return Ok(child),
             Err(err) => last_err = Some((term, err)),
         }
@@ -1577,7 +1330,7 @@ mod tests {
         let sock = dir.join("pty-test.sock");
         let exe = vec!["/usr/local/bin/oriel-client".to_string()];
 
-        let overlay = prepare_konsole_remote_profile_with_env(&exe, &sock, &env, false).unwrap();
+        let overlay = prepare_konsole_remote_profile_with_env(&exe, &sock, &env).unwrap();
         assert_eq!(
             overlay.config_dirs,
             format!("{}:/etc/xdg", fake_cfg.display())
@@ -1683,95 +1436,13 @@ mod tests {
     }
 
     #[test]
-    fn parse_flatpak_info_app_id_reads_application_name_and_validates() {
-        let sample = "\
-[Application]
-name=dev.knoll.Oriel
-runtime=runtime/org.gnome.Platform/x86_64/51
-
-[Instance]
-name=other
-";
-        assert_eq!(
-            parse_flatpak_info_app_id(sample).as_deref(),
-            Some("dev.knoll.Oriel")
-        );
-        assert_eq!(
-            parse_flatpak_info_app_id("[Application]\nname=../evil\n"),
-            None
-        );
-        assert_eq!(
-            parse_flatpak_info_app_id("[Instance]\nname=dev.knoll.Oriel\n"),
-            None
-        );
-        assert!(is_valid_flatpak_app_id("dev.knoll.Oriel"));
-        assert!(!is_valid_flatpak_app_id("."));
-        assert!(!is_valid_flatpak_app_id(".."));
-        assert!(!is_valid_flatpak_app_id("--flag"));
-        assert!(!is_valid_flatpak_app_id("no_dot_id"));
-        assert!(!is_valid_flatpak_app_id(".leading.dot"));
-        assert!(!is_valid_flatpak_app_id("trailing.dot."));
-    }
-
-    #[test]
-    fn pty_tunnel_socket_path_uses_shared_flatpak_app_dir() {
-        let dir = std::env::temp_dir().join(format!("oriel-fp-sock-test-{}", std::process::id()));
+    fn pty_tunnel_socket_path_uses_private_runtime_oriel_dir() {
+        let dir = std::env::temp_dir().join(format!("oriel-sock-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         ensure_private_dir(&dir).unwrap();
 
-        let native = pty_tunnel_socket_path_with(&dir, None, "user@host").unwrap();
-        assert_eq!(native, dir.join("oriel/pty-user_host.sock"));
-
-        let fp = pty_tunnel_socket_path_with(&dir, Some("dev.knoll.Oriel"), "user@host").unwrap();
-        assert_eq!(fp, dir.join("app/dev.knoll.Oriel/oriel/pty-user_host.sock"));
-
-        assert!(pty_tunnel_socket_path_with(&dir, Some("../bad"), "user@host").is_err());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn flatpak_konsole_profile_uses_flatpak_run_and_host_xdg_dirs() {
-        let dir =
-            std::env::temp_dir().join(format!("oriel-fp-konsole-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        ensure_private_dir(&dir).unwrap();
-
-        let env = XdgEnv {
-            home: Some(PathBuf::from("/home/alice")),
-            config_home: Some(PathBuf::from("/home/alice/.var/app/dev.knoll.Oriel/config")),
-            config_dirs: Some(OsString::from("/app/etc/xdg:/etc/xdg")),
-            data_home: Some(PathBuf::from("/home/alice/.var/app/dev.knoll.Oriel/data")),
-            data_dirs: Some(OsString::from("/app/share:/usr/share")),
-        };
-
-        let sock = dir.join("pty-host.sock");
-        let prefix = client_attach_prefix(Some("dev.knoll.Oriel")).unwrap();
-        assert_eq!(
-            prefix,
-            vec![
-                "flatpak",
-                "run",
-                "--command=oriel-client",
-                "dev.knoll.Oriel"
-            ]
-        );
-
-        let konsole_prefix = konsole_overlay_attach_prefix(&prefix, true);
-        let overlay =
-            prepare_konsole_remote_profile_with_env(&konsole_prefix, &sock, &env, true).unwrap();
-        assert_eq!(overlay.config_dirs, "/home/alice/.config:/etc/xdg");
-        assert_eq!(
-            overlay.data_dirs,
-            "/home/alice/.local/share:/home/alice/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:/usr/local/share:/usr/share"
-        );
-
-        let profile =
-            fs::read_to_string(overlay.data_home.join("konsole").join("Oriel.profile")).unwrap();
-        assert!(profile.contains(&format!(
-            "Command=env -u XDG_CONFIG_HOME -u XDG_CONFIG_DIRS -u XDG_DATA_HOME flatpak run --command=oriel-client dev.knoll.Oriel pty-attach --socket {}",
-            sock.display()
-        )));
-
+        let sock = pty_tunnel_socket_path_with(&dir, "user@host").unwrap();
+        assert_eq!(sock, dir.join("oriel/pty-user_host.sock"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1791,16 +1462,6 @@ name=other
         assert_eq!(
             format_konsole_tabs_file(&spaced_prefix, quoted_sock, &[1], None).unwrap(),
             "command: '/tmp/my app/oriel-client' pty-attach --socket '/run/user/1000/a'\\''b.sock' --pty-id 1\n"
-        );
-
-        // Flatpak overlay prefix works as expected.
-        let fp_prefix = konsole_overlay_attach_prefix(
-            &client_attach_prefix(Some("dev.knoll.Oriel")).unwrap(),
-            true,
-        );
-        assert_eq!(
-            format_konsole_tabs_file(&fp_prefix, sock, &[5], Some("Oriel")).unwrap(),
-            "profile: Oriel;; command: env -u XDG_CONFIG_HOME -u XDG_CONFIG_DIRS -u XDG_DATA_HOME flatpak run --command=oriel-client dev.knoll.Oriel pty-attach --socket /run/user/1000/oriel/pty-a.sock --pty-id 5\n"
         );
 
         // Validation: empty pty_ids, empty prefix, `;;` delimiter, or control chars fail.

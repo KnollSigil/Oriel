@@ -1900,7 +1900,7 @@ fn spawn_settings_monitor() -> Option<(tokio::process::Child, bool)> {
 
     // `kill_on_drop` only helps when the `Child` is dropped. A client that is killed or
     // crashes drops nothing, and the monitor runs on forever: hundreds of them piled up
-    // during testing, and inside the Flatpak sandbox each one also kept `bwrap` alive.
+    // during testing.
     // Have the kernel kill it when the client goes. The death signal follows the spawning
     // thread, a tokio worker here, which lives until the process exits; it survives the
     // `stdbuf` exec.

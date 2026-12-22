@@ -555,8 +555,8 @@ impl ReadState {
 /// thread can end before its request does (readahead, short-lived worker threads), and
 /// only its process ending says the reader is gone.
 fn requester(tid: u32) -> Option<(u32, u32)> {
-    if tid == 0 || !pids_resolvable() {
-        // Not a process's request, or one we cannot look up.
+    if tid == 0 {
+        // Not a process's request.
         return None;
     }
     let status = std::fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
@@ -587,16 +587,6 @@ async fn being_killed(requester: Option<(u32, u32)>) {
             return;
         }
     }
-}
-
-/// Whether the pids FUSE reports are ours to look up in `/proc`. In a Flatpak sandbox the
-/// mount is made by the host's fusermount3 (see `packaging/flatpak/fusermount3-wrapper.sh`),
-/// so FUSE reports host pids, which the sandbox's `/proc` does not show (or shows as other
-/// processes).
-fn pids_resolvable() -> bool {
-    static RESOLVABLE: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| !Path::new("/.flatpak-info").exists());
-    *RESOLVABLE
 }
 
 #[derive(Debug, PartialEq, Eq)]

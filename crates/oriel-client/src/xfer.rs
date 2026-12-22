@@ -1,7 +1,6 @@
 //! Client side of streamed clipboard file transfer (see `oriel_proto::xfer`).
 
-use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,7 +15,7 @@ use wayland_client::protocol::wl_data_offer::WlDataOffer;
 pub static OWNER: LazyLock<Arc<XferOwner>> = LazyLock::new(|| Arc::new(XferOwner::new()));
 
 /// Prefix of this client's transfer mount directories in its runtime dir. Each process
-/// mounts its own (random suffix: PIDs repeat across Flatpak sandboxes).
+/// mounts its own with a random suffix.
 const MOUNT_PREFIX: &str = "xfer-";
 
 /// Runtime for FUSE request handling. It is the process's own, so the mount keeps working
@@ -376,98 +375,9 @@ pub fn spawn_stream_acceptor(
     })
 }
 
-/// Host directories the Flatpak manifest's `--filesystem=host:ro` shows at the same path
-/// inside the sandbox. Other host paths (`/usr`, `/etc`, `/tmp`, ...) are hidden or replaced
-/// by the sandbox's own, so a `file://` URI naming them must not be read here.
-const SANDBOX_SHARED_HOST_DIRS: &[&str] = &[
-    "/home",
-    "/var/home",
-    "/media",
-    "/run/media",
-    "/mnt",
-    "/opt",
-    "/srv",
-    "/afs",
-];
-
-/// Whether host path `path` names the same file inside this process. Always true outside
-/// Flatpak.
-fn host_path_visible(path: &Path, in_flatpak: bool) -> bool {
-    if !in_flatpak {
-        return true;
-    }
-    // Lexical check: `..` could climb out of a shared directory.
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return false;
-    }
-    SANDBOX_SHARED_HOST_DIRS
-        .iter()
-        .any(|dir| path.starts_with(dir))
-}
-
-/// The paths of a `text/uri-list` selection from a host app that this process can read
-/// (in Flatpak, those under [`SANDBOX_SHARED_HOST_DIRS`] or Oriel's own runtime dir, where
-/// every Oriel client mounts the files its servers offer: a copy in one remote session
-/// pasted into another). `None` when there are none.
-pub fn visible_host_paths(paths: Vec<PathBuf>) -> Option<Vec<PathBuf>> {
-    let in_flatpak = crate::pty::flatpak_app_id().is_some();
-    let own_dir = crate::pty::oriel_runtime_dir().ok();
-    let visible: Vec<PathBuf> = paths
-        .into_iter()
-        .filter(|p| {
-            host_path_visible(p, in_flatpak)
-                || own_dir.as_deref().is_some_and(|dir| {
-                    !p.components().any(|c| matches!(c, Component::ParentDir)) && p.starts_with(dir)
-                })
-        })
-        .collect();
-    (!visible.is_empty()).then_some(visible)
-}
-
-/// Resolve an `org.freedesktop.portal.FileTransfer` key from a drag or clipboard offer
-/// into paths this sandboxed process can read.
-pub fn retrieve_portal_files(key: &str) -> Option<Vec<PathBuf>> {
-    let key = key.trim_matches(|c: char| c == '\0' || c.is_whitespace());
-    if key.is_empty() {
-        return None;
-    }
-    let result = (|| -> zbus::Result<Vec<String>> {
-        let conn = zbus::blocking::Connection::session()?;
-        let proxy = zbus::blocking::Proxy::new(
-            &conn,
-            "org.freedesktop.portal.Documents",
-            "/org/freedesktop/portal/documents",
-            "org.freedesktop.portal.FileTransfer",
-        )?;
-        let options: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
-        proxy.call("RetrieveFiles", &(key, options))
-    })();
-    match result {
-        Ok(files) if !files.is_empty() => Some(files.into_iter().map(PathBuf::from).collect()),
-        Ok(_) => None,
-        Err(err) => {
-            warn!(error = %err, "FileTransfer portal RetrieveFiles failed");
-            None
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn host_paths_visible_in_flatpak_only_under_shared_dirs() {
-        let visible = |p: &str| host_path_visible(Path::new(p), true);
-        assert!(visible("/home/u/file.txt"));
-        assert!(visible("/run/media/u/usb/a"));
-        assert!(visible("/mnt/data"));
-        assert!(!visible("/homework/a"));
-        assert!(!visible("/tmp/a"));
-        assert!(!visible("/usr/share/a"));
-        assert!(!visible("/home/../etc/passwd"));
-        assert!(host_path_visible(Path::new("/tmp/a"), false));
-    }
 
     #[test]
     fn unregister_live_sources_releases_wayland_socket_for_closed_session() {

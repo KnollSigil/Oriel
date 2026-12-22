@@ -31,8 +31,7 @@ use crate::search::{self, MatchTier, SearchIndexEntry};
 use crate::session::{Changes, ConnStatus, HostEditError, SessionEvents, SessionManager};
 use crate::symbolic_icon::SymbolicIcon;
 
-/// Must match the Flatpak app ID: the sandbox only lets the app own D-Bus names under it,
-/// and compositors match the Wayland app ID to the installed `.desktop` file.
+/// Application ID matching the installed `.desktop` file and D-Bus name.
 const APP_ID: &str = "dev.knoll.Oriel";
 /// Labels for [`RenderScaleCap::to_index`] / [`RenderScaleCap::from_index`].
 const SCALE_CAP_LABELS: [&str; 4] = ["Uncapped", "2.0x", "1.5x", "1.0x"];
@@ -81,8 +80,8 @@ const FALLBACK_ICON_THEME: &str = "Adwaita";
 /// Uses Adwaita whenever the configured icon theme isn't installed, now and on every change.
 ///
 /// GTK4 doesn't fall back to Adwaita, so a missing theme leaves only hicolor and GTK's few
-/// built-in icons. This happens in a Flatpak when the settings portal doesn't provide
-/// `icon-theme`: GTK then uses its hardcoded default "gnome", which nothing ships anymore.
+/// built-in icons. This happens when the settings portal doesn't provide `icon-theme`:
+/// GTK then uses its hardcoded default "gnome", which nothing ships anymore.
 ///
 /// The display's own `IconTheme` can't be pinned, so this sets `gtk-icon-theme-name`. An
 /// app-set value shadows the session's, so the configured theme is read from the display
