@@ -3,5 +3,3 @@
 *.pem
 *.key
 /build/
-/packaging/flatpak/.generated-*.yml
-/packaging/flatpak/cargo-sources.json

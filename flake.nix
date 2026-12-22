@@ -142,11 +142,11 @@
             doCheck = !isCross;
 
             postInstall = ''
-              install -Dm644 ${./packaging/flatpak/dev.knoll.Oriel.desktop} \
+              install -Dm644 ${./packaging/dev.knoll.Oriel.desktop} \
                 $out/share/applications/dev.knoll.Oriel.desktop
-              install -Dm644 ${./packaging/flatpak/dev.knoll.Oriel.metainfo.xml} \
+              install -Dm644 ${./packaging/dev.knoll.Oriel.metainfo.xml} \
                 $out/share/metainfo/dev.knoll.Oriel.metainfo.xml
-              install -Dm644 ${./packaging/flatpak/dev.knoll.Oriel.svg} \
+              install -Dm644 ${./packaging/dev.knoll.Oriel.svg} \
                 $out/share/icons/hicolor/scalable/apps/dev.knoll.Oriel.svg
             '';
 
