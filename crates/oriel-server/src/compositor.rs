@@ -2351,8 +2351,7 @@ impl AppState {
             } else if let Some(xw) = self.x11_windows.get(&window_id) {
                 self.last_focused_x11_window_id = Some(window_id);
                 let x11_surf = xw.surface.clone();
-                let has_child_popup =
-                    self.x11_popups.values().any(|p| p.parent_id == window_id);
+                let has_child_popup = self.x11_popups.values().any(|p| p.parent_id == window_id);
                 let target = KeyboardFocusTarget::X11(x11_surf.clone());
                 if keyboard.current_focus().as_ref() != Some(&target) {
                     keyboard.set_focus(self, Some(target), serial);
@@ -2408,7 +2407,13 @@ impl AppState {
         })
     }
 
-    fn emit_raw_pointer_button(&mut self, serial: Serial, time_ms: u32, button: u32, pressed: bool) {
+    fn emit_raw_pointer_button(
+        &mut self,
+        serial: Serial,
+        time_ms: u32,
+        button: u32,
+        pressed: bool,
+    ) {
         if let Some(pointer) = self.seat.get_pointer() {
             let state = if pressed {
                 smithay::backend::input::ButtonState::Pressed
@@ -2715,9 +2720,7 @@ impl AppState {
                 usb_id,
                 path,
             } => self.handle_tablet_added(tablet_id, name, usb_id, path),
-            CompositorCommand::TabletRemoved { tablet_id } => {
-                self.handle_tablet_removed(tablet_id)
-            }
+            CompositorCommand::TabletRemoved { tablet_id } => self.handle_tablet_removed(tablet_id),
             CompositorCommand::TabletToolAdded {
                 tool_id,
                 tool_type,
@@ -4321,9 +4324,8 @@ impl AppState {
             true
         } else {
             match dmabuf.generate_blocker(Interest::READ) {
-                Ok((_blocker, source)) => match self.loop_handle.insert_source(
-                    source,
-                    move |_, _, state| {
+                Ok((_blocker, source)) => {
+                    match self.loop_handle.insert_source(source, move |_, _, state| {
                         if let Some(ctx) = waiting_ctx.take() {
                             if let Some(job) = state.readback_jobs.get_mut(&ctx.id) {
                                 job.source_token = None;
@@ -4331,16 +4333,16 @@ impl AppState {
                             state.run_readback(ctx);
                         }
                         Ok(())
-                    },
-                ) {
-                    Ok(token) => {
-                        if let Some(job) = self.readback_jobs.get_mut(&id) {
-                            job.source_token = Some(token);
+                    }) {
+                        Ok(token) => {
+                            if let Some(job) = self.readback_jobs.get_mut(&id) {
+                                job.source_token = Some(token);
+                            }
+                            true
                         }
-                        true
+                        Err(_) => false,
                     }
-                    Err(_) => false,
-                },
+                }
                 // The client's rendering already finished.
                 Err(_) => false,
             }
@@ -6830,37 +6832,33 @@ impl AppState {
         }
     }
 
-    fn handle_tablet_tool_frame(
-        &mut self,
-        frame: TabletToolFrame,
-        serial: Serial,
-        time_ms: u32,
-    ) {
+    fn handle_tablet_tool_frame(&mut self, frame: TabletToolFrame, serial: Serial, time_ms: u32) {
         let tool_id = frame.tool_id;
-        let Some((handle, prev_tablet_id, prev_window_id, prev_pos, mut in_proximity, mut emulating_pointer)) =
-            self.tablet_tools.get(&tool_id).map(|t| {
-                (
-                    t.handle.clone(),
-                    t.active_tablet_id,
-                    t.current_window_id,
-                    t.last_pos,
-                    t.in_proximity,
-                    t.emulating_pointer,
-                )
-            })
+        let Some((
+            handle,
+            prev_tablet_id,
+            prev_window_id,
+            prev_pos,
+            mut in_proximity,
+            mut emulating_pointer,
+        )) = self.tablet_tools.get(&tool_id).map(|t| {
+            (
+                t.handle.clone(),
+                t.active_tablet_id,
+                t.current_window_id,
+                t.last_pos,
+                t.in_proximity,
+                t.emulating_pointer,
+            )
+        })
         else {
             return;
         };
 
         let time = InputTime::from_millis(time_ms);
-        let valid_motion = frame
-            .motion
-            .filter(|(x, y)| x.is_finite() && y.is_finite());
+        let valid_motion = frame.motion.filter(|(x, y)| x.is_finite() && y.is_finite());
 
-        let tablet_id = frame
-            .proximity_in
-            .map(|(tid, _)| tid)
-            .or(prev_tablet_id);
+        let tablet_id = frame.proximity_in.map(|(tid, _)| tid).or(prev_tablet_id);
         let window_id = frame
             .proximity_in
             .map(|(_, wid)| wid)
@@ -7056,7 +7054,8 @@ impl AppState {
         let mut axis_frame = has_axis.then_some(axis);
 
         let mut did_proximity_in = false;
-        if frame.proximity_in.is_some() || (!in_proximity && focus.is_some() && !frame.proximity_out)
+        if frame.proximity_in.is_some()
+            || (!in_proximity && focus.is_some() && !frame.proximity_out)
         {
             if in_proximity && frame.proximity_in.is_some() && prev_window_id != window_id {
                 handle.proximity_out(self, &ProximityOutEvent { serial, time });

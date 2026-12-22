@@ -74,6 +74,14 @@ use wayland_client::{
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
     Shape as CursorShape, WpCursorShapeDeviceV1,
 };
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1::{self, WpFractionalScaleManagerV1},
+    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+};
+use wayland_protocols::wp::primary_selection::zv1::client::{
+    zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
+    zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
+};
 use wayland_protocols::wp::tablet::zv2::client::{
     zwp_tablet_manager_v2::{self, ZwpTabletManagerV2},
     zwp_tablet_pad_group_v2::{self, ZwpTabletPadGroupV2},
@@ -83,14 +91,6 @@ use wayland_protocols::wp::tablet::zv2::client::{
     zwp_tablet_seat_v2::{self, ZwpTabletSeatV2},
     zwp_tablet_tool_v2::{self, ZwpTabletToolV2},
     zwp_tablet_v2::{self, ZwpTabletV2},
-};
-use wayland_protocols::wp::fractional_scale::v1::client::{
-    wp_fractional_scale_manager_v1::{self, WpFractionalScaleManagerV1},
-    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
-};
-use wayland_protocols::wp::primary_selection::zv1::client::{
-    zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
-    zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
 };
 use wayland_protocols::wp::viewporter::client::{
     wp_viewport::{self, WpViewport},
@@ -3553,10 +3553,13 @@ impl Dispatch2<ZwpTabletSeatV2, ClientApp> for () {
                 let tool_id = state.next_tool_id;
                 state.next_tool_id = state.next_tool_id.wrapping_add(1).max(1);
                 let proxy_id = id.id().protocol_id();
-                let cursor_shape_device = state
-                    .cursor_shape_manager
-                    .as_ref()
-                    .map(|mgr| mgr.inner().get_tablet_tool_v2(&id, qh, smithay_client_toolkit::globals::GlobalData));
+                let cursor_shape_device = state.cursor_shape_manager.as_ref().map(|mgr| {
+                    mgr.inner().get_tablet_tool_v2(
+                        &id,
+                        qh,
+                        smithay_client_toolkit::globals::GlobalData,
+                    )
+                });
                 state.tool_proxy_to_id.insert(proxy_id, tool_id);
                 state.tablet_tools.insert(
                     tool_id,
@@ -3991,9 +3994,7 @@ impl Dispatch2<ZwpTabletToolV2, ClientApp> for () {
                     frame.time_ms = time;
                     frame.window_id = frame.window_id.or(tool.current_window_id);
                     if tool.announced && !frame.is_empty() {
-                        let _ = state
-                            .ctrl_tx
-                            .send(ControlMessage::TabletToolFrame(frame));
+                        let _ = state.ctrl_tx.send(ControlMessage::TabletToolFrame(frame));
                     }
                 }
             }

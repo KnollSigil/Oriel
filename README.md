@@ -16,7 +16,7 @@ Rootless, low-latency remote GUI Linux application streamer with video and bidir
 [`flake.nix`](flake.nix) builds both `oriel-client` and `oriel-server` using `nixos-26.11`
 and `crane`, including native `x86_64-linux` / `aarch64-linux` outputs and `x86_64` → `aarch64`
 cross-compilation without QEMU. Once dependencies are cached in `/nix/store`, rebuilds run
-with `--offline`. Sources are scoped to `Cargo.toml`, `Cargo.lock`, `.cargo`, and `crates` so
+with `--offline`. Sources are scoped to `Cargo.toml`, `Cargo.lock`, and `crates` so
 edits to docs, scripts, or `workflows.toml` do not invalidate build hashes.
 
 ```bash

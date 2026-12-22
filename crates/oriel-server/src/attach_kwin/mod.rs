@@ -743,8 +743,7 @@ impl AttachState {
         }
         if was_tip && !had_left {
             let still_held = tablet_tools.iter().any(|(&tid, t)| {
-                tid != tool_id
-                    && (t.buttons.contains(&oriel_proto::TABLET_BTN_LEFT) || t.tip_down)
+                tid != tool_id && (t.buttons.contains(&oriel_proto::TABLET_BTN_LEFT) || t.tip_down)
             });
             if !still_held {
                 eis.pointer_button(oriel_proto::TABLET_BTN_LEFT, false);
@@ -764,7 +763,12 @@ impl AttachState {
             .filter_map(|(&tid, t)| (t.window_id == Some(win.window_id)).then_some(tid))
             .collect();
         for tid in matching_tools {
-            Self::release_kwin_tablet_tool_with_map(&mut self.eis, &mut self.tablet_tools, tid, false);
+            Self::release_kwin_tablet_tool_with_map(
+                &mut self.eis,
+                &mut self.tablet_tools,
+                tid,
+                false,
+            );
         }
         if win.streaming {
             self.capture.remove_stream(win.window_id);
@@ -901,8 +905,7 @@ impl AttachState {
                 self.ensure_window_active(window_id);
                 self.eis.pointer_scroll(dx, dy);
             }
-            CompositorCommand::TabletAdded { .. }
-            | CompositorCommand::TabletRemoved { .. } => {}
+            CompositorCommand::TabletAdded { .. } | CompositorCommand::TabletRemoved { .. } => {}
             CompositorCommand::TabletToolAdded { tool_id, .. } => {
                 if self.tablet_tools.contains_key(&tool_id) {
                     Self::release_kwin_tablet_tool_with_map(
@@ -956,7 +959,11 @@ impl AttachState {
                         break;
                     };
                     let Some(next_left) = self.tablet_tools.get_mut(&frame.tool_id).and_then(|t| {
-                        oriel_proto::apply_tablet_emulated_tip(&mut t.tip_down, &t.buttons, tip_down)
+                        oriel_proto::apply_tablet_emulated_tip(
+                            &mut t.tip_down,
+                            &t.buttons,
+                            tip_down,
+                        )
                     }) else {
                         break;
                     };
@@ -968,7 +975,8 @@ impl AttachState {
                             }
                         }
                     }
-                    if !self.any_other_tablet_tool_holds(frame.tool_id, oriel_proto::TABLET_BTN_LEFT)
+                    if !self
+                        .any_other_tablet_tool_holds(frame.tool_id, oriel_proto::TABLET_BTN_LEFT)
                     {
                         self.eis
                             .pointer_button(oriel_proto::TABLET_BTN_LEFT, next_left);

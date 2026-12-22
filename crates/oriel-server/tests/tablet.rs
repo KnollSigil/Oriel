@@ -288,7 +288,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for TabletTestClient {
                 ..
             } => {
                 let p = bs == wl_pointer::ButtonState::Pressed;
-                state.pointer_events.push(format!("button({button:#x},{p})"));
+                state
+                    .pointer_events
+                    .push(format!("button({button:#x},{p})"));
             }
             wl_pointer::Event::Leave { .. } => {
                 state.pointer_events.push("leave".into());
@@ -492,18 +494,19 @@ fn tablet_native_delivery_cursor_and_pointer_fallback() {
         start_compositor(Vec::new(), false, GpuMode::Disabled).unwrap();
     let sock_path = rt_dir.path().join(&handle.socket_name);
 
-    let drain_for =
-        |event_rx: &mut mpsc::UnboundedReceiver<CompositorEvent>, ms: u64| -> Vec<CompositorEvent> {
-            let deadline = Instant::now() + Duration::from_millis(ms);
-            let mut out = Vec::new();
-            while Instant::now() < deadline {
-                match event_rx.try_recv() {
-                    Ok(ev) => out.push(ev),
-                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
-                }
+    let drain_for = |event_rx: &mut mpsc::UnboundedReceiver<CompositorEvent>,
+                     ms: u64|
+     -> Vec<CompositorEvent> {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        let mut out = Vec::new();
+        while Instant::now() < deadline {
+            match event_rx.try_recv() {
+                Ok(ev) => out.push(ev),
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
             }
-            out
-        };
+        }
+        out
+    };
 
     fn roundtrip_until(
         queue: &mut wayland_client::EventQueue<TabletTestClient>,
@@ -540,13 +543,11 @@ fn tablet_native_delivery_cursor_and_pointer_fallback() {
             "server must advertise zwp_tablet_manager_v2"
         );
         let seat = client.seat.clone().unwrap();
-        client.tablet_seat = Some(
-            client
-                .tablet_mgr
-                .as_ref()
-                .unwrap()
-                .get_tablet_seat(&seat, &qh, ()),
-        );
+        client.tablet_seat = Some(client.tablet_mgr.as_ref().unwrap().get_tablet_seat(
+            &seat,
+            &qh,
+            (),
+        ));
 
         let surf = client.compositor.as_ref().unwrap().create_surface(&qh, ());
         let xdg_surf = client
@@ -624,7 +625,10 @@ fn tablet_native_delivery_cursor_and_pointer_fallback() {
             .tablet_events
             .iter()
             .any(|e| e == "tool_serial(0x102030405060708)"));
-        assert!(client.tablet_events.iter().any(|e| e == "tool_wacom(0x802)"));
+        assert!(client
+            .tablet_events
+            .iter()
+            .any(|e| e == "tool_wacom(0x802)"));
         assert!(client
             .tablet_events
             .iter()
@@ -736,7 +740,10 @@ fn tablet_native_delivery_cursor_and_pointer_fallback() {
         assert!(added_name.len() == MAX_TABLET_STR_LEN);
         assert!(added_name.starts_with("Padx"));
         assert!(
-            !client.tablet_events.iter().any(|e| e.starts_with("tablet_path(")),
+            !client
+                .tablet_events
+                .iter()
+                .any(|e| e.starts_with("tablet_path(")),
             "empty NUL-only path must be dropped, got: {:?}",
             client.tablet_events
         );
