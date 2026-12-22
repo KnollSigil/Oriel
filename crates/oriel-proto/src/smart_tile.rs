@@ -2922,7 +2922,7 @@ fn encode_plane_packed(words: &[i32], blocks_x: usize, blocks_y: usize, out: &mu
         *prev_dc = dc;
         let mut zeros = 0u8;
         for &z_u8 in &ZIGZAG[1..64] {
-            let z = z_u8 as usize;
+            let z = z_u8;
             let w = blk[z >> 1] as u32;
             let v = ((w >> ((z & 1) << 4)) as u16) as i16 as i32;
             if v == 0 {
@@ -4371,6 +4371,7 @@ fn ycbcr420_to_bgra_tile_masked(
 
 /// Reusable plane buffers for `write_subblock_masked_dct_inter_tile` so border tiles
 /// avoid zero-initializing 192 KiB on the stack per tile.
+#[cfg(feature = "gpu-encoder")]
 struct SubblockDctScratch {
     cur_y: [i32; 64 * 64],
     cur_cb: [i32; 32 * 32],
@@ -4386,6 +4387,7 @@ struct SubblockDctScratch {
     recon_a: [i32; 64 * 64],
 }
 
+#[cfg(feature = "gpu-encoder")]
 impl SubblockDctScratch {
     fn new() -> Self {
         Self {
@@ -14747,7 +14749,7 @@ impl SmartTileDecoder {
                     MODE_LOSSLESS_RAW
                         if use_lossless_med && !has_alpha && !use_mv && !use_local_mv =>
                     {
-                        decode_lossless_med_tile(&raw, &mut pos, bgra_mut, width, x0, y0, tw, th)?;
+                        decode_lossless_med_tile(raw, &mut pos, bgra_mut, width, x0, y0, tw, th)?;
                     }
                     MODE_LOSSLESS_RAW if !has_alpha && !use_mv && !use_local_mv => {
                         let needed = row_bytes * th as usize;
@@ -14803,7 +14805,7 @@ impl SmartTileDecoder {
                     }
                     MODE_LOSSLESS_RESIDUAL if !use_mv && !use_local_mv => {
                         decode_lossless_residual_tile(
-                            &raw,
+                            raw,
                             &mut pos,
                             has_alpha,
                             use_subtract_green,
@@ -14817,7 +14819,7 @@ impl SmartTileDecoder {
                     }
                     MODE_SOLID if !use_mv && !use_local_mv => {
                         decode_solid_tile(
-                            &raw,
+                            raw,
                             &mut pos,
                             has_alpha,
                             &mut row_cache,
@@ -14831,7 +14833,7 @@ impl SmartTileDecoder {
                     }
                     MODE_PALETTE if !use_mv && !use_local_mv => {
                         decode_palette_tile(
-                            &raw,
+                            raw,
                             &mut pos,
                             has_alpha,
                             &mut row_cache,
@@ -14845,7 +14847,7 @@ impl SmartTileDecoder {
                     }
                     MODE_TEXT_RAMP if !has_alpha && !use_mv && !use_local_mv => {
                         decode_text_ramp_tile(
-                            &raw,
+                            raw,
                             &mut pos,
                             &mut row_cache,
                             bgra_mut,
@@ -14858,7 +14860,7 @@ impl SmartTileDecoder {
                     }
                     MODE_INTRABC if !use_mv && !use_local_mv => {
                         decode_intrabc_tile(
-                            &raw,
+                            raw,
                             &mut pos,
                             has_alpha,
                             &decoded_tile_mask,
@@ -14888,7 +14890,7 @@ impl SmartTileDecoder {
                         let total_blocks = luma_bx * luma_by + 2 * chroma_bx * chroma_by;
                         let mut q_base = Vec::with_capacity(total_blocks * SPECTRAL_SPLIT);
                         decode_plane_spectral_base(
-                            &raw,
+                            raw,
                             &mut pos,
                             &mut sc.recon_y,
                             64,
@@ -14899,7 +14901,7 @@ impl SmartTileDecoder {
                             &mut q_base,
                         )?;
                         decode_plane_spectral_base(
-                            &raw,
+                            raw,
                             &mut pos,
                             &mut sc.recon_cb,
                             32,
@@ -14910,7 +14912,7 @@ impl SmartTileDecoder {
                             &mut q_base,
                         )?;
                         decode_plane_spectral_base(
-                            &raw,
+                            raw,
                             &mut pos,
                             &mut sc.recon_cr,
                             32,
@@ -14978,7 +14980,7 @@ impl SmartTileDecoder {
                             bail!("spectral HF SCC tile ({tx}, {ty}) cache length mismatch");
                         }
                         decode_plane_spectral_hf(
-                            &raw,
+                            raw,
                             &mut pos,
                             &state.q_base[..luma_len],
                             &mut sc.recon_y,
@@ -14989,7 +14991,7 @@ impl SmartTileDecoder {
                             false,
                         )?;
                         decode_plane_spectral_hf(
-                            &raw,
+                            raw,
                             &mut pos,
                             &state.q_base[luma_len..luma_len + chroma_len],
                             &mut sc.recon_cb,
@@ -15000,7 +15002,7 @@ impl SmartTileDecoder {
                             false,
                         )?;
                         decode_plane_spectral_hf(
-                            &raw,
+                            raw,
                             &mut pos,
                             &state.q_base[luma_len + chroma_len..],
                             &mut sc.recon_cr,
@@ -15039,7 +15041,7 @@ impl SmartTileDecoder {
                         let chroma_bx = ((tw as usize).div_ceil(2)).div_ceil(8);
                         let chroma_by = ((th as usize).div_ceil(2)).div_ceil(8);
                         decode_plane_ext(
-                            &raw,
+                            raw,
                             &mut pos,
                             None,
                             &mut sc.recon_y,
@@ -15050,7 +15052,7 @@ impl SmartTileDecoder {
                             false,
                         )?;
                         decode_plane_ext(
-                            &raw,
+                            raw,
                             &mut pos,
                             None,
                             &mut sc.recon_cb,
@@ -15061,7 +15063,7 @@ impl SmartTileDecoder {
                             false,
                         )?;
                         decode_plane_ext(
-                            &raw,
+                            raw,
                             &mut pos,
                             None,
                             &mut sc.recon_cr,
@@ -15073,7 +15075,7 @@ impl SmartTileDecoder {
                         )?;
                         if has_alpha {
                             decode_plane_ext(
-                                &raw,
+                                raw,
                                 &mut pos,
                                 None,
                                 &mut sc.recon_a,
@@ -15144,7 +15146,7 @@ impl SmartTileDecoder {
                             );
                         }
                         decode_plane_ext(
-                            &raw,
+                            raw,
                             &mut pos,
                             Some(&sc.ref_y),
                             &mut sc.recon_y,
@@ -15155,7 +15157,7 @@ impl SmartTileDecoder {
                             false,
                         )?;
                         decode_plane_ext(
-                            &raw,
+                            raw,
                             &mut pos,
                             Some(&sc.ref_cb),
                             &mut sc.recon_cb,
@@ -15166,7 +15168,7 @@ impl SmartTileDecoder {
                             false,
                         )?;
                         decode_plane_ext(
-                            &raw,
+                            raw,
                             &mut pos,
                             Some(&sc.ref_cr),
                             &mut sc.recon_cr,
@@ -15178,7 +15180,7 @@ impl SmartTileDecoder {
                         )?;
                         if has_alpha {
                             decode_plane_ext(
-                                &raw,
+                                raw,
                                 &mut pos,
                                 Some(&sc.ref_a),
                                 &mut sc.recon_a,
@@ -15240,7 +15242,7 @@ impl SmartTileDecoder {
                         let total_blocks = luma_bx * luma_by + 2 * chroma_bx * chroma_by;
                         let mut q_base = Vec::with_capacity(total_blocks * SPECTRAL_SPLIT);
                         decode_plane_spectral_base(
-                            &raw,
+                            raw,
                             &mut pos,
                             &mut sc.recon_y,
                             64,
@@ -15251,7 +15253,7 @@ impl SmartTileDecoder {
                             &mut q_base,
                         )?;
                         decode_plane_spectral_base(
-                            &raw,
+                            raw,
                             &mut pos,
                             &mut sc.recon_cb,
                             32,
@@ -15262,7 +15264,7 @@ impl SmartTileDecoder {
                             &mut q_base,
                         )?;
                         decode_plane_spectral_base(
-                            &raw,
+                            raw,
                             &mut pos,
                             &mut sc.recon_cr,
                             32,
@@ -15326,7 +15328,7 @@ impl SmartTileDecoder {
                             bail!("spectral HF tile ({tx}, {ty}) cache length mismatch");
                         }
                         decode_plane_spectral_hf(
-                            &raw,
+                            raw,
                             &mut pos,
                             &state.q_base[..luma_len],
                             &mut sc.recon_y,
@@ -15337,7 +15339,7 @@ impl SmartTileDecoder {
                             true,
                         )?;
                         decode_plane_spectral_hf(
-                            &raw,
+                            raw,
                             &mut pos,
                             &state.q_base[luma_len..luma_len + chroma_len],
                             &mut sc.recon_cb,
@@ -15348,7 +15350,7 @@ impl SmartTileDecoder {
                             true,
                         )?;
                         decode_plane_spectral_hf(
-                            &raw,
+                            raw,
                             &mut pos,
                             &state.q_base[luma_len + chroma_len..],
                             &mut sc.recon_cr,
@@ -15405,7 +15407,7 @@ impl SmartTileDecoder {
                         let chroma_bx = ((tw as usize).div_ceil(2)).div_ceil(8);
                         let chroma_by = ((th as usize).div_ceil(2)).div_ceil(8);
                         decode_plane(
-                            &raw,
+                            raw,
                             &mut pos,
                             None,
                             &mut sc.recon_y,
@@ -15416,7 +15418,7 @@ impl SmartTileDecoder {
                         )?;
                         if is_chroma_444 {
                             decode_plane(
-                                &raw,
+                                raw,
                                 &mut pos,
                                 None,
                                 &mut sc.recon_cb444,
@@ -15426,7 +15428,7 @@ impl SmartTileDecoder {
                                 tile_cq,
                             )?;
                             decode_plane(
-                                &raw,
+                                raw,
                                 &mut pos,
                                 None,
                                 &mut sc.recon_cr444,
@@ -15437,7 +15439,7 @@ impl SmartTileDecoder {
                             )?;
                             if has_alpha {
                                 decode_plane(
-                                    &raw,
+                                    raw,
                                     &mut pos,
                                     None,
                                     &mut sc.recon_a,
@@ -15461,7 +15463,7 @@ impl SmartTileDecoder {
                             );
                         } else {
                             decode_plane(
-                                &raw,
+                                raw,
                                 &mut pos,
                                 None,
                                 &mut sc.recon_cb,
@@ -15471,7 +15473,7 @@ impl SmartTileDecoder {
                                 tile_cq,
                             )?;
                             decode_plane(
-                                &raw,
+                                raw,
                                 &mut pos,
                                 None,
                                 &mut sc.recon_cr,
@@ -15482,7 +15484,7 @@ impl SmartTileDecoder {
                             )?;
                             if has_alpha {
                                 decode_plane(
-                                    &raw,
+                                    raw,
                                     &mut pos,
                                     None,
                                     &mut sc.recon_a,
@@ -15544,7 +15546,7 @@ impl SmartTileDecoder {
                             bgra_tile_to_alpha(bgra_mut, width, x0, y0, tw, th, &mut sc.ref_a);
                         }
                         decode_plane_masked(
-                            &raw,
+                            raw,
                             &mut pos,
                             &sc.ref_y,
                             &mut sc.recon_y,
@@ -15557,7 +15559,7 @@ impl SmartTileDecoder {
                             &luma_q,
                         )?;
                         decode_plane_masked(
-                            &raw,
+                            raw,
                             &mut pos,
                             &sc.ref_cb,
                             &mut sc.recon_cb,
@@ -15570,7 +15572,7 @@ impl SmartTileDecoder {
                             &chroma_q,
                         )?;
                         decode_plane_masked(
-                            &raw,
+                            raw,
                             &mut pos,
                             &sc.ref_cr,
                             &mut sc.recon_cr,
@@ -15584,7 +15586,7 @@ impl SmartTileDecoder {
                         )?;
                         if has_alpha {
                             decode_plane_masked(
-                                &raw,
+                                raw,
                                 &mut pos,
                                 &sc.ref_a,
                                 &mut sc.recon_a,
@@ -15714,7 +15716,7 @@ impl SmartTileDecoder {
                                 );
                             }
                             decode_plane(
-                                &raw,
+                                raw,
                                 &mut pos,
                                 Some(&sc.ref_y),
                                 &mut sc.recon_y,
@@ -15724,7 +15726,7 @@ impl SmartTileDecoder {
                                 tile_lq,
                             )?;
                             decode_plane(
-                                &raw,
+                                raw,
                                 &mut pos,
                                 Some(&sc.ref_cb444),
                                 &mut sc.recon_cb444,
@@ -15734,7 +15736,7 @@ impl SmartTileDecoder {
                                 tile_cq,
                             )?;
                             decode_plane(
-                                &raw,
+                                raw,
                                 &mut pos,
                                 Some(&sc.ref_cr444),
                                 &mut sc.recon_cr444,
@@ -15745,7 +15747,7 @@ impl SmartTileDecoder {
                             )?;
                             if has_alpha {
                                 decode_plane(
-                                    &raw,
+                                    raw,
                                     &mut pos,
                                     Some(&sc.ref_a),
                                     &mut sc.recon_a,
@@ -15804,7 +15806,7 @@ impl SmartTileDecoder {
                                 );
                             }
                             decode_plane(
-                                &raw,
+                                raw,
                                 &mut pos,
                                 Some(&sc.ref_y),
                                 &mut sc.recon_y,
@@ -15814,7 +15816,7 @@ impl SmartTileDecoder {
                                 tile_lq,
                             )?;
                             decode_plane(
-                                &raw,
+                                raw,
                                 &mut pos,
                                 Some(&sc.ref_cb),
                                 &mut sc.recon_cb,
@@ -15824,7 +15826,7 @@ impl SmartTileDecoder {
                                 tile_cq,
                             )?;
                             decode_plane(
-                                &raw,
+                                raw,
                                 &mut pos,
                                 Some(&sc.ref_cr),
                                 &mut sc.recon_cr,
@@ -15835,7 +15837,7 @@ impl SmartTileDecoder {
                             )?;
                             if has_alpha {
                                 decode_plane(
-                                    &raw,
+                                    raw,
                                     &mut pos,
                                     Some(&sc.ref_a),
                                     &mut sc.recon_a,
@@ -15869,7 +15871,7 @@ impl SmartTileDecoder {
                         let chroma_bx = hw.div_ceil(2).div_ceil(8);
                         let chroma_by = hh.div_ceil(2).div_ceil(8);
                         decode_plane(
-                            &raw,
+                            raw,
                             &mut pos,
                             None,
                             &mut sc.recon_hy,
@@ -15879,7 +15881,7 @@ impl SmartTileDecoder {
                             &luma_q,
                         )?;
                         decode_plane(
-                            &raw,
+                            raw,
                             &mut pos,
                             None,
                             &mut sc.recon_hcb,
@@ -15889,7 +15891,7 @@ impl SmartTileDecoder {
                             &chroma_q,
                         )?;
                         decode_plane(
-                            &raw,
+                            raw,
                             &mut pos,
                             None,
                             &mut sc.recon_hcr,
@@ -15900,7 +15902,7 @@ impl SmartTileDecoder {
                         )?;
                         if has_alpha {
                             decode_plane(
-                                &raw,
+                                raw,
                                 &mut pos,
                                 None,
                                 &mut sc.recon_ha,
@@ -15964,7 +15966,7 @@ impl SmartTileDecoder {
                             );
                         }
                         decode_plane(
-                            &raw,
+                            raw,
                             &mut pos,
                             Some(&sc.ref_hy),
                             &mut sc.recon_hy,
@@ -15974,7 +15976,7 @@ impl SmartTileDecoder {
                             &luma_q,
                         )?;
                         decode_plane(
-                            &raw,
+                            raw,
                             &mut pos,
                             Some(&sc.ref_hcb),
                             &mut sc.recon_hcb,
@@ -15984,7 +15986,7 @@ impl SmartTileDecoder {
                             &chroma_q,
                         )?;
                         decode_plane(
-                            &raw,
+                            raw,
                             &mut pos,
                             Some(&sc.ref_hcr),
                             &mut sc.recon_hcr,
@@ -15995,7 +15997,7 @@ impl SmartTileDecoder {
                         )?;
                         if has_alpha {
                             decode_plane(
-                                &raw,
+                                raw,
                                 &mut pos,
                                 Some(&sc.ref_ha),
                                 &mut sc.recon_ha,
@@ -16028,7 +16030,7 @@ impl SmartTileDecoder {
                         let chroma_bx = qw.div_ceil(2).div_ceil(8);
                         let chroma_by = qh.div_ceil(2).div_ceil(8);
                         decode_plane(
-                            &raw,
+                            raw,
                             &mut pos,
                             None,
                             &mut sc.recon_qy,
@@ -16038,7 +16040,7 @@ impl SmartTileDecoder {
                             &luma_q,
                         )?;
                         decode_plane(
-                            &raw,
+                            raw,
                             &mut pos,
                             None,
                             &mut sc.recon_qcb,
@@ -16048,7 +16050,7 @@ impl SmartTileDecoder {
                             &chroma_q,
                         )?;
                         decode_plane(
-                            &raw,
+                            raw,
                             &mut pos,
                             None,
                             &mut sc.recon_qcr,
@@ -16059,7 +16061,7 @@ impl SmartTileDecoder {
                         )?;
                         if has_alpha {
                             decode_plane(
-                                &raw,
+                                raw,
                                 &mut pos,
                                 None,
                                 &mut sc.recon_qa,
@@ -16123,7 +16125,7 @@ impl SmartTileDecoder {
                             );
                         }
                         decode_plane(
-                            &raw,
+                            raw,
                             &mut pos,
                             Some(&sc.ref_qy),
                             &mut sc.recon_qy,
@@ -16133,7 +16135,7 @@ impl SmartTileDecoder {
                             &luma_q,
                         )?;
                         decode_plane(
-                            &raw,
+                            raw,
                             &mut pos,
                             Some(&sc.ref_qcb),
                             &mut sc.recon_qcb,
@@ -16143,7 +16145,7 @@ impl SmartTileDecoder {
                             &chroma_q,
                         )?;
                         decode_plane(
-                            &raw,
+                            raw,
                             &mut pos,
                             Some(&sc.ref_qcr),
                             &mut sc.recon_qcr,
@@ -16154,7 +16156,7 @@ impl SmartTileDecoder {
                         )?;
                         if has_alpha {
                             decode_plane(
-                                &raw,
+                                raw,
                                 &mut pos,
                                 Some(&sc.ref_qa),
                                 &mut sc.recon_qa,
@@ -18126,7 +18128,7 @@ unsafe fn apply_cdef_band_avx2(
                 tile_copy[dst..dst + tw * 4].copy_from_slice(src_row);
                 if all_opaque {
                     let mut alpha_and = 0xFFu8;
-                    for p in src_row.chunks_exact(4) {
+                    for p in src_row.as_chunks::<4>().0 {
                         alpha_and &= p[3];
                     }
                     all_opaque = alpha_and == 255;
@@ -18334,7 +18336,7 @@ fn apply_cdef_band(
                 tile_copy[dst..dst + tw * 4].copy_from_slice(src_row);
                 if all_opaque {
                     let mut alpha_and = 0xFFu8;
-                    for p in src_row.chunks_exact(4) {
+                    for p in src_row.as_chunks::<4>().0 {
                         alpha_and &= p[3];
                     }
                     all_opaque = alpha_and == 255;
@@ -25144,7 +25146,7 @@ mod tests {
             for x in 0..w {
                 let off = (y * w + x) * 4;
                 frame_mt[off] = ((x * 13 + y * 7) % 256) as u8;
-                frame_mt[off + 1] = ((x * 5 ^ y * 11) % 256) as u8;
+                frame_mt[off + 1] = (((x * 5) ^ (y * 11)) % 256) as u8;
                 frame_mt[off + 2] = ((x * 3 + y * 17) % 256) as u8;
                 frame_mt[off + 3] = 255;
             }
@@ -25421,7 +25423,7 @@ mod tests {
                     let o = (y * w + x) * 4;
                     let d = ((buf[o + 2] as i32 - buf[o + 1] as i32)
                         - (buf[o + 6] as i32 - buf[o + 5] as i32))
-                        .abs() as u64;
+                        .unsigned_abs() as u64;
                     if x % 4 == 3 {
                         c_sum += d;
                         c_n += 1;

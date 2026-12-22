@@ -29,13 +29,13 @@ pub struct EncodedFrame {
 /// Codec-polymorphic per-window video encoder.
 pub enum WindowVideoEncoder {
     Lz4Delta(VideoEncoder),
-    SmartTile(SmartTileEncoder),
+    SmartTile(Box<SmartTileEncoder>),
 }
 
 impl WindowVideoEncoder {
     pub fn new(codec: VideoCodec) -> Self {
         match codec {
-            VideoCodec::SmartTile => Self::SmartTile(SmartTileEncoder::new()),
+            VideoCodec::SmartTile => Self::SmartTile(Box::new(SmartTileEncoder::new())),
             _ => Self::Lz4Delta(VideoEncoder::new()),
         }
     }

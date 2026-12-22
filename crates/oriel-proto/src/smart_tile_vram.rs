@@ -3723,7 +3723,7 @@ impl VramWindowState {
                                 let mut total_zero = 0u64;
                                 let mut total_shift = 0u64;
                                 let mut any_band = false;
-                                for b in stats.chunks_exact(3) {
+                                for b in stats.as_chunks::<3>().0 {
                                     let zero_sad = b[0] as u64;
                                     let shift_sad = b[1] as u64;
                                     let matched = b[2];
