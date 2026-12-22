@@ -2148,6 +2148,29 @@ fn sh_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+fn is_valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Remove environment variables that a packaging wrapper (e.g. Nix) injected solely for
+/// `oriel-server`'s own `dlopen` GPU drivers so host child apps keep their native drivers.
+fn strip_wrapper_env(cmd: &mut Command) {
+    let Some(list) = std::env::var_os("ORIEL_WRAPPER_UNSET_ENV") else {
+        return;
+    };
+    if let Some(list_str) = list.to_str() {
+        for name in list_str.split(',').filter(|n| is_valid_env_name(n)) {
+            cmd.env_remove(name);
+        }
+    }
+    cmd.env_remove("ORIEL_WRAPPER_UNSET_ENV");
+}
+
 /// Create a `0700` wrapper script `<runtime_dir>/bin/Xwayland` that execs the
 /// real `Xwayland` binary with `-auth <xauth_path>` so Smithay's `XWayland::spawn`
 /// enforces MIT-MAGIC-COOKIE-1 authentication.
@@ -2165,8 +2188,17 @@ pub fn write_xwayland_auth_shim(
     let xauth_str = xauth_path
         .to_str()
         .context("Xauthority path must be valid UTF-8")?;
+    let unset_line = std::env::var("ORIEL_WRAPPER_UNSET_ENV")
+        .ok()
+        .map(|list| {
+            let mut vars: Vec<&str> = list.split(',').filter(|n| is_valid_env_name(n)).collect();
+            vars.push("ORIEL_WRAPPER_UNSET_ENV");
+            format!("unset {}\n", vars.join(" "))
+        })
+        .unwrap_or_default();
     let script = format!(
-        "#!/bin/sh\nexec {} -auth {} \"$@\"\n",
+        "#!/bin/sh\n{}exec {} -auth {} \"$@\"\n",
+        unset_line,
         sh_single_quote(real_str),
         sh_single_quote(xauth_str),
     );
@@ -2202,6 +2234,7 @@ pub fn apply_session_env(cmd: &mut Command, wayland_override: Option<&OsStr>) {
 
 /// [`apply_session_env`] for the session described by `info`.
 fn apply_env(cmd: &mut Command, info: Option<&SessionEnvInfo>, wayland_override: Option<&OsStr>) {
+    strip_wrapper_env(cmd);
     cmd.env_remove("DISPLAY")
         .env_remove("XAUTHORITY")
         .env("XDG_SESSION_TYPE", "wayland")

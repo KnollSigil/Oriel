@@ -72,6 +72,52 @@ The client ships as the `dev.knoll.Oriel` Flatpak on the GNOME 51 runtime, via
 ./scripts/build-flatpak.sh --install-deps --install
 ```
 
+### Nix (Nix / Lix)
+
+[`flake.nix`](flake.nix) builds both `oriel-client` and `oriel-server` using `nixos-26.11`
+and `crane`, including native `x86_64-linux` / `aarch64-linux` outputs and `x86_64` → `aarch64`
+cross-compilation without QEMU. Once dependencies are cached in `/nix/store`, rebuilds run
+with `--offline`. Sources are scoped to `Cargo.toml`, `Cargo.lock`, `.cargo`, and `crates` so
+edits to docs, scripts, or `workflows.toml` do not invalidate build hashes.
+
+```bash
+# Native x86_64 builds
+nix build --offline --no-link .#oriel-client
+nix build --offline --no-link .#oriel-server
+
+# Cross-compiled aarch64 builds (from x86_64, no QEMU)
+nix build --offline --no-link .#oriel-client-aarch64
+nix build --offline --no-link .#oriel-server-aarch64
+
+# Dev shell (cargo, rustc, clippy, rustfmt, libclang, C deps)
+nix develop
+```
+
+Runtime notes on non-NixOS hosts:
+- `oriel-client` defaults GTK4's launcher to `GSK_RENDERER=cairo` (overridable) so it runs
+  without `nixGL`; remote video still goes straight over Wayland.
+- `oriel-server` links Nix's `libglvnd`, `vulkan-loader`, `mesa`, `libgbm`, and `libdrm` via
+  `RUNPATH` (never `LD_LIBRARY_PATH`). When `/run/opengl-driver` is absent, its wrapper sets
+  `__EGL_VENDOR_LIBRARY_DIRS`, `VK_DRIVER_FILES`, and `LIBGL_DRIVERS_PATH` and records them in
+  `ORIEL_WRAPPER_UNSET_ENV` so `session.rs` strips them before spawning `Xwayland` or launched
+  apps, keeping host apps on their native GPU drivers.
+- Server tests spawn isolated PipeWire/WirePlumber/Xwayland daemons, so `doCheck = false` is
+  set on `oriel-server` in the flake; run them via CI or `nix develop`.
+
+To deploy pushed builds to a remote host (such as immutable SteamOS), copy the signed closure
+and flip a dedicated profile atomically (sign pre-existing closures once with
+`sudo nix store sign -r -k <key> <path>` if you enable `secret-key-files` after building):
+
+```bash
+OUT=$(nix path-info --offline .#oriel-client-aarch64)
+nix copy --to 'ssh-ng://steamos@frame?remote-program=/nix/var/nix/profiles/default/bin/nix-daemon' "$OUT"
+ssh steamos@frame "/nix/var/nix/profiles/default/bin/nix-env --profile ~/.local/state/nix/profiles/oriel --set '$OUT'"
+```
+
+Matching build and deploy workflows for `oriel-client` and `oriel-server` live in
+[`workflows.toml`](workflows.toml) (which stops `oriel-server` via `oriel-server stop` since
+Nix's wrapper renames the executable to `.oriel-server-wrapped`).
+
 ## Usage
 
 Install `oriel-server` on the machine whose apps you want to use, and `oriel-client`

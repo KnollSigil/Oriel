@@ -32,6 +32,54 @@ cmd = "./scripts/build-aarch64.sh"
 provides = ["artifact:oriel-server:aarch64"]
 
 
+[workflows.build-oriel-client-nix-host]
+name = "Build oriel-client (Nix, host)"
+description = "nix build --offline --no-link .#oriel-client"
+tags = ["build", "client", "nix", "host"]
+
+[[workflows.build-oriel-client-nix-host.steps]]
+id = "build:oriel-client:nix-host"
+label = "Build oriel-client with Nix (host)"
+cmd = "nix build --offline --no-link .#oriel-client"
+provides = ["artifact:oriel-client:nix-host"]
+
+
+[workflows.build-oriel-client-nix-aarch64]
+name = "Build oriel-client (Nix, aarch64)"
+description = "nix build --offline --no-link .#oriel-client-aarch64"
+tags = ["build", "client", "nix", "aarch64"]
+
+[[workflows.build-oriel-client-nix-aarch64.steps]]
+id = "build:oriel-client:nix-aarch64"
+label = "Cross-build oriel-client with Nix (aarch64)"
+cmd = "nix build --offline --no-link .#oriel-client-aarch64"
+provides = ["artifact:oriel-client:nix-aarch64"]
+
+
+[workflows.build-oriel-server-nix-host]
+name = "Build oriel-server (Nix, host)"
+description = "nix build --offline --no-link .#oriel-server"
+tags = ["build", "server", "nix", "host"]
+
+[[workflows.build-oriel-server-nix-host.steps]]
+id = "build:oriel-server:nix-host"
+label = "Build oriel-server with Nix (host)"
+cmd = "nix build --offline --no-link .#oriel-server"
+provides = ["artifact:oriel-server:nix-host"]
+
+
+[workflows.build-oriel-server-nix-aarch64]
+name = "Build oriel-server (Nix, aarch64)"
+description = "nix build --offline --no-link .#oriel-server-aarch64"
+tags = ["build", "server", "nix", "aarch64"]
+
+[[workflows.build-oriel-server-nix-aarch64.steps]]
+id = "build:oriel-server:nix-aarch64"
+label = "Cross-build oriel-server with Nix (aarch64)"
+cmd = "nix build --offline --no-link .#oriel-server-aarch64"
+provides = ["artifact:oriel-server:nix-aarch64"]
+
+
 [workflows.build-flatpak-host]
 name = "Build Flatpak (host)"
 description = "./scripts/build-flatpak.sh"
@@ -131,6 +179,91 @@ cmd = "ssh -- '{host}' flatpak --user install -y Downloads/dev.knoll.Oriel-aarch
 needs = ["copy:flatpak:aarch64"]
 approval = "before_run"
 approval_reason = "Installs/updates the Flatpak on the remote device."
+
+
+[workflows.install-oriel-client-nix-remote-frame]
+name = "Install oriel-client (Nix, remote frame, aarch64)"
+description = "Copy signed aarch64 Nix closure to remote and update ~/.local/state/nix/profiles/oriel (assumes Nix aarch64 build exists)"
+tags = ["install", "remote", "client", "nix", "aarch64"]
+
+[workflows.install-oriel-client-nix-remote-frame.params.host]
+type = "choice"
+prompt = "Remote host"
+options = ["steamos@frame"]
+default = "steamos@frame"
+allow_custom = true
+
+[[workflows.install-oriel-client-nix-remote-frame.steps]]
+id = "copy:oriel-client:nix-aarch64"
+label = "Copy aarch64 oriel-client Nix closure to remote"
+cmd = "OUT=$(nix path-info --offline .#oriel-client-aarch64) && nix copy --to 'ssh-ng://{host}?remote-program=/nix/var/nix/profiles/default/bin/nix-daemon' \"$OUT\""
+requires = ["artifact:oriel-client:nix-aarch64"]
+
+[[workflows.install-oriel-client-nix-remote-frame.steps]]
+id = "install:oriel-client:nix-aarch64"
+label = "Switch remote oriel Nix profile and refresh symlinks"
+cmd = "OUT=$(nix path-info --offline .#oriel-client-aarch64) && ssh -- '{host}' \"mkdir -p ~/.local/state/nix/profiles ~/.local/bin ~/.local/share/applications ~/.local/share/icons/hicolor/scalable/apps && /nix/var/nix/profiles/default/bin/nix-env --profile ~/.local/state/nix/profiles/oriel --set '$OUT' && ln -sf ~/.local/state/nix/profiles/oriel/bin/oriel-client ~/.local/bin/oriel-client && ln -sf ~/.local/state/nix/profiles/oriel/share/applications/dev.knoll.Oriel.desktop ~/.local/share/applications/dev.knoll.Oriel.desktop && ln -sf ~/.local/state/nix/profiles/oriel/share/icons/hicolor/scalable/apps/dev.knoll.Oriel.svg ~/.local/share/icons/hicolor/scalable/apps/dev.knoll.Oriel.svg\""
+needs = ["copy:oriel-client:nix-aarch64"]
+requires = ["artifact:oriel-client:nix-aarch64"]
+approval = "before_run"
+approval_reason = "Updates the oriel Nix profile on the remote device."
+
+
+[workflows.install-oriel-server-nix-local]
+name = "Install oriel-server (Nix, local)"
+description = "Stop local oriel-server, switch ~/.local/state/nix/profiles/oriel-server, and symlink ~/.local/bin/oriel-server (assumes Nix host build exists)"
+tags = ["install", "local", "server", "nix"]
+
+[[workflows.install-oriel-server-nix-local.steps]]
+id = "stop:local-oriel:nix"
+label = "Stop local oriel-server (ok if not running)"
+cmd = "if [ -x ~/.local/bin/oriel-server ]; then ~/.local/bin/oriel-server stop; fi"
+success_exit_codes = [0]
+requires = ["artifact:oriel-server:nix-host"]
+
+[[workflows.install-oriel-server-nix-local.steps]]
+id = "install:local-oriel:nix"
+label = "Switch local oriel-server Nix profile and symlink binary"
+cmd = "OUT=$(nix path-info --offline .#oriel-server) && mkdir -p ~/.local/state/nix/profiles ~/.local/bin && nix-env --profile ~/.local/state/nix/profiles/oriel-server --set \"$OUT\" && ln -sf ~/.local/state/nix/profiles/oriel-server/bin/oriel-server ~/.local/bin/oriel-server"
+needs = ["stop:local-oriel:nix"]
+requires = ["artifact:oriel-server:nix-host"]
+provides = ["state:oriel-server:local-installed"]
+
+
+[workflows.install-oriel-server-nix-remote-frame]
+name = "Install oriel-server (Nix, remote frame, aarch64)"
+description = "Stop remote oriel-server, copy signed aarch64 Nix closure, and update ~/.local/state/nix/profiles/oriel-server (assumes Nix aarch64 build exists)"
+tags = ["install", "remote", "server", "nix", "aarch64"]
+
+[workflows.install-oriel-server-nix-remote-frame.params.host]
+type = "choice"
+prompt = "Remote host"
+options = ["steamos@frame"]
+default = "steamos@frame"
+allow_custom = true
+
+[[workflows.install-oriel-server-nix-remote-frame.steps]]
+id = "copy:oriel-server:nix-aarch64"
+label = "Copy aarch64 oriel-server Nix closure to remote"
+cmd = "OUT=$(nix path-info --offline .#oriel-server-aarch64) && nix copy --to 'ssh-ng://{host}?remote-program=/nix/var/nix/profiles/default/bin/nix-daemon' \"$OUT\""
+requires = ["artifact:oriel-server:nix-aarch64"]
+
+[[workflows.install-oriel-server-nix-remote-frame.steps]]
+id = "stop:remote-oriel:nix"
+label = "Stop remote oriel-server (ok if not running)"
+cmd = "ssh -- '{host}' 'if [ -x ~/.local/bin/oriel-server ]; then ~/.local/bin/oriel-server stop; fi'"
+success_exit_codes = [0]
+needs = ["copy:oriel-server:nix-aarch64"]
+requires = ["artifact:oriel-server:nix-aarch64"]
+approval = "before_run"
+approval_reason = "Stops and replaces oriel-server on the remote device."
+
+[[workflows.install-oriel-server-nix-remote-frame.steps]]
+id = "install:oriel-server:nix-aarch64"
+label = "Switch remote oriel-server Nix profile and symlink binary"
+cmd = "OUT=$(nix path-info --offline .#oriel-server-aarch64) && ssh -- '{host}' \"mkdir -p ~/.local/state/nix/profiles ~/.local/bin && /nix/var/nix/profiles/default/bin/nix-env --profile ~/.local/state/nix/profiles/oriel-server --set '$OUT' && ln -sf ~/.local/state/nix/profiles/oriel-server/bin/oriel-server ~/.local/bin/oriel-server\""
+needs = ["stop:remote-oriel:nix"]
+requires = ["artifact:oriel-server:nix-aarch64"]
 
 
 [workflows.run-oriel-server-local]
